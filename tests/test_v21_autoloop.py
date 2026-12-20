@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -1940,7 +1941,8 @@ def test_v21_r7_hardening_regressions(tmp_path: Path, monkeypatch) -> None:
             self.lin = nn.Linear(4, 4)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return self.lin(x) + float((id(self) >> 4) % 99991)
+            # Draw fresh OS entropy via numpy SeedSequence rather than id(self) so CPython allocator reuse never flakes.
+            return self.lin(x) + float(np.random.default_rng().integers(0, 16_000_000))
 
     rep_nd = locate_operator_error(RefDetMod(), NonDetMod(), torch.ones(2, 4), dtype="fp32", backend="cpu")
     assert rep_nd["summary"]["deterministic"] is False
@@ -2741,7 +2743,7 @@ def test_v21_r10_hardening_regressions(tmp_path: Path, monkeypatch):
     # --- 8. Baseline nondeterminism emits BASELINE_NON_DETERMINISTIC, not SEMANTIC_OR_FORMULA_BUG ---
     class NonDetBase(nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return x + float((id(self) >> 4) % 99991)
+            return x + float(np.random.default_rng().integers(0, 16_000_000))
 
     rep_nd_base = locate_operator_error(NonDetBase(), nn.Identity(), torch.ones(2, 4), dtype="fp32", backend="cpu")
     assert rep_nd_base["summary"]["baseline_deterministic"] is False
@@ -5255,7 +5257,7 @@ def test_v21_r21_hardening_regressions(tmp_path: Path) -> None:
     # --- 5. Error Locator R21 P0-1: Non-deterministic baseline NEVER publishes primary_culprit_op or first_divergence_layer ---
     class _NdLeaf(nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return x + float((id(self) >> 4) % 99991)
+            return x + float(np.random.default_rng().integers(0, 16_000_000))
 
     class _NdBaseNet(nn.Module):
         def __init__(self) -> None:
