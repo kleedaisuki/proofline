@@ -940,6 +940,7 @@ def synthesize_kernel_scaffold(
     top_k_experts: int = 8,
     ffn_dim: int = 14336,
     skew_factor: float = 1.25,
+    hbl_tile_hint: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Solve optimal microarch + launch schedule and emit an AST-verified executable kernel scaffold."""
     if family not in _FAMILIES:
@@ -1117,6 +1118,7 @@ def synthesize_kernel_scaffold(
             "arch": cap.arch,
             "dtype": dtype,
             "schedule_summary": bs,
+            "hbl_tile_hint": dict(hbl_tile_hint) if isinstance(hbl_tile_hint, Mapping) else None,
             "narrowed_autotune_configs": autotune_cfgs,
             "launch_plan": launch_plan,
             "static_audit": static_audit,

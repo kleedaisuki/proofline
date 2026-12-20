@@ -31,7 +31,7 @@ def _suppress_faketensor_logs():
 
 KNOWN_SUBCOMMANDS = frozenset(
     {
-        "check", "fit", "diff", "gap", "plan", "cluster", "forge", "blueprint", "optimize",
+        "check", "fit", "diff", "gap", "plan", "cluster", "discover", "forge", "blueprint", "optimize",
         "schedule", "bench", "autoloop", "locate-error", "verify-ptx", "calibrate", "lint-triton", "mcp",
     }
 )
@@ -2603,6 +2603,145 @@ def _cmd_forge(argv: list[str]) -> None:
         print(format_forge_report(rep))
 
 
+def _cmd_discover(argv: list[str]) -> None:
+    """Algorithmic discovery & multi-level I/O lower bounds (`proofline discover <egraph|einsum|semiring|fx>`)."""
+    from .alg_discover import (
+        EGRAPH_PRESETS,
+        ONLINE_MONOID_OPS,
+        SEMIRING_KINDS,
+        analyze_semiring_and_recurrence,
+        discover_egraph_rewrites,
+        discover_fx_rewrites,
+        format_discover_report,
+        solve_einsum_and_hbl_io,
+    )
+
+    p = argparse.ArgumentParser(
+        prog="proofline discover",
+        description=(
+            "Theoretical algorithmic discovery & multi-level HBL I/O bounds: "
+            "Tensor E-Graph equality saturation ('egraph'), generalized Einsum contraction + Shearer/HBL LP ('einsum'), "
+            "semiring recurrence parallelization / online monoids ('semiring'), or live PyTorch FX lowering ('fx')."
+        ),
+    )
+    sub = p.add_subparsers(dest="action", required=True)
+
+    pe = sub.add_parser("egraph", help="Tensor E-Graph equality saturation + GPU cost + numerical stability gate")
+    pe.add_argument("preset", choices=EGRAPH_PRESETS, help="Algebraic workload preset")
+    pe.add_argument("--gpu", default="h100")
+    pe.add_argument("--dtype", default="bf16")
+    pe.add_argument("--train-mode", action="store_true", help="Disable eval-time constant weight folding")
+    pe.add_argument("--no-verify", action="store_true", help="Skip randomized Schwartz-Zippel witness")
+    pe.add_argument("--max-rel-err", type=float, default=1e-2)
+    pe.add_argument("--batch-tokens", type=int, default=16)
+    pe.add_argument("--seq-len", type=int, default=4096)
+    pe.add_argument("--hidden", type=int, default=4096)
+    pe.add_argument("--latent", type=int, default=512)
+    pe.add_argument("--rank", type=int, default=32)
+    pe.add_argument("--kernel-size", type=int, default=3)
+    pe.add_argument("--mean-to-std", type=float, default=1000.0)
+    pe.add_argument("--json", action="store_true")
+
+    pi = sub.add_parser("einsum", help="Optimal Einsum contraction tree + exact rational Shearer/HBL multi-level I/O bound")
+    pi.add_argument("equation", help="Explicit einsum string, e.g. 'mk,kn->mn', 'ijk,jr,kr->ir', 'bqd,bkd,bkd->bqd'")
+    pi.add_argument("--dims", required=True, help="Comma-separated index sizes, e.g. 'm=4096,n=4096,k=4096'")
+    pi.add_argument("--gpu", default="h100")
+    pi.add_argument("--dtype", default="bf16")
+    pi.add_argument("--atomic-dims", default="", help="Comma-separated barrier-coupled atomic dims, e.g. 'd' for FlashAttention")
+    pi.add_argument("--verify-z3", action="store_true", help="Independently cross-check HBL alpha via Z3")
+    pi.add_argument("--json", action="store_true")
+
+    ps = sub.add_parser("semiring", help="Semiring associativity check, Blelloch scan vs Chunkwise SSD Dual, and online monoids")
+    ps.add_argument("kind", choices=SEMIRING_KINDS)
+    ps.add_argument("--gpu", default="h100")
+    ps.add_argument("--dtype", default="bf16")
+    ps.add_argument("--batch", type=int, default=1)
+    ps.add_argument("--seq-len", type=int, default=4096)
+    ps.add_argument("--hidden", type=int, default=2048)
+    ps.add_argument("--state-dim", type=int, default=64)
+    ps.add_argument("--op-kind", default="softmax", choices=ONLINE_MONOID_OPS)
+    ps.add_argument("--out", default=None, help="Optional path to write generated Chunkwise SSD Triton scaffold")
+    ps.add_argument("--json", action="store_true")
+
+    pf = sub.add_parser("fx", help="Discover and lower algebraic rewrites on a real PyTorch nn.Module with FP32 parity witness")
+    pf.add_argument("target", help="Python model factory spec 'module:fn' or 'file.py:fn'")
+    pf.add_argument("--input", required=True, help="Input tensor shape(s), e.g. '2,16,128' or '1,4,256;1,512,32'")
+    pf.add_argument("--gpu", default="h100")
+    pf.add_argument("--dtype", default="bf16")
+    pf.add_argument("--no-verify", action="store_true")
+    pf.add_argument("--json", action="store_true")
+
+    a = p.parse_args(argv)
+    gpu_o = _parse_single_gpu_spec(a.gpu, command="discover")
+
+    if a.action == "egraph":
+        rep = discover_egraph_rewrites(
+            a.preset,
+            gpu_o,
+            dtype=a.dtype,
+            eval_mode=not a.train_mode,
+            verify_numeric=not a.no_verify,
+            max_rel_error_budget=a.max_rel_err,
+            batch_tokens=a.batch_tokens,
+            seq_len=a.seq_len,
+            hidden_dim=a.hidden,
+            latent_dim=a.latent,
+            rank=a.rank,
+            kernel_size=a.kernel_size,
+            mean_to_std_ratio=a.mean_to_std,
+        )
+    elif a.action == "einsum":
+        dim_map: dict[str, int] = {}
+        for tok in str(a.dims).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if "=" not in tok:
+                raise ValueError(f"--dims entries must be 'k=int', got {tok!r}")
+            k_s, v_s = tok.split("=", 1)
+            dim_map[k_s.strip()] = int(v_s.strip())
+        atoms = [x.strip() for x in str(a.atomic_dims).split(",") if x.strip()]
+        rep = solve_einsum_and_hbl_io(
+            a.equation, dim_map, gpu_o, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
+        )
+    elif a.action == "semiring":
+        rep = analyze_semiring_and_recurrence(
+            a.kind,
+            gpu_o,
+            dtype=a.dtype,
+            batch=a.batch,
+            seq_len=a.seq_len,
+            hidden_dim=a.hidden,
+            state_dim=a.state_dim,
+            op_kind=a.op_kind,
+            emit_scaffold=True,
+        )
+        if a.out and rep.get("code"):
+            with open(a.out, "w", encoding="utf-8") as fh:
+                fh.write(str(rep["code"]))
+    else:
+        import torch
+        from .cli import _instantiate_model, parse_input_spec
+
+        _lbl, mod = _instantiate_model(a.target, meta_init=False)
+        raw_in = str(a.input).strip()
+        segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
+        if not segs:
+            raise ValueError(f"--input must contain at least one shape spec, got {a.input!r}")
+        def _mat_one(seg_s: str) -> Any:
+            sp = parse_input_spec(seg_s)
+            if torch.is_tensor(sp):
+                return torch.randn(tuple(sp.shape), dtype=torch.float32)
+            return torch.randn(*sp)
+        ex_in: Any = tuple(_mat_one(seg) for seg in segs) if len(segs) > 1 else _mat_one(segs[0])
+        _, rep = discover_fx_rewrites(mod, ex_in, gpu_o, dtype=a.dtype, verify_numeric=not a.no_verify)
+
+    if a.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print(format_discover_report(rep))
+
+
 def run_subcommand(argv: list[str]) -> bool:
     """Dispatch `argv` if `argv[0]` is a known verb subcommand. Returns True if handled."""
     if not argv or argv[0] not in KNOWN_SUBCOMMANDS:
@@ -2620,6 +2759,8 @@ def run_subcommand(argv: list[str]) -> bool:
         _cmd_plan(rest)
     elif cmd == "cluster":
         _cmd_cluster(rest)
+    elif cmd == "discover":
+        _cmd_discover(rest)
     elif cmd == "forge":
         _cmd_forge(rest)
     elif cmd == "blueprint":

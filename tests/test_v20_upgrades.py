@@ -530,8 +530,8 @@ def test_optimizer_non_gemm_detection_html_cli_and_mcp(tmp_path: Path) -> None:
     # 4d. MCP contract checks: 12 tools, cross-family schedule rejection, string-bool rejection, target/input_spec pairing!
     tools_resp = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
-    assert {"proofline_optimize", "proofline_schedule", "proofline_reconcile", "proofline_bench", "proofline_autoloop", "proofline_locate_error", "proofline_cluster", "proofline_forge"} <= tool_names
-    assert len(tool_names) == 16
+    assert {"proofline_optimize", "proofline_schedule", "proofline_reconcile", "proofline_bench", "proofline_autoloop", "proofline_locate_error", "proofline_cluster", "proofline_forge", "proofline_discover"} <= tool_names
+    assert len(tool_names) == 17
 
     # Cross-family property (`m` on `reduction`) MUST error!
     r_xfam = handle_mcp_message(

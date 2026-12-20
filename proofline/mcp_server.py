@@ -834,7 +834,6 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     },
                 },
             ],
-            "additionalProperties": False,
         },
     },
     {
@@ -978,7 +977,105 @@ MCP_TOOLS: list[dict[str, Any]] = [
                     },
                 },
             ],
-            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "proofline_discover",
+        "description": (
+            "Theoretical algorithmic discovery & multi-level I/O bounds engine: "
+            "run Tensor E-Graph equality saturation with GPU cost + FP16/BF16 numerical stability gate ('egraph'), "
+            "solve optimal Einsum contraction trees + exact rational Shearer/HBL multi-level Red-Blue Pebble I/O lower bounds & tile ratios ('einsum'), "
+            "certify semiring associativity & derive Blelloch O(log T) scan / Chunkwise SSD Dual / online monoid fusion ('semiring'), "
+            "or lower algebraic rewrites (MLA absorption, LoRA merge, RMSNorm/LayerNorm affine absorption) on a PyTorch nn.Module with FP32 parity ('fx')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["egraph", "einsum", "semiring", "fx"]},
+            },
+            "allOf": [
+                {
+                    "if": {"properties": {"action": {"const": "egraph"}}},
+                    "then": {
+                        "required": ["action", "preset"],
+                        "properties": {
+                            "action": {"const": "egraph"},
+                            "preset": {
+                                "type": "string",
+                                "enum": [
+                                    "mla_decode", "mla_output", "lora_linear", "norm_linear_chain",
+                                    "layernorm_linear", "softmax_scale_absorb", "kronecker_layer",
+                                    "woodbury_solve", "conv_winograd_stability", "variance_stability", "strassen_check",
+                                ],
+                            },
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "eval_mode": {"type": "boolean"},
+                            "verify_numeric": {"type": "boolean"},
+                            "max_rel_error_budget": {"type": "number", "exclusiveMinimum": 0.0},
+                            "batch_tokens": {"type": "integer", "minimum": 1},
+                            "seq_len": {"type": "integer", "minimum": 1},
+                            "hidden_dim": {"type": "integer", "minimum": 2},
+                            "latent_dim": {"type": "integer", "minimum": 1},
+                            "rank": {"type": "integer", "minimum": 1},
+                            "kernel_size": {"type": "integer", "minimum": 1},
+                            "mean_to_std_ratio": {"type": "number", "minimum": 0.0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "einsum"}}},
+                    "then": {
+                        "required": ["action", "equation", "dim_sizes"],
+                        "properties": {
+                            "action": {"const": "einsum"},
+                            "equation": {"type": "string", "minLength": 3, "pattern": "->"},
+                            "dim_sizes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "atomic_dims": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1}},
+                            "verify_z3": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "semiring"}}},
+                    "then": {
+                        "required": ["action", "kind"],
+                        "properties": {
+                            "action": {"const": "semiring"},
+                            "kind": {"type": "string", "enum": ["linear_recurrence", "ssm", "mamba2", "linear_attention", "gla", "nonlinear_recurrence", "online_monoid"]},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "batch": {"type": "integer", "minimum": 1},
+                            "seq_len": {"type": "integer", "minimum": 2},
+                            "hidden_dim": {"type": "integer", "minimum": 1},
+                            "state_dim": {"type": "integer", "minimum": 1},
+                            "op_kind": {"type": "string", "enum": ["softmax", "attention", "layernorm", "welford_variance", "logsumexp"]},
+                            "emit_scaffold": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "fx"}}},
+                    "then": {
+                        "required": ["action", "target", "input_shape"],
+                        "properties": {
+                            "action": {"const": "fx"},
+                            "target": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "input_shape": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "verify_numeric": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            ],
         },
     },
 ]
@@ -2526,6 +2623,110 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 schedule_hint=args.get("schedule_hint"),
             )
         raise ValueError(f"unsupported proofline_forge action: {act_f!r}")
+
+    if name == "proofline_discover":
+        from .alg_discover import (
+            analyze_semiring_and_recurrence,
+            discover_egraph_rewrites,
+            discover_fx_rewrites,
+            solve_einsum_and_hbl_io,
+        )
+
+        act_d = _req_nonempty_str(args, "action")
+        if act_d == "egraph":
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "preset", "gpu", "dtype", "eval_mode", "verify_numeric",
+                    "max_rel_error_budget", "batch_tokens", "seq_len", "hidden_dim",
+                    "latent_dim", "rank", "kernel_size", "mean_to_std_ratio",
+                },
+                "proofline_discover(egraph)",
+            )
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
+            return discover_egraph_rewrites(
+                _req_nonempty_str(args, "preset"),
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                eval_mode=_req_strict_bool(args, "eval_mode", True),
+                verify_numeric=_req_strict_bool(args, "verify_numeric", True),
+                max_rel_error_budget=_req_strict_float(args, "max_rel_error_budget", 1e-2, min_val=0.0, exclusive_min=True),
+                batch_tokens=_req_strict_int(args, "batch_tokens", 16, min_val=1),
+                seq_len=_req_strict_int(args, "seq_len", 4096, min_val=1),
+                hidden_dim=_req_strict_int(args, "hidden_dim", 4096, min_val=2),
+                latent_dim=_req_strict_int(args, "latent_dim", 512, min_val=1),
+                rank=_req_strict_int(args, "rank", 32, min_val=1),
+                kernel_size=_req_strict_int(args, "kernel_size", 3, min_val=1),
+                mean_to_std_ratio=_req_strict_float(args, "mean_to_std_ratio", 1000.0, min_val=0.0),
+            )
+        if act_d == "einsum":
+            _reject_unknown_keys(
+                args,
+                {"action", "equation", "dim_sizes", "gpu", "dtype", "atomic_dims", "verify_z3"},
+                "proofline_discover(einsum)",
+            )
+            if "dim_sizes" not in args or not isinstance(args["dim_sizes"], dict):
+                raise ValueError("proofline_discover(einsum) requires object 'dim_sizes'")
+            atoms_raw = args.get("atomic_dims", [])
+            if not isinstance(atoms_raw, list) or not all(isinstance(x, str) for x in atoms_raw):
+                raise ValueError("'atomic_dims' must be a list of single-character strings")
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
+            return solve_einsum_and_hbl_io(
+                _req_nonempty_str(args, "equation"),
+                args["dim_sizes"],
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                atomic_dims=atoms_raw,
+                verify_z3=_req_strict_bool(args, "verify_z3", False),
+            )
+        if act_d == "semiring":
+            _reject_unknown_keys(
+                args,
+                {"action", "kind", "gpu", "dtype", "batch", "seq_len", "hidden_dim", "state_dim", "op_kind", "emit_scaffold"},
+                "proofline_discover(semiring)",
+            )
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
+            return analyze_semiring_and_recurrence(
+                _req_nonempty_str(args, "kind"),
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                batch=_req_strict_int(args, "batch", 1, min_val=1),
+                seq_len=_req_strict_int(args, "seq_len", 4096, min_val=2),
+                hidden_dim=_req_strict_int(args, "hidden_dim", 2048, min_val=1),
+                state_dim=_req_strict_int(args, "state_dim", 64, min_val=1),
+                op_kind=_req_nonempty_str(args, "op_kind", "softmax"),
+                emit_scaffold=_req_strict_bool(args, "emit_scaffold", True),
+            )
+        if act_d == "fx":
+            _reject_unknown_keys(
+                args,
+                {"action", "target", "input_shape", "gpu", "dtype", "verify_numeric"},
+                "proofline_discover(fx)",
+            )
+            import torch
+            from .cli import _instantiate_model, parse_input_spec
+
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
+            _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
+            raw_in = _req_nonempty_str(args, "input_shape")
+            segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
+            if not segs:
+                raise ValueError(f"'input_shape' must contain at least one shape spec, got {raw_in!r}")
+            def _mat_one_mcp(seg_s: str) -> Any:
+                sp = parse_input_spec(seg_s)
+                if torch.is_tensor(sp):
+                    return torch.randn(tuple(sp.shape), dtype=torch.float32)
+                return torch.randn(*sp)
+            ex_in: Any = tuple(_mat_one_mcp(seg) for seg in segs) if len(segs) > 1 else _mat_one_mcp(segs[0])
+            _, rep_fx = discover_fx_rewrites(
+                mod,
+                ex_in,
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                verify_numeric=_req_strict_bool(args, "verify_numeric", True),
+            )
+            return rep_fx
+        raise ValueError(f"unsupported proofline_discover action: {act_d!r}")
 
     raise KeyError(f"unknown tool: {name}")
 
