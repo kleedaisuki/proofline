@@ -129,7 +129,7 @@ print(round(report["W_GFLOP"], 1))
 
 ## 命令入口与多格式前端
 
-Proofline 提供 15 个面向任务的动词子命令（同时 100% 向下兼容全部历史 `--model` / `--llm` 扁平参数）：
+Proofline 提供 16 个面向任务的动词子命令（同时 100% 向下兼容全部历史 `--model` / `--llm` 扁平参数）：
 
 | 子命令 | 用途 | 支持对象 |
 | --- | --- | --- |
@@ -138,6 +138,7 @@ Proofline 提供 15 个面向任务的动词子命令（同时 100% 向下兼容
 | `proofline diff <A> <B>` | 双模型或双硬件（`--gpu-b`）并排对比、PR Markdown 表格、`--fail-on-regression PCT` | 任意 `check` 对象 |
 | `proofline gap [target]` | 实测校准记分卡（`--scorecard`）、TorchInductor 融合断层对比（`--inductor-code`）、Chrome Trace 归因（`--from-trace`），以及真实硬件证据对账（`--ncu-csv`、`--sass`、`--inductor-cache`、`--ptxas-log`） | PyTorch 模型 / profiler JSON / NCU CSV / SASS / Inductor 缓存 |
 | `proofline plan <target>` | `--mode lora`（LoRA/QLoRA）、`grpo`（RLVR 后训练）、`diffusion`（多步去噪/CFG）、`train`（6 阶段训练饱和）、`parallel`（6D 并行推荐）、`fuse`（融合蓝图，`--backward`） | PyTorch 模块、LLM 预设、HF `config.json` |
+| `proofline cluster <numbers\|train\|recommend-train\|serve\|reconcile>` | 千卡至万卡级集群延迟天梯（`numbers`，AI 集群版 Jeff Dean 延迟表）、四层 NVL72/Clos 训练有效吞吐与 DualPipe/DeepEP/慢节点/ETTR 及 Z3 核验（`train`、`recommend-train`）、PD 分离 KV 传输网/P99 排队/自适应循环深度推理（`serve`），以及 NCCL/Flight Recorder/训练与推理生产日志对账（`reconcile`），全系支持 `--html` | LLM 预设、HF `config.json`、Kineto/NCCL JSON、Flight Recorder 转储、CSV/JSONL 日志 |
 | `proofline blueprint <target> --input SHAPE` | 零 GPU 启发式融合蓝图规划器：2D SRAM Halo 分块、Min-Cut L2 粗尺度割边、FlashAttention/FlashDecoding（`Br, Bc, split_kv, GQA`）、Eval 静态缓存（`Cached 2D FFT`）、`--backward` 前反向联合 `dX`/`dW` 拆解与激活重计算、`--html` 交互报告、Mermaid 拓扑与成对 `torch.autograd.Function` 任务单 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
 | `proofline optimize <target> --input SHAPE` | 分层底层 GPU 优化规划器（`--depth graph\|kernel\|warp\|instruction`）：张量步长/16B 向量化与 32B Warp 合并、32-bank SMEM 填充与 CuTe XOR Swizzle、GEMM/1x1-Conv + Attention/归约调度搜索、跨核边界与持久 Megakernel 分析（`P0..P4`）、寄存器悬崖 Occupancy、`--html` 交互图表、`--z3`、`--emit-triton`，以及 `--ptx` / `--ptxas-log` / `--ncu-csv` / `--sass` / `--inductor-cache` / `--from-trace` 对账 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
 | `proofline schedule <family>` | 独立零 GPU 底层调度求解器：支持 `attention`（FA/GQA/MLA/Paged-KV/split-KV + SFU `exp2` 占比）、`moe`（Grouped GEMM 路由偏斜）、`reduction`（RMSNorm/LayerNorm/Softmax/CE 持久驻留与两趟归约拐点）与 `gemm` | 独立算子形状与路由分布参数 |
@@ -147,7 +148,7 @@ Proofline 提供 15 个面向任务的动词子命令（同时 100% 向下兼容
 | `proofline verify-ptx <target>` | 静态/符号 PTX 与 Triton 规则审计：HB 屏障顺序、SMEM/TMA/`wgmma` 数据竞争、分支死锁、Z3 `int32`/循环/TMA 反例与归纳浮点舍入界，以及 `--perf` 静态 PTX 性能与 `--ptxas-log` 编译期寄存器/溢写审计（`--strict`、`--json`） | `.ptx` 文件或 `@triton.jit`（`file.py:kernel`） |
 | `proofline lint-triton <fn>` | 上卡前静态审计 `@triton.jit` 核的 Roofline、SM 波次填充、SMEM 上限、2 的幂、原子操作与掩码 | `@triton.jit` 核函数（`file.py:kernel`） |
 | `proofline calibrate` | `--measure` 15 秒实机标定、`--inspect <json>` 核验、`--submit <json>` 生成社区脱敏提交片段 | 本地 CUDA / MPS / CPU |
-| `proofline mcp` | 纯标准库实现的 JSON-RPC 2.0 stdio MCP 服务，向编码代理暴露 14 个零显存诊断、蓝图、底层优化、非 GEMM 调度、硬件对账、实测门禁、自动优化闭环、误差定位与 PTX 审计工具 | Claude Code、Codex、Cursor、Antigravity |
+| `proofline mcp` | 纯标准库实现的 JSON-RPC 2.0 stdio MCP 服务，向编码代理暴露 15 个零显存诊断、集群级训练/推理、蓝图、底层优化、非 GEMM 调度、硬件对账、实测门禁、自动优化闭环、误差定位与 PTX 审计工具 | Claude Code、Codex、Cursor、Antigravity |
 
 融合蓝图、分层优化、非 GEMM 调度、配对实测、自动优化闭环与算子误差定位运行示例：
 
@@ -160,6 +161,9 @@ proofline gap --ncu-csv ncu.csv --sass kernel.sass --inductor-cache .triton/cach
 proofline bench baseline.py:Model candidate.py:Model --input 1,256,512 --dtype bf16 --fail-on-regression 2
 proofline autoloop prune --baseline baseline.py:Model --candidates cand1.py:Model cand2.py:Model --input 1,256,512 --gpu rtx5090_measured
 proofline locate-error baseline.py:Model candidate.py:Model --input 4,128,512 --dtype bf16
+proofline cluster numbers --gpu gb200 --world-size 2048 --html cluster_ladder.html
+proofline cluster train deepseek-v3 --gpu gb200 --world-size 2048 --tp 1 --pp 16 --ep 64 --quant fp8 --schedule dualpipe --deepep --z3
+proofline cluster serve deepseek-v3 --gpu gb200 --world-size 1024 --decode-ep 64 --loop-depth-dist 1:0.7,4:0.2,8:0.08,16:0.02
 proofline verify-ptx kernel.ptx --arch sm_120 --perf --ptxas-log ptxas.log --strict
 ```
 
@@ -249,8 +253,9 @@ proofline calibrate --submit profiles/my-gpu.json
 ## CI 性能门禁、交互式 HTML 报告与 MCP 服务
 
 - **零 GPU GitHub Actions PR 性能回归门禁**（[`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)）：在免费 CPU runner 上几秒跑完基线与候选分支对比，自动输出 Markdown 表格至 `$GITHUB_STEP_SUMMARY`，延迟下界退化超过 `max-regression-pct` 即返回非零退出码。
-- **单文件离线交互式 HTML 报告（`--html report.html`）**：已覆盖 `check`、`fit`、`diff`、`optimize` 与 `blueprint`，零外部 CDN 依赖，内嵌对数 Roofline 散点图、寄存器 Occupancy 悬崖曲线、32-bank SMEM 朴素 vs. CuTe XOR Swizzle 可视化、顺序核 vs. 持久 Megakernel 边界时间轴、反事实 Pareto 柱状图、核函数资源条与硬件证据对账表。
-- **内置编码代理 MCP Server（`proofline mcp`）**：纯标准库实现的 JSON-RPC 2.0 stdio MCP 传输（无需额外安装 MCP SDK），向编码代理暴露 14 个工具（`proofline_check`、`proofline_fit`、`proofline_diff`、`proofline_advise`、`proofline_plan`、`proofline_lint_triton`、`proofline_blueprint`、`proofline_verify_ptx`、`proofline_optimize`、`proofline_schedule`、`proofline_reconcile`、`proofline_bench`、`proofline_autoloop`、`proofline_locate_error`）。
+- **单文件离线交互式 HTML 报告（`--html report.html`）**：已覆盖 `check`、`fit`、`diff`、`optimize`、`blueprint` 与 `cluster`，零外部 CDN 依赖，内嵌对数 Roofline 散点图、AI 集群延迟天梯、寄存器 Occupancy 悬崖曲线、32-bank SMEM 朴素 vs. CuTe XOR Swizzle 可视化、顺序核 vs. 持久 Megakernel 边界时间轴、反事实 Pareto 柱状图、核函数资源条与硬件/集群证据对账表。
+- **内置编码代理 MCP Server（`proofline mcp`）**：纯标准库实现的 JSON-RPC 2.0 stdio MCP 传输（无需额外安装 MCP SDK），向编码代理暴露 15 个工具（`proofline_check`、`proofline_fit`、`proofline_diff`、`proofline_advise`、`proofline_plan`、`proofline_lint_triton`、`proofline_blueprint`、`proofline_verify_ptx`、`proofline_optimize`、`proofline_schedule`、`proofline_reconcile`、`proofline_bench`、`proofline_autoloop`、`proofline_locate_error`、`proofline_cluster`）。
+- **千卡至万卡级集群训练、推理与生产日志对账（`proofline cluster`、`proofline_cluster` MCP，v2.2.0）**：将 Proofline 扩展至数千至数万张 GPU 的生产环境循环与推理分析（`proofline/cluster_scale.py`，核心零 NumPy 依赖）——内置参数化 **AI 集群版“每个系统工程师都该知道的数字”延迟天梯**（`cluster_latency_numbers`，横跨亚纳秒寄存器、NVL72、Leaf/Spine Clos、NVMe/Lustre 检查点、跨数据中心 WAN 与集群 MTBF）、**四层拥塞感知集合通信**（`analyze_cluster_collective`，覆盖 NVL72/XGMI/ICI 超节点域、Clos 超售比、ECMP 哈希极化、PFC 拥塞折损与 EP+DP 并发 Spine 带宽竞争）、**万卡生产训练有效吞吐与 ETTR**（`analyze_cluster_training` / `recommend_cluster_training` / `prove_cluster_training_z3`，涵盖 `1F1B`/`Interleaved`/`Zero-Bubble`/`DualPipe`、DeepEP 异步重叠、极值慢节点拖尾、Young–Daly 最优检查点周期与工程抓手 ROI 排序）、**大规模分离式推理与自适应深度批处理**（`analyze_cluster_inference` / `analyze_adaptive_depth_batching`，涵盖 Prefill→Decode KV 缓存 RDMA/NIXL 传输与链路饱和、G/G/c P50/P95/P99 排队延迟、多副本 Prefix Cache 路由衰减，以及变步长循环模型的同步拖尾 vs. 连续深度批处理收益），以及 **生产级轨迹与遥测对账**（`reconcile_cluster_evidence`，解析 Kineto/NCCL Trace、PyTorch Flight Recorder 转储与训练/推理生产日志并归因至 9 个瓶颈桶）。
 - **通用自动优化闭环与算子误差定位器（`proofline autoloop`、`proofline locate-error`，v2.1.0）**：将 Roofline 分析升级为可驱动自动优化的闭环底座（`proofline/autoloop.py`）——在 CPU 端完成可行性剪枝与 Pareto 候选排序，利用带留一误差（LOO）追踪的在线残差校准器（`OnlineResidualCalibrator`）实时贴合实测延迟，结合 Roofline 差距归因与早停判据（`diagnose_optimization_gap`）在有状态 `OptimizationSession` 中只晋级通过数值门禁与 95% 置信区间的真实加速；同时配套算子级数值误差定位器（`proofline/error_locator.py`），通过逐层前向 Hook 偏差追踪、FP32 因果替换与量化输入反事实对照（区分单纯放大上游误差的层与真正源头）、可控根因探针（TF32 截断、非有限溢出、精度/累加损失、非确定性竞争、公式缺陷）及可选静态 PTX/ULP 复核，直接给出罪魁祸首层与根因分类。
 - **分层底层 GPU 优化与硬件证据闭环（`proofline optimize`、`proofline schedule`、`proofline bench`，v2.0.0）**：把图级下界下沉到核函数/Warp/指令四层——含分架构 ISA 与 Occupancy 模型（`proofline/arch_specs.py`）、张量步长/16B 对齐/32B Warp 扇区与 32-bank SMEM 填充及 CuTe XOR Swizzle（`proofline/layout_analyzer.py`）、GEMM/1x1-Conv（`proofline/schedule_solver.py`）以及 **Attention/GQA/MLA/Paged-KV**、**MoE Grouped GEMM** 与 **行融合归约** 求解器（`proofline/non_gemm_solvers.py`）、**跨核边界税与持久 Megakernel 分析**（`proofline/megakernel.py`——拆解核启动、Grid Drain、尾波气泡与 `Store || Load` 掩盖，并给出 SMEM/寄存器并集可行性墙）、真实 **Nsight Compute CSV + SASS 反汇编 + TorchInductor/Triton 缓存对账**（`proofline/hw_evidence.py`），以及可选的 **L2 清缓存交替配对实测 + FP32 数值门禁与 95% 置信区间**（`proofline/bench.py`）。所有输出均按条款标注证据等级（`STATIC` / `DERIVED` / `ESTIMATED` / `COMPILED` / `MEASURED`，成对候选加速在验证通过前严格保持 `UNMEASURED`）。
 - **零 GPU 融合蓝图规划器（`proofline blueprint`、`plan_fusion_blueprint`，v1.9.0）**：自动把可追踪 PyTorch 计算图划分为启发式融合蓝图，输出 SM 资源合约（SMEM + 寄存器压力与 Occupancy 护栏）、2D 重叠 SRAM Halo 分块（识别循环步 `k=0..3` 寄存器复用）、Min-Cut 粗尺度 L2 驻留割边（自动将 `BilinearUp` 融进下游消费核）、`eval, no_grad` 静态权重缓存（`Cached 2D FFT`）、**Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** 分块方案（`Br, Bc, split_kv` 及 `causal/softcap/bias` 在线融合），以及 **前反向联合与激活重计算规划（`--backward`、`--recompute auto|store_all|recompute_cheap`，`auto` 下按 `--mem-budget-mb` 预算自动降级）**——权衡 `save_to_hbm` 与 `recompute_in_bwd`（注意力仅存紧凑 `LSE`、跳过 $N^2$ 分数矩阵），分离关键路径 `dX` 与并行旁路 `dW`（DWConv 拆为独立两阶段归约核），融合残差扇入梯度累加，直接产出含 `Forward`/`Backward` 子图的 Mermaid 流程图与成对 `torch.autograd.Function` 实现任务单。

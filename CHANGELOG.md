@@ -2,6 +2,20 @@
 
 All notable changes to Proofline are documented here.
 
+## v2.2.0
+
+### Added
+- **1k–10k+ GPU Production Cluster Engine (`proofline/cluster_scale.py`, `proofline cluster`, `proofline_cluster` MCP, `render_cluster_html_report`)**:
+  - **AI-Cluster "Numbers Everyone Should Know" Latency Hierarchy (`cluster_latency_numbers`, `format_cluster_latency_numbers`)**: Parametric sub-nanosecond-to-hour latency & bandwidth ladder across Register/SMEM/L2/HBM, CUDA Graph/Eager launch, NVLink/NVL72/XGMI/ICI scale-up domains, Grace C2C/PCIe host transfers, Leaf-rail & oversubscribed Spine/Clos RDMA, 1-sequence MLA/GQA KV transfers, local NVMe & parallel FS full-model checkpoints, synchronous straggler tails, cross-DC WAN RTT, and cluster MTBF fault recovery.
+  - **4-Tier Topology & Congestion-Aware Collectives (`ClusterTopologySpec`, `CLUSTER_TOPOLOGY_PRESETS`, `analyze_cluster_collective`)**: Presets for `gb200_nvl72_ib_xdr`, `h100_8gpu_ib_ndr_rail`, `h100_8gpu_ib_ndr_oversub2x`, `b200_8gpu_roce400`, `mi355x_8gpu_roce400`, and `tpu_v6e_pod`; models scale-up domain locality, leaf radix, spine oversubscription, ECMP hash polarization, PFC congestion penalties, DeepEP hierarchical overlap, and concurrent EP + DP/FSDP fabric sharing.
+  - **Production Training Loops, Stragglers & Reliability ETTR (`analyze_cluster_training`, `recommend_cluster_training`, `prove_cluster_training_z3`)**: Models 6D parallelism across `1,024–32,768+` GPUs with `1F1B`, `interleaved_1f1b`, `zero_bubble`, and `dualpipe` overlap schedules, DeepEP async overlap, Gumbel/normal extreme-value straggler tails, GPU/node MTBF scaling, async NVMe vs. sync Lustre/object-store checkpoints, Young–Daly optimal checkpoint intervals, wall-clock Goodput MFU (`ETTR`), ranked ROI sensitivity levers, and Z3 UNSAT conflict-core verification.
+  - **Production Disaggregated Inference & Adaptive-Depth Looped Models (`analyze_cluster_inference`, `analyze_adaptive_depth_batching`)**: Models Colocated vs. Prefill–Decode (PD) Disaggregated fleets (`64–10,000+` GPUs) with Wide-EP decode, Prefill→Decode KV-cache transfer paths (`scale_up_nvlink`, `leaf_rdma_nixl`, `spine_rdma_nixl`) & fabric saturation, layerwise KV streaming, Allen–Cunneen `G/G/c` & overflow-safe Erlang-C P50/P95/P99 TTFT/TPOT queuing bounds, distributed prefix-cache router hit decay (`kv_aware_hash` vs. `round_robin`), and exact order-statistic modeling for adaptive-depth / looped transformers (`synchronous` straggler waste vs. `continuous_depth` batching).
+  - **Cluster Production Evidence Parsers & Reconciliation (`parse_nccl_trace`, `parse_flight_recorder`, `parse_cluster_training_log`, `parse_serving_latency_log`, `reconcile_cluster_evidence`)**: Pure-Python zero-NumPy parsers for Kineto/NCCL Chrome traces (with exact interval-union compute/comm overlap), PyTorch Flight Recorder collective dumps, and training/serving JSON/JSONL/CSV telemetry, emitting `CONFIRMED`/`WARN`/`REFUTED`/`UNVERIFIED` checks and 9-bucket gap attribution.
+  - **Offline Cluster HTML Visualizer (`render_cluster_html_report`)**: Self-contained HTML/SVG reports across all cluster subcommands (`--html`).
+
+### Changed
+- Expanded CLI to 16 task-oriented subcommands (`+ cluster`) and MCP server to 15 tools (`+ proofline_cluster`).
+
 ## v2.1.0
 
 ### Added

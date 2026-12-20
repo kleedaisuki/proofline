@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 from .advisor import (
     GraphPrescription,
@@ -33,6 +33,29 @@ from .canonical import (
     evaluate_canonical_bounds,
     optimize_fx_module,
     trace_canonical_dag,
+)
+from .cluster_scale import (
+    CLUSTER_STORAGE_PRESETS,
+    CLUSTER_TOPOLOGY_PRESETS,
+    ClusterReliabilitySpec,
+    ClusterStorageSpec,
+    ClusterTopologySpec,
+    analyze_adaptive_depth_batching,
+    analyze_cluster_collective,
+    analyze_cluster_inference,
+    analyze_cluster_training,
+    cluster_latency_numbers,
+    format_cluster_latency_numbers,
+    format_cluster_report,
+    infer_cluster_storage,
+    infer_cluster_topology,
+    parse_cluster_training_log,
+    parse_flight_recorder,
+    parse_nccl_trace,
+    parse_serving_latency_log,
+    prove_cluster_training_z3,
+    recommend_cluster_training,
+    reconcile_cluster_evidence,
 )
 from .custom_ops import (
     CustomModuleSpec,
@@ -157,6 +180,7 @@ from .reporting import (
     diff_reports,
     format_diff_markdown,
     render_blueprint_html_report,
+    render_cluster_html_report,
     render_html_report,
     render_optimize_html_report,
 )
@@ -194,6 +218,28 @@ __all__ = [
     "render_html_report",
     "render_optimize_html_report",
     "render_blueprint_html_report",
+    "render_cluster_html_report",
+    "ClusterTopologySpec",
+    "CLUSTER_TOPOLOGY_PRESETS",
+    "ClusterStorageSpec",
+    "CLUSTER_STORAGE_PRESETS",
+    "ClusterReliabilitySpec",
+    "infer_cluster_topology",
+    "infer_cluster_storage",
+    "cluster_latency_numbers",
+    "format_cluster_latency_numbers",
+    "analyze_cluster_collective",
+    "analyze_cluster_training",
+    "recommend_cluster_training",
+    "prove_cluster_training_z3",
+    "analyze_adaptive_depth_batching",
+    "analyze_cluster_inference",
+    "parse_nccl_trace",
+    "parse_flight_recorder",
+    "parse_cluster_training_log",
+    "parse_serving_latency_log",
+    "reconcile_cluster_evidence",
+    "format_cluster_report",
     "diff_reports",
     "format_diff_markdown",
     "parse_ncu_csv",

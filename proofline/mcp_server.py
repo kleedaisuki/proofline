@@ -628,6 +628,215 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "proofline_cluster",
+        "description": (
+            "Production-scale (1k-10k+ GPU) AI cluster analyzer: Jeff-Dean-style AI-cluster latency hierarchy ('numbers'), "
+            "4-tier Clos/NVL72 training goodput with DualPipe/DeepEP/straggler/ETTR & Z3 ('train', 'recommend_train'), "
+            "PD-disaggregated inference with KV transfer fabric, P99 G/G/c queuing & adaptive-depth batching ('serve'), "
+            "and production NCCL/Flight-Recorder/training/serving telemetry reconciliation ('reconcile')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["numbers", "train", "recommend_train", "serve", "reconcile"]},
+                "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "gpu": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "gb200"},
+                "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "storage": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "world_size": {"type": "integer", "minimum": 1, "default": 1024},
+                "quant": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "prompt_len": {"type": "integer", "minimum": 1},
+                "kv_dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "cross_dc_rtt_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                "dp": {"type": "integer", "minimum": 1},
+                "tp": {"type": "integer", "minimum": 1},
+                "pp": {"type": "integer", "minimum": 1},
+                "cp": {"type": "integer", "minimum": 1},
+                "ep": {"type": "integer", "minimum": 1},
+                "zero_stage": {"type": "integer", "minimum": 0, "maximum": 3},
+                "seq_len": {"type": "integer", "minimum": 1},
+                "global_batch_seqs": {"type": "integer", "minimum": 1},
+                "micro_batch_seqs": {"type": "integer", "minimum": 1},
+                "pipeline_schedule": {"type": "string", "enum": ["1f1b", "interleaved_1f1b", "zero_bubble", "dualpipe"]},
+                "vpp_chunks": {"type": "integer", "minimum": 1},
+                "deepep_overlap": {"type": "boolean"},
+                "sequence_parallel": {"type": "boolean"},
+                "activation_checkpointing": {"type": "string", "enum": ["none", "selective", "full"]},
+                "moe_skew_factor": {"type": "number", "minimum": 1.0},
+                "checkpoint_mode": {"type": "string", "enum": ["async_local_nvme", "async_parallel_fs", "sync_parallel_fs", "sync_object_store"]},
+                "gpu_afr": {"type": "number", "minimum": 0.0, "maximum": 20.0},
+                "restart_recovery_min": {"type": "number", "minimum": 0.0},
+                "rank_jitter_cv": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "use_z3": {"type": "boolean"},
+                "min_goodput_mfu_pct": {"type": "number", "minimum": 0.0, "maximum": 100.0},
+                "min_ettr": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
+                "mode": {"type": "string", "enum": ["auto", "colocated", "pd_disaggregated"]},
+                "prefill_tp": {"type": "integer", "minimum": 1},
+                "prefill_ep": {"type": "integer", "minimum": 1},
+                "decode_tp": {"type": "integer", "minimum": 1},
+                "decode_ep": {"type": "integer", "minimum": 1},
+                "prompt_len_cv": {"type": "number", "minimum": 0.0, "maximum": 5.0},
+                "gen_len": {"type": "integer", "minimum": 1},
+                "gen_len_cv": {"type": "number", "minimum": 0.0, "maximum": 5.0},
+                "request_mix": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+                "arrival_qps": {"type": "number", "exclusiveMinimum": 0.0},
+                "ttft_p99_slo_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                "tpot_p99_slo_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                "base_prefix_hit_rate": {"type": "number", "minimum": 0.0, "maximum": 0.99},
+                "prefix_router": {"type": "string", "enum": ["kv_aware_hash", "round_robin"]},
+                "kv_transfer_path": {"type": "string", "enum": ["auto", "scale_up_nvlink", "leaf_rdma_nixl", "spine_rdma_nixl"]},
+                "layerwise_kv_transfer": {"type": "boolean"},
+                "chunked_prefill": {"type": "boolean"},
+                "loop_depth_dist": {"type": "object", "minProperties": 1},
+                "depth_batching_mode": {"type": "string", "enum": ["compare", "synchronous", "continuous_depth"]},
+                "prediction": {"type": "object"},
+                "nccl_trace": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
+                "flight_recorder": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
+                "training_log": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
+                "serving_log": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
+                "tolerance_pct": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 200.0},
+            },
+            "required": ["action"],
+            "allOf": [
+                {
+                    "if": {"properties": {"action": {"const": "numbers"}}},
+                    "then": {
+                        "properties": {
+                            "action": {"const": "numbers"},
+                            "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "storage": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "world_size": {"type": "integer", "minimum": 1},
+                            "prompt_len": {"type": "integer", "minimum": 1},
+                            "kv_dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "cross_dc_rtt_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "train"}}},
+                    "then": {
+                        "required": ["action", "model"],
+                        "properties": {
+                            "action": {"const": "train"},
+                            "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "storage": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "world_size": {"type": "integer", "minimum": 1},
+                            "dp": {"type": "integer", "minimum": 1},
+                            "tp": {"type": "integer", "minimum": 1},
+                            "pp": {"type": "integer", "minimum": 1},
+                            "cp": {"type": "integer", "minimum": 1},
+                            "ep": {"type": "integer", "minimum": 1},
+                            "zero_stage": {"type": "integer", "minimum": 0, "maximum": 3},
+                            "seq_len": {"type": "integer", "minimum": 1},
+                            "global_batch_seqs": {"type": "integer", "minimum": 1},
+                            "micro_batch_seqs": {"type": "integer", "minimum": 1},
+                            "quant": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "pipeline_schedule": {"type": "string", "enum": ["1f1b", "interleaved_1f1b", "zero_bubble", "dualpipe"]},
+                            "vpp_chunks": {"type": "integer", "minimum": 1},
+                            "deepep_overlap": {"type": "boolean"},
+                            "sequence_parallel": {"type": "boolean"},
+                            "activation_checkpointing": {"type": "string", "enum": ["none", "selective", "full"]},
+                            "moe_skew_factor": {"type": "number", "minimum": 1.0},
+                            "checkpoint_mode": {"type": "string", "enum": ["async_local_nvme", "async_parallel_fs", "sync_parallel_fs", "sync_object_store"]},
+                            "gpu_afr": {"type": "number", "minimum": 0.0, "maximum": 20.0},
+                            "restart_recovery_min": {"type": "number", "minimum": 0.0},
+                            "rank_jitter_cv": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                            "use_z3": {"type": "boolean"},
+                            "min_goodput_mfu_pct": {"type": "number", "minimum": 0.0, "maximum": 100.0},
+                            "min_ettr": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "recommend_train"}}},
+                    "then": {
+                        "required": ["action", "model"],
+                        "properties": {
+                            "action": {"const": "recommend_train"},
+                            "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "storage": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "world_size": {"type": "integer", "minimum": 1},
+                            "seq_len": {"type": "integer", "minimum": 1},
+                            "global_batch_seqs": {"type": "integer", "minimum": 1},
+                            "quant": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "serve"}}},
+                    "then": {
+                        "required": ["action", "model"],
+                        "properties": {
+                            "action": {"const": "serve"},
+                            "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "world_size": {"type": "integer", "minimum": 1},
+                            "quant": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "mode": {"type": "string", "enum": ["auto", "colocated", "pd_disaggregated"]},
+                            "prefill_tp": {"type": "integer", "minimum": 1},
+                            "prefill_ep": {"type": "integer", "minimum": 1},
+                            "decode_tp": {"type": "integer", "minimum": 1},
+                            "decode_ep": {"type": "integer", "minimum": 1},
+                            "prompt_len": {"type": "integer", "minimum": 1},
+                            "prompt_len_cv": {"type": "number", "minimum": 0.0, "maximum": 5.0},
+                            "gen_len": {"type": "integer", "minimum": 1},
+                            "gen_len_cv": {"type": "number", "minimum": 0.0, "maximum": 5.0},
+                            "request_mix": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+                            "arrival_qps": {"type": "number", "exclusiveMinimum": 0.0},
+                            "ttft_p99_slo_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                            "tpot_p99_slo_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                            "base_prefix_hit_rate": {"type": "number", "minimum": 0.0, "maximum": 0.99},
+                            "prefix_router": {"type": "string", "enum": ["kv_aware_hash", "round_robin"]},
+                            "kv_transfer_path": {"type": "string", "enum": ["auto", "scale_up_nvlink", "leaf_rdma_nixl", "spine_rdma_nixl"]},
+                            "layerwise_kv_transfer": {"type": "boolean"},
+                            "chunked_prefill": {"type": "boolean"},
+                            "moe_skew_factor": {"type": "number", "minimum": 1.0},
+                            "rank_jitter_cv": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                            "loop_depth_dist": {"type": "object", "minProperties": 1},
+                            "depth_batching_mode": {"type": "string", "enum": ["compare", "synchronous", "continuous_depth"]},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "reconcile"}}},
+                    "then": {
+                        "required": ["action"],
+                        "anyOf": [
+                            {"required": ["nccl_trace"]},
+                            {"required": ["flight_recorder"]},
+                            {"required": ["training_log"]},
+                            {"required": ["serving_log"]},
+                        ],
+                        "properties": {
+                            "action": {"const": "reconcile"},
+                            "prediction": {"type": "object"},
+                            "nccl_trace": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
+                            "flight_recorder": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
+                            "training_log": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
+                            "serving_log": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
+                            "tolerance_pct": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 200.0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            ],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -1858,6 +2067,216 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 seed=seed_raw,
                 ptx_source=ptx_e,
             )
+
+    if name == "proofline_cluster":
+        from .cli import _resolve_llm_config
+        from .cluster_scale import (
+            ClusterReliabilitySpec,
+            analyze_cluster_inference,
+            analyze_cluster_training,
+            cluster_latency_numbers,
+            prove_cluster_training_z3,
+            recommend_cluster_training,
+            reconcile_cluster_evidence,
+        )
+
+        act = _req_nonempty_str(args, "action")
+        if act == "numbers":
+            _reject_unknown_keys(
+                args,
+                {"action", "model", "gpu", "topology", "storage", "world_size", "prompt_len", "kv_dtype", "cross_dc_rtt_ms"},
+                "proofline_cluster(numbers)",
+            )
+            cfg = _resolve_llm_config(_req_nonempty_str(args, "model", "deepseek-v3"))
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "gb200"), command="proofline_cluster")
+            topo_s = _req_nonempty_str(args, "topology") if "topology" in args else None
+            stor_s = _req_nonempty_str(args, "storage") if "storage" in args else None
+            return cluster_latency_numbers(
+                gpu_o,
+                topology=topo_s,
+                storage=stor_s,
+                world_size=_req_strict_int(args, "world_size", 1024, min_val=1),
+                llm_config=cfg,
+                prompt_len=_req_strict_int(args, "prompt_len", 4096, min_val=1),
+                kv_dtype=_req_nonempty_str(args, "kv_dtype", "fp8"),
+                cross_dc_rtt_ms=_req_strict_float(args, "cross_dc_rtt_ms", 65.0, min_val=0.0, exclusive_min=True),
+            )
+        if act == "train":
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "model", "gpu", "topology", "storage", "world_size", "dp", "tp", "pp", "cp", "ep",
+                    "zero_stage", "seq_len", "global_batch_seqs", "micro_batch_seqs", "quant", "pipeline_schedule",
+                    "vpp_chunks", "deepep_overlap", "sequence_parallel", "activation_checkpointing",
+                    "moe_skew_factor", "checkpoint_mode", "gpu_afr", "restart_recovery_min", "rank_jitter_cv",
+                    "use_z3", "min_goodput_mfu_pct", "min_ettr",
+                },
+                "proofline_cluster(train)",
+            )
+            cfg = _resolve_llm_config(_req_nonempty_str(args, "model"))
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "gb200"), command="proofline_cluster")
+            rel = ClusterReliabilitySpec(
+                gpu_afr=_req_strict_float(args, "gpu_afr", 0.12, min_val=0.0, max_val=20.0),
+                restart_recovery_min=_req_strict_float(args, "restart_recovery_min", 12.0, min_val=0.0),
+                checkpoint_mode=_req_nonempty_str(args, "checkpoint_mode", "async_local_nvme"),
+                rank_jitter_cv=_req_strict_float(args, "rank_jitter_cv", 0.015, min_val=0.0, max_val=1.0),
+            )
+            rep = analyze_cluster_training(
+                cfg,
+                gpu_o,
+                world_size=_req_strict_int(args, "world_size", 1024, min_val=1),
+                dp=_req_strict_int(args, "dp", 1, min_val=1) if "dp" in args else None,
+                tp=_req_strict_int(args, "tp", 8, min_val=1),
+                pp=_req_strict_int(args, "pp", 8, min_val=1),
+                cp=_req_strict_int(args, "cp", 1, min_val=1),
+                ep=_req_strict_int(args, "ep", 1, min_val=1),
+                zero_stage=_req_strict_int(args, "zero_stage", 1, min_val=0, max_val=3),
+                seq_len=_req_strict_int(args, "seq_len", 4096, min_val=1),
+                global_batch_seqs=_req_strict_int(args, "global_batch_seqs", 1024, min_val=1),
+                micro_batch_seqs=_req_strict_int(args, "micro_batch_seqs", 1, min_val=1),
+                quant=_req_nonempty_str(args, "quant", "bf16"),
+                topology=_req_nonempty_str(args, "topology") if "topology" in args else None,
+                storage=_req_nonempty_str(args, "storage") if "storage" in args else None,
+                reliability=rel,
+                pipeline_schedule=_req_nonempty_str(args, "pipeline_schedule", "1f1b"),
+                vpp_chunks=_req_strict_int(args, "vpp_chunks", 2, min_val=1),
+                deepep_overlap=_req_strict_bool(args, "deepep_overlap", False),
+                sequence_parallel=_req_strict_bool(args, "sequence_parallel", True),
+                activation_checkpointing=_req_nonempty_str(args, "activation_checkpointing", "selective"),
+                moe_skew_factor=_req_strict_float(args, "moe_skew_factor", 1.25, min_val=1.0),
+            )
+            if _req_strict_bool(args, "use_z3", False):
+                rep["z3"] = prove_cluster_training_z3(
+                    rep,
+                    min_goodput_mfu_pct=_req_strict_float(args, "min_goodput_mfu_pct", 35.0, min_val=0.0, max_val=100.0),
+                    min_ettr=_req_strict_float(args, "min_ettr", 0.85, min_val=0.0, max_val=1.0),
+                )
+            return rep
+        if act == "recommend_train":
+            _reject_unknown_keys(
+                args,
+                {"action", "model", "gpu", "topology", "storage", "world_size", "seq_len", "global_batch_seqs", "quant", "top_k"},
+                "proofline_cluster(recommend_train)",
+            )
+            cfg = _resolve_llm_config(_req_nonempty_str(args, "model"))
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "gb200"), command="proofline_cluster")
+            return recommend_cluster_training(
+                cfg,
+                gpu_o,
+                world_size=_req_strict_int(args, "world_size", 1024, min_val=1),
+                seq_len=_req_strict_int(args, "seq_len", 4096, min_val=1),
+                global_batch_seqs=_req_strict_int(args, "global_batch_seqs", 1024, min_val=1),
+                quant=_req_nonempty_str(args, "quant", "bf16"),
+                topology=_req_nonempty_str(args, "topology") if "topology" in args else None,
+                storage=_req_nonempty_str(args, "storage") if "storage" in args else None,
+                top_k=_req_strict_int(args, "top_k", 5, min_val=1, max_val=20),
+            )
+        if act == "serve":
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "model", "gpu", "topology", "world_size", "quant", "mode",
+                    "prefill_tp", "prefill_ep", "decode_tp", "decode_ep",
+                    "prompt_len", "prompt_len_cv", "gen_len", "gen_len_cv", "request_mix",
+                    "arrival_qps", "ttft_p99_slo_ms", "tpot_p99_slo_ms", "base_prefix_hit_rate",
+                    "prefix_router", "kv_transfer_path", "layerwise_kv_transfer", "chunked_prefill",
+                    "moe_skew_factor", "rank_jitter_cv", "loop_depth_dist", "depth_batching_mode",
+                },
+                "proofline_cluster(serve)",
+            )
+            cfg = _resolve_llm_config(_req_nonempty_str(args, "model"))
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "gb200"), command="proofline_cluster")
+            req_mix = args.get("request_mix")
+            if "request_mix" in args:
+                if not isinstance(req_mix, list) or not req_mix:
+                    raise ValueError("request_mix must be a non-empty list of request bucket objects")
+                for idx_m, item_m in enumerate(req_mix):
+                    if not isinstance(item_m, dict):
+                        raise ValueError(f"request_mix[{idx_m}] must be an object")
+                    _reject_unknown_keys(item_m, {"weight", "prompt_len", "gen_len"}, f"request_mix[{idx_m}]")
+                    if "prompt_len" not in item_m or "gen_len" not in item_m:
+                        raise ValueError(f"request_mix[{idx_m}] requires 'prompt_len' and 'gen_len'")
+                    _req_strict_int(item_m, "prompt_len", 1, min_val=1)
+                    _req_strict_int(item_m, "gen_len", 1, min_val=1)
+                    if "weight" in item_m:
+                        _req_strict_float(item_m, "weight", 1.0, min_val=0.0, exclusive_min=True)
+            ld_dist = args.get("loop_depth_dist")
+            if "loop_depth_dist" in args:
+                if not isinstance(ld_dist, dict) or not ld_dist:
+                    raise ValueError("loop_depth_dist must be a non-empty object mapping positive step counts to probabilities")
+                for k_d, v_d in ld_dist.items():
+                    if isinstance(k_d, bool):
+                        raise ValueError("loop_depth_dist keys must be positive integers")
+                    try:
+                        di_k = int(str(k_d).strip(), 10)
+                    except ValueError as exc:
+                        raise ValueError(f"invalid loop_depth_dist key {k_d!r}") from exc
+                    if di_k < 1:
+                        raise ValueError(f"loop_depth_dist depth must be >= 1, got {di_k}")
+                    if isinstance(v_d, bool) or not isinstance(v_d, (int, float)) or not math.isfinite(float(v_d)) or float(v_d) < 0.0:
+                        raise ValueError(f"loop_depth_dist[{k_d!r}] must be a finite non-negative number")
+            return analyze_cluster_inference(
+                cfg,
+                gpu_o,
+                world_size=_req_strict_int(args, "world_size", 1024, min_val=1),
+                topology=_req_nonempty_str(args, "topology") if "topology" in args else None,
+                quant=_req_nonempty_str(args, "quant", "fp8"),
+                mode=_req_nonempty_str(args, "mode", "auto"),
+                prefill_tp=_req_strict_int(args, "prefill_tp", 1, min_val=1) if "prefill_tp" in args else None,
+                prefill_ep=_req_strict_int(args, "prefill_ep", 1, min_val=1),
+                decode_tp=_req_strict_int(args, "decode_tp", 1, min_val=1) if "decode_tp" in args else None,
+                decode_ep=_req_strict_int(args, "decode_ep", 1, min_val=1) if "decode_ep" in args else None,
+                prompt_len_mean=_req_strict_int(args, "prompt_len", 4096, min_val=1),
+                prompt_len_cv=_req_strict_float(args, "prompt_len_cv", 0.8, min_val=0.0, max_val=5.0),
+                gen_len_mean=_req_strict_int(args, "gen_len", 512, min_val=1),
+                gen_len_cv=_req_strict_float(args, "gen_len_cv", 0.6, min_val=0.0, max_val=5.0),
+                request_mix=req_mix,
+                arrival_qps=_req_strict_float(args, "arrival_qps", 1.0, min_val=0.0, exclusive_min=True) if "arrival_qps" in args else None,
+                ttft_p99_slo_ms=_req_strict_float(args, "ttft_p99_slo_ms", 2000.0, min_val=0.0, exclusive_min=True),
+                tpot_p99_slo_ms=_req_strict_float(args, "tpot_p99_slo_ms", 50.0, min_val=0.0, exclusive_min=True),
+                base_prefix_hit_rate=_req_strict_float(args, "base_prefix_hit_rate", 0.35, min_val=0.0, max_val=0.99),
+                prefix_router=_req_nonempty_str(args, "prefix_router", "kv_aware_hash"),
+                kv_transfer_path=_req_nonempty_str(args, "kv_transfer_path", "auto"),
+                layerwise_kv_transfer=_req_strict_bool(args, "layerwise_kv_transfer", True),
+                chunked_prefill=_req_strict_bool(args, "chunked_prefill", True),
+                moe_skew_factor=_req_strict_float(args, "moe_skew_factor", 1.25, min_val=1.0),
+                rank_jitter_cv=_req_strict_float(args, "rank_jitter_cv", 0.015, min_val=0.0, max_val=1.0),
+                loop_depth_dist=ld_dist,
+                depth_batching_mode=_req_nonempty_str(args, "depth_batching_mode", "compare"),
+            )
+        if act == "reconcile":
+            _reject_unknown_keys(
+                args,
+                {"action", "prediction", "nccl_trace", "flight_recorder", "training_log", "serving_log", "tolerance_pct"},
+                "proofline_cluster(reconcile)",
+            )
+            pred_v = args.get("prediction")
+            if "prediction" in args and not isinstance(pred_v, dict):
+                raise ValueError("prediction must be an object if provided")
+            ev_keys = ("nccl_trace", "flight_recorder", "training_log", "serving_log")
+            ev_vals: dict[str, Any] = {}
+            for ek in ev_keys:
+                if ek in args:
+                    ev_raw = args[ek]
+                    if isinstance(ev_raw, str):
+                        if not ev_raw.strip():
+                            raise ValueError(f"{ek} must be a non-empty string, object, or list")
+                    elif not isinstance(ev_raw, (dict, list)):
+                        raise ValueError(f"{ek} must be a non-empty string, object, or list")
+                    ev_vals[ek] = ev_raw
+                else:
+                    ev_vals[ek] = None
+            if all(v is None for v in ev_vals.values()):
+                raise ValueError("reconcile requires at least one of nccl_trace, flight_recorder, training_log, serving_log")
+            return reconcile_cluster_evidence(
+                pred_v,
+                nccl_trace=ev_vals["nccl_trace"],
+                flight_recorder=ev_vals["flight_recorder"],
+                training_log=ev_vals["training_log"],
+                serving_log=ev_vals["serving_log"],
+                tolerance_pct=_req_strict_float(args, "tolerance_pct", 20.0, min_val=0.0, exclusive_min=True, max_val=200.0),
+            )
+        raise ValueError(f"unsupported proofline_cluster action: {act!r}")
 
     raise KeyError(f"unknown tool: {name}")
 
