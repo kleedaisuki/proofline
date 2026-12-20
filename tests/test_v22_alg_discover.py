@@ -377,11 +377,25 @@ def test_discover_v22_deep_capabilities(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         discover_egraph_from_expr("A @ B", {"A": {"shape": [4, 5]}, "B": {"shape": [7, 8]}}, "h100")
 
-    # 4. Executable Blelloch O(log T) affine parallel prefix scan verified live against exact sequential loop
+    # 4. Executable Blelloch O(log T) affine parallel prefix scan verified live (even with triton absent on CPU CI!)
     sem = analyze_semiring_and_recurrence("mamba2", "h100", seq_len=128, hidden_dim=64, state_dim=16)
     p_ssd = tmp_path / "ssd_blelloch.py"
     p_ssd.write_text(sem["code"], encoding="utf-8")
-    m_ssd = _load_py_module(p_ssd, "ssd_blelloch")
+    orig_triton = sys.modules.get("triton")
+    orig_tl = sys.modules.get("triton.language")
+    sys.modules["triton"] = None  # type: ignore[assignment]
+    sys.modules["triton.language"] = None  # type: ignore[assignment]
+    try:
+        m_ssd = _load_py_module(p_ssd, "ssd_blelloch_notriton")
+    finally:
+        if orig_triton is None:
+            sys.modules.pop("triton", None)
+        else:
+            sys.modules["triton"] = orig_triton
+        if orig_tl is None:
+            sys.modules.pop("triton.language", None)
+        else:
+            sys.modules["triton.language"] = orig_tl
     a_seq = torch.rand(2, 13, 8) * 0.5 + 0.4
     b_seq = torch.randn(2, 13, 8)
     y_bl = m_ssd.blelloch_affine_scan_torch(a_seq, b_seq)
@@ -392,6 +406,11 @@ def test_discover_v22_deep_capabilities(tmp_path: Path) -> None:
         ys.append(h)
     y_seq = torch.stack(ys, dim=1)
     assert float((y_bl - y_seq).abs().max().item()) < 1e-5
+    # Also verify CPU fallback of launch_chunkwise_ssd_dual runs cleanly without Triton
+    y_ssd_cpu = m_ssd.launch_chunkwise_ssd_dual(
+        torch.randn(1, 20, 8), -torch.rand(1, 20) * 0.2, torch.randn(1, 20, 4), torch.randn(1, 20, 4)
+    )
+    assert tuple(y_ssd_cpu.shape) == (1, 20, 8) and bool(torch.isfinite(y_ssd_cpu).all().item())
 
     # 5. Multi-consumer FX passes: LlamaStyleBlock + MLAOutBlock + narrow bottleneck guard
     class _LlamaStyleBlock(nn.Module):
