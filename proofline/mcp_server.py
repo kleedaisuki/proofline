@@ -992,7 +992,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": {"type": "string", "enum": ["egraph", "einsum", "semiring", "fx"]},
+                "action": {"type": "string", "enum": ["egraph", "expr", "einsum", "semiring", "fx", "recurrence_fx"]},
             },
             "allOf": [
                 {
@@ -1037,6 +1037,24 @@ MCP_TOOLS: list[dict[str, Any]] = [
                             "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
                             "atomic_dims": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1}},
                             "verify_z3": {"type": "boolean"},
+                            "emit_code": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "expr"}}},
+                    "then": {
+                        "required": ["action", "expression", "tensors"],
+                        "properties": {
+                            "action": {"const": "expr"},
+                            "expression": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "tensors": {"type": "object"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "eval_mode": {"type": "boolean"},
+                            "verify_numeric": {"type": "boolean"},
+                            "max_rel_error_budget": {"type": "number", "exclusiveMinimum": 0.0},
                         },
                         "additionalProperties": False,
                     },
@@ -1071,6 +1089,140 @@ MCP_TOOLS: list[dict[str, Any]] = [
                             "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
                             "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
                             "verify_numeric": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "recurrence_fx"}}},
+                    "then": {
+                        "required": ["action", "target", "input_shape"],
+                        "properties": {
+                            "action": {"const": "recurrence_fx"},
+                            "target": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "input_shape": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "emit_scaffold": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            ],
+        },
+    },
+    {
+        "name": "proofline_autoopt",
+        "description": (
+            "Assisted autonomous operator optimization engine: run one-shot algorithmic discovery + "
+            "4-gate pre-GPU pruned candidate portfolio + paired benchmark harness ('plan'), manage "
+            "JSON-persisted multi-round calibrated optimization sessions ('init', 'propose', 'record', 'status'), "
+            "or translate PTX/ptxas/SASS/NCU/parity evidence into concrete mutated kernel configs & Triton code ('mutate')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["plan", "init", "propose", "record", "mutate", "status"]},
+            },
+            "allOf": [
+                {
+                    "if": {"properties": {"action": {"const": "plan"}}},
+                    "then": {
+                        "required": ["action", "spec"],
+                        "properties": {
+                            "action": {"const": "plan"},
+                            "spec": {"type": "object"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
+                            "max_candidates": {"type": "integer", "minimum": 1, "maximum": 16},
+                            "verify_numeric": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "init"}}},
+                    "then": {
+                        "required": ["action", "state_path", "spec"],
+                        "properties": {
+                            "action": {"const": "init"},
+                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "spec": {"type": "object"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
+                            "max_rounds": {"type": "integer", "minimum": 1, "maximum": 200},
+                            "patience": {"type": "integer", "minimum": 1, "maximum": 50},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "propose"}}},
+                    "then": {
+                        "required": ["action", "state_path"],
+                        "properties": {
+                            "action": {"const": "propose"},
+                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "batch_size": {"type": "integer", "minimum": 1, "maximum": 16},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "record"}}},
+                    "then": {
+                        "required": ["action", "state_path", "candidate_id", "measured_us"],
+                        "properties": {
+                            "action": {"const": "record"},
+                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "candidate_id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "measured_us": {"type": "number", "exclusiveMinimum": 0.0},
+                            "parity_passed": {"type": "boolean"},
+                            "max_abs_diff": {"type": "number", "minimum": 0.0},
+                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "sass_dump": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ncu_csv": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "error_report": {"type": "object"},
+                            "bench_report": {"type": "object"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "mutate"}}},
+                    "then": {
+                        "required": ["action", "spec", "current_config"],
+                        "properties": {
+                            "action": {"const": "mutate"},
+                            "spec": {"type": "object"},
+                            "current_config": {"type": "object"},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "floor_us": {"type": "number", "exclusiveMinimum": 0.0},
+                            "measured_us": {"type": "number", "exclusiveMinimum": 0.0},
+                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "sass_dump": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ncu_csv": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "error_report": {"type": "object"},
+                            "bench_report": {"type": "object"},
+                            "schedule_hint": {"type": "object"},
+                            "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "status"}}},
+                    "then": {
+                        "required": ["action", "state_path"],
+                        "properties": {
+                            "action": {"const": "status"},
+                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
                         },
                         "additionalProperties": False,
                     },
@@ -2627,9 +2779,12 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "proofline_discover":
         from .alg_discover import (
             analyze_semiring_and_recurrence,
+            detect_recurrence_semiring_in_module,
+            discover_egraph_from_expr,
             discover_egraph_rewrites,
             discover_fx_rewrites,
             solve_einsum_and_hbl_io,
+            synthesize_einsum_kernel,
         )
 
         act_d = _req_nonempty_str(args, "action")
@@ -2662,7 +2817,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if act_d == "einsum":
             _reject_unknown_keys(
                 args,
-                {"action", "equation", "dim_sizes", "gpu", "dtype", "atomic_dims", "verify_z3"},
+                {"action", "equation", "dim_sizes", "gpu", "dtype", "atomic_dims", "verify_z3", "emit_code"},
                 "proofline_discover(einsum)",
             )
             if "dim_sizes" not in args or not isinstance(args["dim_sizes"], dict):
@@ -2671,13 +2826,32 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(atoms_raw, list) or not all(isinstance(x, str) for x in atoms_raw):
                 raise ValueError("'atomic_dims' must be a list of single-character strings")
             gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
-            return solve_einsum_and_hbl_io(
+            fn_ein = synthesize_einsum_kernel if _req_strict_bool(args, "emit_code", False) else solve_einsum_and_hbl_io
+            return fn_ein(
                 _req_nonempty_str(args, "equation"),
                 args["dim_sizes"],
                 gpu_o,
                 dtype=_req_nonempty_str(args, "dtype", "bf16"),
                 atomic_dims=atoms_raw,
                 verify_z3=_req_strict_bool(args, "verify_z3", False),
+            )
+        if act_d == "expr":
+            _reject_unknown_keys(
+                args,
+                {"action", "expression", "tensors", "gpu", "dtype", "eval_mode", "verify_numeric", "max_rel_error_budget"},
+                "proofline_discover(expr)",
+            )
+            if "tensors" not in args or not isinstance(args["tensors"], dict):
+                raise ValueError("proofline_discover(expr) requires object 'tensors'")
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
+            return discover_egraph_from_expr(
+                _req_nonempty_str(args, "expression"),
+                args["tensors"],
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                eval_mode=_req_strict_bool(args, "eval_mode", True),
+                verify_numeric=_req_strict_bool(args, "verify_numeric", True),
+                max_rel_error_budget=_req_strict_float(args, "max_rel_error_budget", 1e-2, min_val=0.0, exclusive_min=True),
             )
         if act_d == "semiring":
             _reject_unknown_keys(
@@ -2726,7 +2900,145 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 verify_numeric=_req_strict_bool(args, "verify_numeric", True),
             )
             return rep_fx
+        if act_d == "recurrence_fx":
+            _reject_unknown_keys(
+                args,
+                {"action", "target", "input_shape", "gpu", "dtype", "emit_scaffold"},
+                "proofline_discover(recurrence_fx)",
+            )
+            import torch
+            from .cli import _instantiate_model, parse_input_spec
+
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
+            _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
+            raw_in = _req_nonempty_str(args, "input_shape")
+            segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
+            if not segs:
+                raise ValueError(f"'input_shape' must contain at least one shape spec, got {raw_in!r}")
+            def _mat_rec_mcp(seg_s: str) -> Any:
+                sp = parse_input_spec(seg_s)
+                return torch.randn(tuple(sp.shape), dtype=torch.float32) if torch.is_tensor(sp) else torch.randn(*sp)
+            ex_in_r: Any = tuple(_mat_rec_mcp(seg) for seg in segs) if len(segs) > 1 else _mat_rec_mcp(segs[0])
+            return detect_recurrence_semiring_in_module(
+                mod, ex_in_r, gpu_o, dtype=_req_nonempty_str(args, "dtype", "bf16"), emit_scaffold=_req_strict_bool(args, "emit_scaffold", True)
+            )
         raise ValueError(f"unsupported proofline_discover action: {act_d!r}")
+
+    if name == "proofline_autoopt":
+        from .op_autoopt import OperatorOptSession, auto_optimize_operator, mutate_kernel_from_evidence
+
+        act_a = _req_nonempty_str(args, "action")
+        if act_a == "plan":
+            _reject_unknown_keys(
+                args,
+                {"action", "spec", "gpu", "dtype", "target_efficiency", "max_candidates", "verify_numeric"},
+                "proofline_autoopt(plan)",
+            )
+            if "spec" not in args or not isinstance(args["spec"], dict):
+                raise ValueError("proofline_autoopt(plan) requires object 'spec'")
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_autoopt")
+            return auto_optimize_operator(
+                args["spec"],
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                target_efficiency=_req_strict_float(args, "target_efficiency", 0.85, min_val=0.1, max_val=1.0),
+                max_candidates=_req_strict_int(args, "max_candidates", 5, min_val=1, max_val=16),
+                verify_numeric=_req_strict_bool(args, "verify_numeric", True),
+            )
+        if act_a == "init":
+            _reject_unknown_keys(
+                args,
+                {"action", "state_path", "spec", "gpu", "dtype", "target_efficiency", "max_rounds", "patience"},
+                "proofline_autoopt(init)",
+            )
+            if "spec" not in args or not isinstance(args["spec"], dict):
+                raise ValueError("proofline_autoopt(init) requires object 'spec'")
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_autoopt")
+            sess = OperatorOptSession.create(
+                _req_nonempty_str(args, "state_path"),
+                args["spec"],
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                target_efficiency=_req_strict_float(args, "target_efficiency", 0.85, min_val=0.1, max_val=1.0),
+                max_rounds=_req_strict_int(args, "max_rounds", 8, min_val=1, max_val=200),
+                patience=_req_strict_int(args, "patience", 3, min_val=1, max_val=50),
+            )
+            return sess.status()
+        if act_a == "propose":
+            _reject_unknown_keys(args, {"action", "state_path", "batch_size"}, "proofline_autoopt(propose)")
+            return OperatorOptSession.load(_req_nonempty_str(args, "state_path")).propose_next_batch(
+                batch_size=_req_strict_int(args, "batch_size", 3, min_val=1, max_val=16)
+            )
+        if act_a == "record":
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "state_path", "candidate_id", "measured_us", "parity_passed",
+                    "max_abs_diff", "ptx_source", "ptxas_log", "sass_dump", "ncu_csv",
+                    "error_report", "bench_report",
+                },
+                "proofline_autoopt(record)",
+            )
+            if "measured_us" not in args:
+                raise ValueError("proofline_autoopt(record) requires 'measured_us'")
+            for dk_o in ("error_report", "bench_report"):
+                if dk_o in args and not isinstance(args[dk_o], dict):
+                    raise ValueError(f"'{dk_o}' must be an object if provided")
+            for sk_o in ("ptx_source", "ptxas_log", "sass_dump", "ncu_csv"):
+                if sk_o in args:
+                    _req_nonempty_str(args, sk_o)
+            return OperatorOptSession.load(_req_nonempty_str(args, "state_path")).record_trial(
+                _req_nonempty_str(args, "candidate_id"),
+                _req_strict_float(args, "measured_us", 1.0, min_val=0.0, exclusive_min=True),
+                parity_passed=_req_strict_bool(args, "parity_passed", True),
+                max_abs_diff=_req_strict_float(args, "max_abs_diff", 0.0, min_val=0.0) if "max_abs_diff" in args else None,
+                ptx_source=args.get("ptx_source"),
+                ptxas_log=args.get("ptxas_log"),
+                sass_dump=args.get("sass_dump"),
+                ncu_csv=args.get("ncu_csv"),
+                error_report=args.get("error_report"),
+                bench_report=args.get("bench_report"),
+            )
+        if act_a == "mutate":
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "spec", "current_config", "gpu", "dtype", "floor_us", "measured_us",
+                    "ptx_source", "ptxas_log", "sass_dump", "ncu_csv", "error_report",
+                    "bench_report", "schedule_hint", "target_efficiency",
+                },
+                "proofline_autoopt(mutate)",
+            )
+            for dk_m in ("spec", "current_config"):
+                if dk_m not in args or not isinstance(args[dk_m], dict):
+                    raise ValueError(f"proofline_autoopt(mutate) requires object '{dk_m}'")
+            for dk_opt in ("error_report", "bench_report", "schedule_hint"):
+                if dk_opt in args and not isinstance(args[dk_opt], dict):
+                    raise ValueError(f"'{dk_opt}' must be an object if provided")
+            for sk_opt in ("ptx_source", "ptxas_log", "sass_dump", "ncu_csv"):
+                if sk_opt in args:
+                    _req_nonempty_str(args, sk_opt)
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_autoopt")
+            return mutate_kernel_from_evidence(
+                args["spec"],
+                args["current_config"],
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                floor_us=_req_strict_float(args, "floor_us", 5.0, min_val=0.0, exclusive_min=True),
+                measured_us=_req_strict_float(args, "measured_us", 1.0, min_val=0.0, exclusive_min=True) if "measured_us" in args else None,
+                ptx_source=args.get("ptx_source"),
+                ptxas_log=args.get("ptxas_log"),
+                sass_dump=args.get("sass_dump"),
+                ncu_csv=args.get("ncu_csv"),
+                error_report=args.get("error_report"),
+                bench_report=args.get("bench_report"),
+                schedule_hint=args.get("schedule_hint"),
+                target_efficiency=_req_strict_float(args, "target_efficiency", 0.85, min_val=0.1, max_val=1.0),
+            )
+        if act_a == "status":
+            _reject_unknown_keys(args, {"action", "state_path"}, "proofline_autoopt(status)")
+            return OperatorOptSession.load(_req_nonempty_str(args, "state_path")).status()
+        raise ValueError(f"unsupported proofline_autoopt action: {act_a!r}")
 
     raise KeyError(f"unknown tool: {name}")
 

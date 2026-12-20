@@ -31,7 +31,7 @@ def _suppress_faketensor_logs():
 
 KNOWN_SUBCOMMANDS = frozenset(
     {
-        "check", "fit", "diff", "gap", "plan", "cluster", "discover", "forge", "blueprint", "optimize",
+        "check", "fit", "diff", "gap", "plan", "cluster", "discover", "forge", "autoopt", "blueprint", "optimize",
         "schedule", "bench", "autoloop", "locate-error", "verify-ptx", "calibrate", "lint-triton", "mcp",
     }
 )
@@ -2610,10 +2610,13 @@ def _cmd_discover(argv: list[str]) -> None:
         ONLINE_MONOID_OPS,
         SEMIRING_KINDS,
         analyze_semiring_and_recurrence,
+        detect_recurrence_semiring_in_module,
+        discover_egraph_from_expr,
         discover_egraph_rewrites,
         discover_fx_rewrites,
         format_discover_report,
         solve_einsum_and_hbl_io,
+        synthesize_einsum_kernel,
     )
 
     p = argparse.ArgumentParser(
@@ -2649,7 +2652,17 @@ def _cmd_discover(argv: list[str]) -> None:
     pi.add_argument("--dtype", default="bf16")
     pi.add_argument("--atomic-dims", default="", help="Comma-separated barrier-coupled atomic dims, e.g. 'd' for FlashAttention")
     pi.add_argument("--verify-z3", action="store_true", help="Independently cross-check HBL alpha via Z3")
+    pi.add_argument("--out", default=None, help="Optional path to emit runnable optimal Einsum + HBL Triton module")
     pi.add_argument("--json", action="store_true")
+
+    px = sub.add_parser("expr", help="Saturate an arbitrary user tensor expression in DAG-aware TensorEGraph")
+    px.add_argument("expression", help="Tensor expression, e.g. 'RMSNorm(X, g) @ W1 + RMSNorm(X, g) @ W2'")
+    px.add_argument("--tensors", required=True, help="JSON object mapping symbol -> {'shape': [...], 'const': bool}")
+    px.add_argument("--gpu", default="h100")
+    px.add_argument("--dtype", default="bf16")
+    px.add_argument("--train-mode", action="store_true")
+    px.add_argument("--no-verify", action="store_true")
+    px.add_argument("--json", action="store_true")
 
     ps = sub.add_parser("semiring", help="Semiring associativity check, Blelloch scan vs Chunkwise SSD Dual, and online monoids")
     ps.add_argument("kind", choices=SEMIRING_KINDS)
@@ -2670,6 +2683,13 @@ def _cmd_discover(argv: list[str]) -> None:
     pf.add_argument("--dtype", default="bf16")
     pf.add_argument("--no-verify", action="store_true")
     pf.add_argument("--json", action="store_true")
+
+    pr = sub.add_parser("recurrence-fx", help="Trace a PyTorch recurrent nn.Module and auto-classify linear semiring vs nonlinear blocker")
+    pr.add_argument("target", help="Python model factory spec 'module:fn' or 'file.py:fn'")
+    pr.add_argument("--input", required=True, help="Input tensor shape(s)")
+    pr.add_argument("--gpu", default="h100")
+    pr.add_argument("--dtype", default="bf16")
+    pr.add_argument("--json", action="store_true")
 
     a = p.parse_args(argv)
     gpu_o = _parse_single_gpu_spec(a.gpu, command="discover")
@@ -2701,8 +2721,22 @@ def _cmd_discover(argv: list[str]) -> None:
             k_s, v_s = tok.split("=", 1)
             dim_map[k_s.strip()] = int(v_s.strip())
         atoms = [x.strip() for x in str(a.atomic_dims).split(",") if x.strip()]
-        rep = solve_einsum_and_hbl_io(
-            a.equation, dim_map, gpu_o, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
+        if a.out:
+            rep = synthesize_einsum_kernel(
+                a.equation, dim_map, gpu_o, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
+            )
+            with open(a.out, "w", encoding="utf-8") as fh:
+                fh.write(str(rep["code"]))
+        else:
+            rep = solve_einsum_and_hbl_io(
+                a.equation, dim_map, gpu_o, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
+            )
+    elif a.action == "expr":
+        tensors_obj = json.loads(str(a.tensors))
+        if not isinstance(tensors_obj, dict):
+            raise ValueError("--tensors must decode to a JSON object")
+        rep = discover_egraph_from_expr(
+            a.expression, tensors_obj, gpu_o, dtype=a.dtype, eval_mode=not a.train_mode, verify_numeric=not a.no_verify
         )
     elif a.action == "semiring":
         rep = analyze_semiring_and_recurrence(
@@ -2719,6 +2753,20 @@ def _cmd_discover(argv: list[str]) -> None:
         if a.out and rep.get("code"):
             with open(a.out, "w", encoding="utf-8") as fh:
                 fh.write(str(rep["code"]))
+    elif a.action == "recurrence-fx":
+        import torch
+        from .cli import _instantiate_model, parse_input_spec
+
+        _lbl, mod = _instantiate_model(a.target, meta_init=False)
+        raw_in = str(a.input).strip()
+        segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
+        if not segs:
+            raise ValueError(f"--input must contain at least one shape spec, got {a.input!r}")
+        def _mat_rec(seg_s: str) -> Any:
+            sp = parse_input_spec(seg_s)
+            return torch.randn(tuple(sp.shape), dtype=torch.float32) if torch.is_tensor(sp) else torch.randn(*sp)
+        ex_in_r: Any = tuple(_mat_rec(seg) for seg in segs) if len(segs) > 1 else _mat_rec(segs[0])
+        rep = detect_recurrence_semiring_in_module(mod, ex_in_r, gpu_o, dtype=a.dtype, emit_scaffold=True)
     else:
         import torch
         from .cli import _instantiate_model, parse_input_spec
@@ -2742,6 +2790,151 @@ def _cmd_discover(argv: list[str]) -> None:
         print(format_discover_report(rep))
 
 
+def _cmd_autoopt(argv: list[str]) -> None:
+    """Assisted autonomous operator optimization (`proofline autoopt <plan|init|propose|record|harness|status|export>`)."""
+    from .op_autoopt import (
+        AUTOOPT_MODES,
+        OperatorOptSession,
+        auto_optimize_operator,
+        format_autoopt_report,
+    )
+
+    p = argparse.ArgumentParser(
+        prog="proofline autoopt",
+        description=(
+            "Assisted autonomous operator optimization: discover algorithms, generate & pre-GPU prune "
+            "candidate portfolios, emit paired benchmark harnesses, calibrate online from measurements, "
+            "and mutate kernels from PTX/ptxas/SASS/NCU/parity evidence."
+        ),
+    )
+    sub = p.add_subparsers(dest="action", required=True)
+
+    def _add_spec_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--mode", choices=AUTOOPT_MODES, default="family")
+        sp.add_argument("--spec-json", default=None, help="Raw JSON spec dict (overrides individual flags)")
+        sp.add_argument("--family", default="gemm")
+        sp.add_argument("--equation", default=None)
+        sp.add_argument("--dims", default=None, help="Comma-separated k=int dims for einsum mode")
+        sp.add_argument("--preset", default="mla_decode")
+        sp.add_argument("--kind", default="mamba2")
+        sp.add_argument("--gpu", default="h100")
+        sp.add_argument("--dtype", default="bf16")
+        sp.add_argument("--target-eff", type=float, default=0.85)
+
+    pp = sub.add_parser("plan", help="One-shot algorithmic discovery + candidate portfolio + 4-gate pre-GPU pruning")
+    _add_spec_args(pp)
+    pp.add_argument("--harness-out", default=None, help="Optional path to write runnable benchmark harness script")
+    pp.add_argument("--json", action="store_true")
+
+    pi = sub.add_parser("init", help="Create a persistent JSON OperatorOptSession on disk")
+    pi.add_argument("--state", required=True, help="Path to session state JSON file")
+    _add_spec_args(pi)
+    pi.add_argument("--max-rounds", type=int, default=8)
+    pi.add_argument("--patience", type=int, default=3)
+    pi.add_argument("--json", action="store_true")
+
+    ppr = sub.add_parser("propose", help="Propose next calibrated Top-K candidate batch from an existing session")
+    ppr.add_argument("--state", required=True)
+    ppr.add_argument("--batch-size", type=int, default=3)
+    ppr.add_argument("--json", action="store_true")
+
+    prc = sub.add_parser("record", help="Record measured trial + hardware evidence and spawn mutated next candidate")
+    prc.add_argument("--state", required=True)
+    prc.add_argument("--candidate-id", required=True)
+    prc.add_argument("--measured-us", type=float, required=True)
+    prc.add_argument("--parity-failed", action="store_true")
+    prc.add_argument("--max-abs-diff", type=float, default=None)
+    prc.add_argument("--ptx", default=None)
+    prc.add_argument("--ptxas-log", default=None)
+    prc.add_argument("--sass", default=None)
+    prc.add_argument("--ncu-csv", default=None)
+    prc.add_argument("--json", action="store_true")
+
+    ph = sub.add_parser("harness", help="Export the runnable paired benchmark & FP32 parity harness from a session")
+    ph.add_argument("--state", required=True)
+    ph.add_argument("--out", default=None)
+
+    pst = sub.add_parser("status", help="Inspect current session status, calibration, and stopping oracle")
+    pst.add_argument("--state", required=True)
+    pst.add_argument("--json", action="store_true")
+
+    pex = sub.add_parser("export", help="Export winning parity-verified kernel source from a session")
+    pex.add_argument("--state", required=True)
+    pex.add_argument("--out", required=True)
+    pex.add_argument("--json", action="store_true")
+
+    a = p.parse_args(argv)
+
+    def _build_spec() -> dict[str, Any]:
+        if a.spec_json:
+            obj = json.loads(str(a.spec_json))
+            if not isinstance(obj, dict):
+                raise ValueError("--spec-json must decode to a JSON object")
+            return obj
+        if a.mode == "family":
+            return {"mode": "family", "family": a.family}
+        if a.mode == "einsum":
+            if not a.equation or not a.dims:
+                raise ValueError("einsum mode requires --equation and --dims (or --spec-json)")
+            dm: dict[str, int] = {}
+            for tok in str(a.dims).split(","):
+                tok_s = tok.strip()
+                if tok_s:
+                    if "=" not in tok_s:
+                        raise ValueError(f"Expected dim entry 'k=int', got {tok_s!r}")
+                    k_s, v_s = tok_s.split("=", 1)
+                    dm[k_s.strip()] = int(v_s.strip())
+            return {"mode": "einsum", "equation": a.equation, "dim_sizes": dm}
+        if a.mode == "egraph":
+            return {"mode": "egraph", "preset": a.preset}
+        return {"mode": "semiring", "kind": a.kind}
+
+    if a.action == "plan":
+        gpu_o = _parse_single_gpu_spec(a.gpu, command="autoopt")
+        rep = auto_optimize_operator(_build_spec(), gpu_o, dtype=a.dtype, target_efficiency=a.target_eff)
+        if a.harness_out:
+            with open(a.harness_out, "w", encoding="utf-8") as fh:
+                fh.write(str(rep["bench_harness_code"]))
+    elif a.action == "init":
+        gpu_o = _parse_single_gpu_spec(a.gpu, command="autoopt")
+        sess = OperatorOptSession.create(
+            a.state, _build_spec(), gpu_o, dtype=a.dtype, target_efficiency=a.target_eff, max_rounds=a.max_rounds, patience=a.patience
+        )
+        rep = sess.status()
+    elif a.action == "propose":
+        rep = OperatorOptSession.load(a.state).propose_next_batch(batch_size=a.batch_size)
+    elif a.action == "record":
+        rep = OperatorOptSession.load(a.state).record_trial(
+            a.candidate_id,
+            a.measured_us,
+            parity_passed=not a.parity_failed,
+            max_abs_diff=a.max_abs_diff,
+            ptx_source=a.ptx,
+            ptxas_log=a.ptxas_log,
+            sass_dump=a.sass,
+            ncu_csv=a.ncu_csv,
+        )
+    elif a.action == "harness":
+        sess = OperatorOptSession.load(a.state)
+        code = str(sess.state["bench_harness_code"])
+        if a.out:
+            with open(a.out, "w", encoding="utf-8") as fh:
+                fh.write(code)
+            print(f"Wrote paired benchmark harness to {a.out}")
+        else:
+            print(code)
+        return
+    elif a.action == "status":
+        rep = OperatorOptSession.load(a.state).status()
+    else:
+        rep = OperatorOptSession.load(a.state).export_winner(a.out)
+
+    if getattr(a, "json", False):
+        print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print(format_autoopt_report(rep))
+
+
 def run_subcommand(argv: list[str]) -> bool:
     """Dispatch `argv` if `argv[0]` is a known verb subcommand. Returns True if handled."""
     if not argv or argv[0] not in KNOWN_SUBCOMMANDS:
@@ -2763,6 +2956,8 @@ def run_subcommand(argv: list[str]) -> bool:
         _cmd_discover(rest)
     elif cmd == "forge":
         _cmd_forge(rest)
+    elif cmd == "autoopt":
+        _cmd_autoopt(rest)
     elif cmd == "blueprint":
         _cmd_blueprint(rest)
     elif cmd == "optimize":

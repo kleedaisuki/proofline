@@ -15,11 +15,14 @@ from proofline.alg_discover import (
     TensorEGraph,
     analyze_semiring_and_recurrence,
     check_algebraic_stability,
+    detect_recurrence_semiring_in_module,
+    discover_egraph_from_expr,
     discover_egraph_rewrites,
     discover_fx_rewrites,
     format_discover_report,
     solve_einsum_and_hbl_io,
     solve_hbl_io_bound,
+    synthesize_einsum_kernel,
 )
 from proofline.kernel_forge import synthesize_kernel_scaffold
 from proofline.mcp_server import handle_mcp_message
@@ -271,7 +274,7 @@ def test_discover_fx_live_lowering_cli_mcp_and_zero_numpy(tmp_path: Path) -> Non
     # MCP calls across egraph / einsum / semiring + unknown-key rejection
     list_r = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     tools = {t["name"] for t in list_r["result"]["tools"]}
-    assert len(tools) == 17 and "proofline_discover" in tools
+    assert len(tools) == 18 and "proofline_discover" in tools and "proofline_autoopt" in tools
 
     for req_id, args in (
         (201, {"action": "egraph", "preset": "mla_decode", "gpu": "h100"}),
@@ -295,3 +298,240 @@ def test_discover_fx_live_lowering_cli_mcp_and_zero_numpy(tmp_path: Path) -> Non
         cwd=str(REPO_ROOT),
         check=True,
     )
+
+
+def test_discover_v22_deep_capabilities(tmp_path: Path) -> None:
+    import importlib.util
+    import torch
+    import torch.nn as nn
+
+    def _load_py_module(path: Path, name: str):
+        spec = importlib.util.spec_from_file_location(name, str(path))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # 1. HBL multi-level AI ceiling & GPU ridge classification
+    hbl_gemm = solve_hbl_io_bound("mk,kn->mn", {"m": 4096, "n": 4096, "k": 4096}, "h100", dtype="bf16")
+    assert hbl_gemm["hbm_ai_ceiling_flop_per_byte"] > hbl_gemm["gpu_ridge_flop_per_byte"]
+    assert hbl_gemm["provably_memory_bound_by_hbl"] is False
+    assert hbl_gemm["binding_wall"] in ("compute", "l2_to_hbm", "launch_floor")
+
+    hbl_mem = solve_hbl_io_bound("mk,kn->mn", {"m": 16, "n": 4096, "k": 4096}, "h100", dtype="bf16")
+    assert hbl_mem["provably_memory_bound_by_hbl"] is True
+    assert hbl_mem["binding_wall"] == "l2_to_hbm"
+
+    # 2. Einsum kernel synthesis verified live against torch.einsum (preserving non-sorted operand axis order!)
+    torch.manual_seed(7)
+    for idx_e, (eq, dims) in enumerate((
+        ("td,dh,sc,ch->ts", {"t": 4, "d": 16, "h": 24, "s": 12, "c": 8}),
+        ("ijk,jr,kr->ir", {"i": 10, "j": 12, "k": 14, "r": 6}),
+        ("ij,jk,kl->l", {"i": 16, "j": 8, "k": 10, "l": 6}),
+        ("mk,kn->nm", {"m": 10, "k": 12, "n": 8}),
+    )):
+        syn = synthesize_einsum_kernel(eq, dims, "h100", dtype="bf16")
+        assert syn["ast_syntax_valid"] is True and syn["kind"] == "einsum_synthesized_kernel"
+        p_mod = tmp_path / f"ein_syn_{idx_e}.py"
+        p_mod.write_text(syn["code"], encoding="utf-8")
+        m_ein = _load_py_module(p_mod, f"ein_syn_{idx_e}")
+        lhs_ops = eq.split("->")[0].split(",")
+        tensors = [torch.randn(*(dims[ch] for ch in op)) for op in lhs_ops]
+        y_ref = torch.einsum(eq, *tensors)
+        y_opt = m_ein.run_optimal_einsum(*tensors)
+        rel = float((y_ref - y_opt).abs().max().item() / max(float(y_ref.abs().max().item()), 1e-8))
+        assert rel < 1e-4, f"Einsum {eq} parity failed: rel={rel}"
+
+    # 3. Arbitrary expression parser + DAG-aware E-Graph shared-subexpression deduplication
+    eg_expr = discover_egraph_from_expr(
+        "RMSNorm(X, g) @ W1 + RMSNorm(X, g) @ W2",
+        {
+            "X": {"shape": [64, 512], "const": False},
+            "g": {"shape": [512], "const": True},
+            "W1": {"shape": [512, 512], "const": True},
+            "W2": {"shape": [512, 512], "const": True},
+        },
+        "h100",
+        dtype="bf16",
+        eval_mode=True,
+        verify_numeric=True,
+    )
+    assert eg_expr["dag_aware_extraction"] is True
+    assert eg_expr["flop_reduction_x"] >= 1.9 and eg_expr["speedup_x"] > 1.5
+    assert eg_expr["numerical_equivalence_witness"]["verified"] is True
+    # Regression: scalar Scale(s, A @ B) and LayerNorm(X, g, b) @ W concrete witness
+    eg_scale = discover_egraph_from_expr(
+        "s * (A @ B)",
+        {"s": {"shape": [1], "const": True}, "A": {"shape": [64, 128]}, "B": {"shape": [128, 64], "const": True}},
+        "h100",
+        verify_numeric=True,
+    )
+    assert eg_scale["numerical_equivalence_witness"]["verified"] is True
+    eg_ln_c = discover_egraph_from_expr(
+        "LayerNorm(X, g, b) @ W",
+        {"X": {"shape": [32, 64]}, "g": {"shape": [64], "const": True}, "b": {"shape": [64], "const": True}, "W": {"shape": [64, 64], "const": True}},
+        "h100",
+        verify_numeric=True,
+    )
+    assert eg_ln_c["numerical_equivalence_witness"]["verified"] is True
+    with pytest.raises(ValueError):
+        discover_egraph_from_expr("A @ B", {"A": {"shape": [4, 5]}, "B": {"shape": [7, 8]}}, "h100")
+
+    # 4. Executable Blelloch O(log T) affine parallel prefix scan verified live against exact sequential loop
+    sem = analyze_semiring_and_recurrence("mamba2", "h100", seq_len=128, hidden_dim=64, state_dim=16)
+    p_ssd = tmp_path / "ssd_blelloch.py"
+    p_ssd.write_text(sem["code"], encoding="utf-8")
+    m_ssd = _load_py_module(p_ssd, "ssd_blelloch")
+    a_seq = torch.rand(2, 13, 8) * 0.5 + 0.4
+    b_seq = torch.randn(2, 13, 8)
+    y_bl = m_ssd.blelloch_affine_scan_torch(a_seq, b_seq)
+    h = torch.zeros(2, 8)
+    ys = []
+    for t in range(13):
+        h = a_seq[:, t, :] * h + b_seq[:, t, :]
+        ys.append(h)
+    y_seq = torch.stack(ys, dim=1)
+    assert float((y_bl - y_seq).abs().max().item()) < 1e-5
+
+    # 5. Multi-consumer FX passes: LlamaStyleBlock + MLAOutBlock + narrow bottleneck guard
+    class _LlamaStyleBlock(nn.Module):
+        def __init__(self, d: int = 32) -> None:
+            super().__init__()
+            self.norm = nn.RMSNorm(d) if hasattr(nn, "RMSNorm") else nn.LayerNorm(d)
+            self.wq = nn.Linear(d, d, bias=False)
+            self.wk = nn.Linear(d, d, bias=False)
+            self.wv = nn.Linear(d, d, bias=False)
+            self.l1 = nn.Linear(d, d)
+            self.l2 = nn.Linear(d, d)
+            self.res_proj = nn.Linear(d, d)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.norm(x)
+            q = self.wq(h) * (1.0 / (32 ** 0.5))
+            k = self.wk(h)
+            v = self.wv(h)
+            attn = torch.matmul(torch.softmax(torch.matmul(q, k.transpose(-1, -2)), dim=-1), v)
+            z = self.l2(self.l1(attn))
+            return z + self.res_proj(z)
+
+    _, rep_ll = discover_fx_rewrites(_LlamaStyleBlock(), torch.randn(1, 8, 32), "h100")
+    assert rep_ll["promoted"] is True
+    assert rep_ll["counts"]["norm_affine_absorptions"] >= 1
+    assert rep_ll["counts"]["scalar_scale_absorptions"] >= 1
+    assert rep_ll["counts"]["residual_identity_folds"] >= 1
+    assert rep_ll["counts"]["consecutive_linear_chain_collapses"] >= 1
+    assert rep_ll["numerical_parity"]["passed"] is True
+
+    class _MLAOutBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wv = nn.Linear(16, 128, bias=False)
+            self.wo = nn.Linear(128, 64, bias=False)
+
+        def forward(self, p: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            return self.wo(torch.matmul(p, self.wv(c)))
+
+    _, rep_mo = discover_fx_rewrites(_MLAOutBlock(), (torch.randn(1, 4, 256), torch.randn(1, 256, 16)), "h100")
+    assert rep_mo["counts"]["mla_output_absorptions"] == 1
+    assert rep_mo["flop_reduction_x"] > 10.0
+    assert rep_mo["numerical_parity"]["passed"] is True
+
+    class _BottleneckLinear(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Linear(64, 8)
+            self.b = nn.Linear(8, 64)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.b(self.a(x))
+
+    _, rep_bn = discover_fx_rewrites(_BottleneckLinear(), torch.randn(2, 8, 64), "h100")
+    assert rep_bn["counts"]["consecutive_linear_chain_collapses"] == 0
+
+    # 6. Automatic FX recurrence semiring classification (linear vs nonlinear)
+    class _LinearRecurrence(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Linear(32, 32, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = x.expand_as(x)
+            for _ in range(6):
+                h = 0.9 * h + self.w(x)
+            return h
+
+    class _NonlinearRecurrence(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Linear(32, 32, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = x
+            for _ in range(6):
+                h = torch.tanh(0.9 * h + self.w(x))
+            return h
+
+    r_lin = detect_recurrence_semiring_in_module(_LinearRecurrence(), torch.randn(2, 32), "h100")
+    assert r_lin["associative"] is True and r_lin["nonlinear_blockers"] == []
+    r_nl = detect_recurrence_semiring_in_module(_NonlinearRecurrence(), torch.randn(2, 32), "h100")
+    assert r_nl["associative"] is False and r_nl["first_blocking_op"]["op"] == "tanh"
+
+    # 7. CLI + MCP coverage for new discover subcommands/actions
+    out_ein = tmp_path / "cli_ein.py"
+    p_ein_out = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B", "-m", "proofline.cli",
+            "discover", "einsum", "ijk,jr,kr->ir", "--dims", "i=32,j=32,k=32,r=8", "--out", str(out_ein), "--json",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out_ein.is_file() and json.loads(p_ein_out.stdout)["ast_syntax_valid"] is True
+
+    p_expr = subprocess.run(
+        [
+            sys.executable, "-E", "-s", "-X", "utf8", "-B", "-m", "proofline.cli",
+            "discover", "expr", "RMSNorm(X, g) @ W1 + RMSNorm(X, g) @ W2",
+            "--tensors", '{"X":{"shape":[64,256],"const":false},"g":{"shape":[256],"const":true},"W1":{"shape":[256,256],"const":true},"W2":{"shape":[256,256],"const":true}}',
+            "--json",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(p_expr.stdout)["flop_reduction_x"] >= 1.9
+
+    r_mcp_expr = handle_mcp_message(
+        {
+            "jsonrpc": "2.0", "id": 210, "method": "tools/call",
+            "params": {
+                "name": "proofline_discover",
+                "arguments": {
+                    "action": "expr",
+                    "expression": "RMSNorm(X, g) @ W1 + RMSNorm(X, g) @ W2",
+                    "tensors": {
+                        "X": {"shape": [64, 256], "const": False},
+                        "g": {"shape": [256], "const": True},
+                        "W1": {"shape": [256, 256], "const": True},
+                        "W2": {"shape": [256, 256], "const": True},
+                    },
+                    "gpu": "h100",
+                },
+            },
+        }
+    )
+    assert r_mcp_expr["result"].get("isError") is not True
+    r_mcp_ein_code = handle_mcp_message(
+        {
+            "jsonrpc": "2.0", "id": 211, "method": "tools/call",
+            "params": {
+                "name": "proofline_discover",
+                "arguments": {"action": "einsum", "equation": "ijk,jr,kr->ir", "dim_sizes": {"i": 32, "j": 32, "k": 32, "r": 8}, "emit_code": True},
+            },
+        }
+    )
+    assert r_mcp_ein_code["result"].get("isError") is not True
+    assert "run_optimal_einsum" in json.loads(r_mcp_ein_code["result"]["content"][0]["text"])["code"]

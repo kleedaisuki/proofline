@@ -1242,7 +1242,12 @@ def forge_iterate(
     if isinstance(error_report, Mapping):
         err_sum = error_report.get("summary") if isinstance(error_report.get("summary"), Mapping) else {}
         err_passed = error_report.get("passed")
-        rc = str(err_sum.get("primary_root_cause") or error_report.get("root_cause") or "").upper()
+        rc = str(
+            err_sum.get("primary_root_cause")
+            or error_report.get("root_cause")
+            or error_report.get("root_cause_classification")
+            or ""
+        ).upper()
         pass_causes = ("NONE_PASSED", "WITHIN_TOLERANCE", "NONE", "PASS", "MATCH")
         if err_passed is not True and (err_passed is False or (rc and rc not in pass_causes)):
             eff_rc = rc if (rc and rc not in pass_causes) else "UNKNOWN"
@@ -1451,7 +1456,7 @@ def forge_iterate(
                 )
 
     if isinstance(schedule_hint, Mapping):
-        weff = schedule_hint.get("wave_efficiency")
+        weff = schedule_hint.get("wave_efficiency", schedule_hint.get("sm_wave_efficiency"))
         if isinstance(weff, numbers.Real) and not isinstance(weff, bool) and float(weff) < 0.80:
             mutations.append(
                 {

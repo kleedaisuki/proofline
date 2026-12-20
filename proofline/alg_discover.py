@@ -732,11 +732,23 @@ def solve_hbl_io_bound(
             z3_cert = {"requested": True, "verified": False, "note": "z3-solver not installed"}
 
     f_eff = float(dev.peak_flops(dk))
+    gpu_ridge = f_eff / max(float(dev.BW), 1.0)
     hbm_lb_bytes = float(levels_out["l2_to_hbm"]["q_hbl_lower_bound_bytes"])
     smem_lb_bytes = float(levels_out["smem_sm"]["q_hbl_lower_bound_bytes"])
+    for lv in levels_out.values():
+        lv_q = max(float(lv["q_hbl_lower_bound_bytes"]), 1.0)
+        lv["hbl_ai_ceiling_flop_per_byte"] = round(total_flops / lv_q, 4)
+    hbm_ai_ceiling = total_flops / max(hbm_lb_bytes, 1.0)
     t_compute_us = (total_flops / max(f_eff, 1.0)) * 1e6
     t_hbm_us = (hbm_lb_bytes / max(float(dev.BW), 1.0)) * 1e6
-    t_floor_us = max(t_compute_us, t_hbm_us, float(dev.tau_graph) * 1e6)
+    t_launch_us = float(dev.tau_graph) * 1e6
+    t_floor_us = max(t_compute_us, t_hbm_us, t_launch_us)
+    if t_launch_us >= max(t_compute_us, t_hbm_us):
+        binding_wall = "launch_floor"
+    elif t_hbm_us >= t_compute_us:
+        binding_wall = "l2_to_hbm"
+    else:
+        binding_wall = "compute"
 
     return {
         "kind": "hbl_multilevel_io_bound",
@@ -753,6 +765,10 @@ def solve_hbl_io_bound(
         "asymptotic_dual_tile_exponents": {free_indices[i]: str(y_asym[i]) for i in range(len(free_indices))},
         "strong_duality_certificate": f"sum(s*) == sum(y*) == {alpha_rat}",
         "memory_levels": levels_out,
+        "gpu_ridge_flop_per_byte": round(gpu_ridge, 2),
+        "hbm_ai_ceiling_flop_per_byte": round(hbm_ai_ceiling, 4),
+        "provably_memory_bound_by_hbl": bool(hbm_ai_ceiling < gpu_ridge),
+        "binding_wall": binding_wall,
         "fused_roofline_floor_us": round(t_floor_us, 4),
         "fused_compute_us": round(t_compute_us, 4),
         "fused_hbm_us": round(t_hbm_us, 4),
@@ -846,11 +862,11 @@ def solve_einsum_and_hbl_io(
     def _eval_lr() -> dict[str, Any]:
         if n_ops == 1:
             sz_in = math.prod(dims[c] for c in lhs_ops[0]) * b_elem
-            sz_out = math.prod(dims[c] for c in rhs) * b_elem
+            sz_out = (math.prod(dims[c] for c in rhs) if rhs else 1) * b_elem
             fl = float(math.prod(dims[c] for c in set(lhs_ops[0])))
             w_us = max(fl / f_eff, (sz_in + sz_out) / bw, tau_g) * 1e6
             return {
-                "steps": [{"pair": (lhs_ops[0],), "out": rhs, "flops": fl, "hbm_bytes": sz_in + sz_out, "wall_us": round(w_us, 4)}],
+                "steps": [{"pair": (lhs_ops[0],), "inputs": ("t0",), "out": rhs, "out_var": "out", "flops": fl, "hbm_bytes": sz_in + sz_out, "wall_us": round(w_us, 4)}],
                 "total_flops": fl,
                 "total_hbm_bytes": sz_in + sz_out,
                 "total_wall_us": round(w_us, 4),
@@ -858,6 +874,7 @@ def solve_einsum_and_hbl_io(
                 "treewidth": max(0, len(set(lhs_ops[0])) - 1),
             }
         cur_sub = lhs_ops[0]
+        cur_var = "t0"
         steps = []
         tot_fl = 0.0
         tot_hbm = 0.0
@@ -869,14 +886,17 @@ def solve_einsum_and_hbl_io(
             for j in range(i + 1, n_ops):
                 rem |= set(lhs_ops[j])
             out_s, fl, hbm, w_us, out_b, bag = _contract_pair_metrics(cur_sub, lhs_ops[i], rem, dims, b_elem, f_eff, bw, tau_g)
-            steps.append({"pair": (cur_sub, lhs_ops[i]), "out": out_s, "flops": fl, "hbm_bytes": hbm, "wall_us": round(w_us, 4)})
+            eff_out = rhs if i == n_ops - 1 else out_s
+            out_var = "out" if i == n_ops - 1 else f"tmp_{i - 1}"
+            steps.append({"pair": (cur_sub, lhs_ops[i]), "inputs": (cur_var, f"t{i}"), "out": eff_out, "out_var": out_var, "flops": fl, "hbm_bytes": hbm, "wall_us": round(w_us, 4)})
             tot_fl += fl
             tot_hbm += hbm
             tot_wall += w_us
             if i < n_ops - 1:
                 peak_inter = max(peak_inter, out_b)
             max_bag = max(max_bag, bag)
-            cur_sub = out_s
+            cur_sub = eff_out
+            cur_var = out_var
         return {
             "steps": steps,
             "total_flops": tot_fl,
@@ -927,6 +947,7 @@ def solve_einsum_and_hbl_io(
                     dp[m_i] = (u_obj, u_fl, u_hbm, u_wall, int(round(sz_out_u)), len(set(raw_op)), None)
                     unary_steps[m_i] = {"pair": (raw_op,), "out": red_op, "flops": u_fl, "hbm_bytes": u_hbm, "wall_us": round(u_wall, 4)}
                 else:
+                    sub_chars[m_i] = raw_op
                     dp[m_i] = (0.0, 0.0, 0.0, 0.0, 0, len(set(raw_op)), None)
 
             for pop in range(2, n_ops + 1):
@@ -960,25 +981,40 @@ def solve_einsum_and_hbl_io(
                         dp[mask] = best
 
             steps_out: list[dict[str, Any]] = []
+            tmp_ctr = [0]
 
-            def _reconstruct(m: int) -> None:
+            def _reconstruct(m: int) -> tuple[str, str]:
                 info = dp[m][6]
                 if info is None:
+                    op_idx = int(round(math.log2(m)))
+                    v_in = f"t{op_idx}"
                     if m in unary_steps:
-                        steps_out.append(unary_steps[m])
-                    return
+                        v_out = "out" if m == full_mask else f"u_{op_idx}"
+                        steps_out.append({**unary_steps[m], "inputs": (v_in,), "out_var": v_out})
+                        return v_out, str(unary_steps[m]["out"])
+                    return v_in, lhs_ops[op_idx]
                 s1, s2, out_s, fl_p, hb_p, w_p = info
-                _reconstruct(s1)
-                _reconstruct(s2)
+                v1, sub1 = _reconstruct(s1)
+                v2, sub2 = _reconstruct(s2)
+                if m == full_mask:
+                    v_out = "out"
+                    eff_out = rhs
+                else:
+                    v_out = f"tmp_{tmp_ctr[0]}"
+                    tmp_ctr[0] += 1
+                    eff_out = out_s
                 steps_out.append(
                     {
-                        "pair": (sub_chars[s1], sub_chars[s2]),
-                        "out": out_s,
+                        "pair": (sub1, sub2),
+                        "inputs": (v1, v2),
+                        "out": eff_out,
+                        "out_var": v_out,
                         "flops": fl_p,
                         "hbm_bytes": hb_p,
                         "wall_us": round(w_p, 4),
                     }
                 )
+                return v_out, eff_out
 
             _reconstruct(full_mask)
             _, fl_f, hb_f, w_f, pk_f, bg_f, _ = dp[full_mask]
@@ -993,10 +1029,12 @@ def solve_einsum_and_hbl_io(
 
         # Greedy min-cost pairwise fallback for >10 tensors
         active = list(lhs_ops)
+        active_vars = [f"t{i}" for i in range(n_ops)]
         steps_g: list[dict[str, Any]] = []
         tot_fl = tot_hbm = tot_wall = 0.0
         peak_i = 0
         max_b = 0
+        g_idx = 0
         while len(active) > 1:
             best_g = None
             for i in range(len(active)):
@@ -1011,7 +1049,9 @@ def solve_einsum_and_hbl_io(
                         best_g = (obj, i, j, out_s, fl, hbm, w_us, out_b, bag)
             assert best_g is not None
             _, bi, bj, out_s, fl, hbm, w_us, out_b, bag = best_g
-            steps_g.append({"pair": (active[bi], active[bj]), "out": out_s, "flops": fl, "hbm_bytes": hbm, "wall_us": round(w_us, 4)})
+            v_out = "out" if len(active) == 2 else f"tmp_{g_idx}"
+            g_idx += 1
+            steps_g.append({"pair": (active[bi], active[bj]), "inputs": (active_vars[bi], active_vars[bj]), "out": out_s, "out_var": v_out, "flops": fl, "hbm_bytes": hbm, "wall_us": round(w_us, 4)})
             tot_fl += fl
             tot_hbm += hbm
             tot_wall += w_us
@@ -1019,6 +1059,11 @@ def solve_einsum_and_hbl_io(
                 peak_i = max(peak_i, out_b)
             max_b = max(max_b, bag)
             active = [s for idx, s in enumerate(active) if idx not in (bi, bj)] + [out_s]
+            active_vars = [v for idx, v in enumerate(active_vars) if idx not in (bi, bj)] + [v_out]
+        if steps_g and steps_g[-1]["out"] != rhs:
+            last_o = steps_g[-1]["out"]
+            steps_g[-1]["out_var"] = "pre_out"
+            steps_g.append({"pair": (last_o,), "inputs": ("pre_out",), "out": rhs, "out_var": "out", "flops": 0.0, "hbm_bytes": 0.0, "wall_us": 0.0})
         return {
             "steps": steps_g,
             "total_flops": tot_fl,
@@ -1052,6 +1097,116 @@ def solve_einsum_and_hbl_io(
         "cross_op_fusion_hbm_headroom_x": round(fusion_hbm_headroom, 4),
         "hbl_multilevel_bound": hbl,
         "forge_tile_hint": hbl["forge_tile_hint"],
+    }
+
+
+def synthesize_einsum_kernel(
+    equation: str,
+    dim_sizes: Mapping[str, int],
+    gpu: str | GPU = "h100",
+    *,
+    dtype: str = "bf16",
+    atomic_dims: Sequence[str] = (),
+    verify_z3: bool = False,
+) -> dict[str, Any]:
+    """Synthesize an AST-verified runnable optimal Einsum contraction runner + HBL-tiled Triton scaffold.
+
+    Emits:
+      1. `run_optimal_einsum(*operands)`: executable PyTorch optimal contraction tree matching
+         `torch.einsum(equation, *operands)` (realizing the solved hardware-optimal order).
+      2. `proofline_hbl_einsum_kernel`: `@triton.jit` fused kernel parameterized by the exact
+         Shearer/HBL dual SMEM tile sizes (`forge_tile_hint['smem_tiles']`) for the dominant step.
+    """
+    rep = solve_einsum_and_hbl_io(equation, dim_sizes, gpu, dtype=dtype, atomic_dims=atomic_dims, verify_z3=verify_z3)
+    lhs_ops, rhs, _ = _parse_einsum_equation(equation)
+    hw_steps = rep["hardware_optimal_tree"]["steps"]
+    smem_tiles = rep["forge_tile_hint"]["smem_tiles"]
+    alpha_s = rep["forge_tile_hint"]["hbl_alpha"]
+
+    arg_names = ", ".join(f"t{i}" for i in range(len(lhs_ops)))
+    body_lines = []
+    for st in hw_steps:
+        pair = st["pair"]
+        ins = st["inputs"]
+        out_s = st["out"]
+        out_v = st["out_var"]
+        if len(pair) == 1:
+            body_lines.append(f"    {out_v} = torch.einsum({(pair[0] + '->' + out_s)!r}, {ins[0]})")
+        else:
+            body_lines.append(f"    {out_v} = torch.einsum({(pair[0] + ',' + pair[1] + '->' + out_s)!r}, {ins[0]}, {ins[1]})")
+    if not body_lines:
+        body_lines.append(f"    out = torch.einsum({equation!r}, {arg_names})")
+
+    # Select dominant contraction step for HBL-tiled Triton kernel scaffold
+    dom_step = max(hw_steps, key=lambda s: float(s.get("flops", 0.0))) if hw_steps else None
+    dom_eq = (
+        f"{','.join(dom_step['pair'])}->{dom_step['out']}"
+        if dom_step is not None
+        else equation
+    )
+    tile_consts = sorted(smem_tiles.items())
+    # Derive 2D GEMM-like tile params (BM, BN, BK) from HBL dual tiles
+    tile_vals = [max(16, min(256, int(v))) for _, v in tile_consts] or [64, 64, 64]
+    bm = _nearest_pow2_clamp(tile_vals[0], lo=16, hi=256)
+    bn = _nearest_pow2_clamp(tile_vals[1] if len(tile_vals) > 1 else tile_vals[0], lo=16, hi=256)
+    bk = _nearest_pow2_clamp(tile_vals[2] if len(tile_vals) > 2 else 32, lo=16, hi=128)
+
+    code = (
+        f'"""Proofline Discover+Forge HBL-Optimal Einsum Module | eq={equation!r} | HBL alpha={alpha_s} | smem_tiles={smem_tiles}."""\n'
+        "import torch\n"
+        "try:\n"
+        "    import triton\n"
+        "    import triton.language as tl\n"
+        "except ImportError:\n"
+        "    triton = None\n"
+        "    tl = None\n\n"
+        f"HBL_SMEM_TILES = {smem_tiles!r}\n"
+        f"DOMINANT_CONTRACTION = {dom_eq!r}\n\n"
+        f"def run_optimal_einsum({arg_names}):\n"
+        f'    """Execute hardware-optimal contraction tree for {equation!r} ({rep["speedup_vs_lr_x"]}x vs left-to-right)."""\n'
+        + "\n".join(body_lines)
+        + "\n    return out\n\n"
+        "if triton is not None:\n"
+        "    @triton.jit\n"
+        "    def proofline_hbl_einsum_kernel(\n"
+        "        a_ptr, b_ptr, c_ptr, M, N, K,\n"
+        "        stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,\n"
+        "        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,\n"
+        "    ):\n"
+        f"        # HBL-certified SMEM tile ratios (alpha={alpha_s}): BM={bm}, BN={bn}, BK={bk}\n"
+        "        pid = tl.program_id(0)\n"
+        "        num_n = tl.cdiv(N, BLOCK_N)\n"
+        "        pid_m = pid // num_n\n"
+        "        pid_n = pid % num_n\n"
+        "        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)\n"
+        "        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)\n"
+        "        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)\n"
+        "        for k0 in range(0, K, BLOCK_K):\n"
+        "            offs_k = k0 + tl.arange(0, BLOCK_K)\n"
+        "            a = tl.load(a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak, mask=(offs_m[:, None] < M) & (offs_k[None, :] < K), other=0.0)\n"
+        "            b = tl.load(b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn, mask=(offs_k[:, None] < K) & (offs_n[None, :] < N), other=0.0)\n"
+        "            acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)\n"
+        "        tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn, acc.to(c_ptr.dtype.element_ty), mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))\n\n"
+        "def launch_hbl_dominant_contraction(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:\n"
+        "    if a.ndim != 2 or b.ndim != 2:\n"
+        "        raise ValueError(f'launch_hbl_dominant_contraction expects 2D matrices, got {tuple(a.shape)} and {tuple(b.shape)}')\n"
+        "    if triton is None or not a.is_cuda:\n"
+        "        return torch.matmul(a, b)\n"
+        "    M, K = a.shape\n"
+        "    _, N = b.shape\n"
+        "    c = torch.empty((M, N), device=a.device, dtype=a.dtype)\n"
+        f"    grid = (triton.cdiv(M, {bm}) * triton.cdiv(N, {bn}),)\n"
+        f"    proofline_hbl_einsum_kernel[grid](a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1), BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk})\n"
+        "    return c\n"
+    )
+    ast.parse(code)
+    return {
+        **rep,
+        "kind": "einsum_synthesized_kernel",
+        "dominant_contraction": dom_eq,
+        "hbl_triton_tiles": {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk},
+        "ast_syntax_valid": True,
+        "code": code,
     }
 
 
@@ -1810,6 +1965,68 @@ def discover_egraph_rewrites(
     f_eff = float(dev.peak_flops(dk))
     bw = float(dev.BW)
 
+    base_expr = _format_egraph_expr(eg, root, baseline_nodes)
+    rules_applied = _saturate_tensor_egraph(eg, max_iters=8)
+    best, rejected_candidates, base_wall_us, base_fl, base_hbm, base_nk = _extract_dag_optimal(
+        eg, root, baseline_nodes, dev, dk, b_elem, eval_mode, tol
+    )
+    root_r = eg.find(root)
+    opt_wall_us, opt_fl, opt_hbm, opt_nk, _, opt_stab, _ = best[root_r]
+    best_node_map = {eg.find(c): n for c, n in baseline_nodes.items()}
+    best_node_map.update({c: v[4] for c, v in best.items()})
+    opt_expr = _format_egraph_expr(eg, root_r, best_node_map)
+    witness = _run_pure_python_schwartz_zippel(preset) if verify_numeric else {"verified": None, "note": "skipped"}
+
+    return {
+        "kind": "egraph_algebraic_discovery",
+        "preset": preset,
+        "device": dev.name,
+        "dtype": dk,
+        "eval_mode": eval_mode,
+        "dag_aware_extraction": True,
+        "egraph_stats": {
+            "eclasses": eg.num_classes(),
+            "enodes": eg.num_nodes(),
+            "rule_applications": rules_applied,
+        },
+        "baseline": {
+            "expression": base_expr,
+            "flops": base_fl,
+            "hbm_bytes": base_hbm,
+            "kernels": base_nk,
+            "wall_us": round(base_wall_us, 4),
+        },
+        "discovered": {
+            "expression": opt_expr,
+            "flops": opt_fl,
+            "hbm_bytes": opt_hbm,
+            "kernels": opt_nk,
+            "wall_us": round(opt_wall_us, 4),
+            "stability": opt_stab,
+        },
+        "speedup_x": round(base_wall_us / max(opt_wall_us, 1e-9), 4),
+        "flop_reduction_x": round(base_fl / max(opt_fl, 1.0), 4),
+        "hbm_reduction_x": round(base_hbm / max(opt_hbm, 1.0), 4),
+        "rewrite_improved": bool(opt_wall_us < base_wall_us - 1e-6 or opt_fl < base_fl - 1.0 or opt_hbm < base_hbm - 1.0),
+        "rejected_candidates": rejected_candidates,
+        "numerical_equivalence_witness": witness,
+    }
+
+
+def _extract_dag_optimal(
+    eg: TensorEGraph,
+    root: int,
+    baseline_nodes: Mapping[int, ENode],
+    dev: GPU,
+    dk: str,
+    b_elem: float,
+    eval_mode: bool,
+    tol: float,
+) -> tuple[dict[int, Any], list[dict[str, Any]], float, float, float, int]:
+    """DAG-aware bottom-up E-Graph cost extraction (deduplicates shared subexpressions & guards stability)."""
+    f_eff = float(dev.peak_flops(dk))
+    bw = float(dev.BW)
+
     def _eval_plan_cost(fl: float, hbm: float, nk: int) -> float:
         if nk <= 0:
             return 0.0
@@ -1817,47 +2034,71 @@ def discover_egraph_rewrites(
         lp = plan_launch_strategy(max(exec_us / float(nk), 1e-4), dev, num_kernels_in_chain=nk, static_shapes=True)
         return float(lp["recommended_wall_us"])
 
-    def _eval_baseline_subtree(cid: int, seen: set[int]) -> tuple[float, float, int]:
-        r = eg.find(cid)
-        if r in seen:
+    self_cache: dict[tuple[int, ENode], tuple[float, float, int, str, dict[str, Any]]] = {}
+
+    def _self_m(cid_r: int, node: ENode) -> tuple[float, float, int, str, dict[str, Any]]:
+        key = (cid_r, node)
+        val = self_cache.get(key)
+        if val is None:
+            fl, hbm, nk, alg_tag, stab_kw = _enode_self_metrics(eg, cid_r, node, dev, dk, b_elem, eval_mode)
+            stab = check_algebraic_stability(alg_tag, dk, max_rel_error_budget=tol, **stab_kw)
+            val = (fl, hbm, nk, alg_tag, stab)
+            self_cache[key] = val
+        return val
+
+    # Compute exact deduplicated baseline DAG cost before extraction
+    base_seen: set[int] = set()
+
+    def _eval_base_dag(cid_raw: int) -> tuple[float, float, int]:
+        r = eg.find(cid_raw)
+        if r in base_seen:
             return 0.0, 0.0, 0
-        seen.add(r)
+        base_seen.add(r)
         n = baseline_nodes[r]
-        fl, hbm, nk, _, _ = _enode_self_metrics(eg, r, n, dev, dk, b_elem, eval_mode)
+        fl, hbm, nk, _, _ = _self_m(r, n)
         for ch in n.children:
-            cf, chb, cnk = _eval_baseline_subtree(ch, seen)
+            cf, chb, cnk = _eval_base_dag(ch)
             fl += cf
             hbm += chb
             nk += cnk
         return fl, hbm, nk
 
-    base_expr = _format_egraph_expr(eg, root, baseline_nodes)
-    base_fl, base_hbm, base_nk = _eval_baseline_subtree(root, set())
+    base_fl, base_hbm, base_nk = _eval_base_dag(root)
     base_wall_us = _eval_plan_cost(base_fl, base_hbm, base_nk)
 
-    # Saturate e-graph
-    rules_applied = _saturate_tensor_egraph(eg, max_iters=8)
-
-    # Bottom-up fixed-point cost extraction with Condition-Number Stability Gate!
-    # best[cid] = (wall_us, flops, hbm, nk, enode, stability_report)
-    best: dict[int, tuple[float, float, float, int, ENode, dict[str, Any]]] = {}
+    # DAG-aware fixed-point extraction:
+    # best[cid] = (wall_us, tot_fl, tot_hbm, tot_nk, enode, stab, deps_frozenset)
+    best: dict[int, tuple[float, float, float, int, ENode, dict[str, Any], frozenset[tuple[int, ENode]]]] = {}
     rejected_candidates: list[dict[str, Any]] = []
     seen_rejected: set[tuple[int, str]] = set()
 
-    for _ in range(eg.num_classes() + 4):
+    for _ in range(eg.num_classes() + 6):
         changed = False
         for cid in eg.all_roots():
             for n in eg.nodes(cid):
-                # Avoid self-cycles through the same e-class
-                if any(eg.find(c) == cid for c in n.children):
+                ch_roots = [eg.find(c) for c in n.children]
+                if any(cr == cid or cr not in best for cr in ch_roots):
                     continue
-                if any(eg.find(c) not in best for c in n.children):
+                # Cycle check over transitive dependencies
+                if any(any(dc == cid for dc, _ in best[cr][6]) for cr in ch_roots):
                     continue
-                fl, hbm, nk, alg_tag, stab_kw = _enode_self_metrics(eg, cid, n, dev, dk, b_elem, eval_mode)
-                stab = check_algebraic_stability(alg_tag, dk, max_rel_error_budget=tol, **stab_kw)
-                tot_fl = fl + sum(best[eg.find(c)][1] for c in n.children)
-                tot_hbm = hbm + sum(best[eg.find(c)][2] for c in n.children)
-                tot_nk = nk + sum(best[eg.find(c)][3] for c in n.children)
+                fl, hbm, nk, alg_tag, stab = _self_m(cid, n)
+                # Deduplicated DAG union of all materialized (e-class, enode) pairs!
+                dep_union: set[tuple[int, ENode]] = {(cid, n)}
+                for cr in ch_roots:
+                    dep_union |= best[cr][6]
+                # Deduplicate by canonical e-class id so shared subexpressions are counted strictly ONCE
+                by_cid: dict[int, ENode] = {}
+                for d_cid, d_n in dep_union:
+                    by_cid[d_cid] = d_n
+                tot_fl = 0.0
+                tot_hbm = 0.0
+                tot_nk = 0
+                for d_cid, d_n in by_cid.items():
+                    d_fl, d_hbm, d_nk, _, _ = _self_m(d_cid, d_n)
+                    tot_fl += d_fl
+                    tot_hbm += d_hbm
+                    tot_nk += d_nk
                 wall_us = _eval_plan_cost(tot_fl, tot_hbm, tot_nk)
 
                 if not stab["stable"]:
@@ -1878,33 +2119,37 @@ def discover_egraph_rewrites(
 
                 prev = best.get(cid)
                 if prev is None or wall_us < prev[0] - 1e-9 or (abs(wall_us - prev[0]) <= 1e-9 and tot_fl < prev[1] - 1e-6):
-                    best[cid] = (wall_us, tot_fl, tot_hbm, tot_nk, n, stab)
+                    best[cid] = (wall_us, tot_fl, tot_hbm, tot_nk, n, stab, frozenset(by_cid.items()))
                     changed = True
         if not changed:
             break
 
     root_r = eg.find(root)
     if root_r not in best:
-        # Fallback cleanly to baseline if every rewritten candidate failed stability
         base_stab = check_algebraic_stability("direct", dk, max_rel_error_budget=tol)
-        best[root_r] = (base_wall_us, base_fl, base_hbm, base_nk, baseline_nodes[root_r], base_stab)
-    opt_wall_us, opt_fl, opt_hbm, opt_nk, opt_root_node, opt_stab = best[root_r]
-    best_node_map = {eg.find(c): n for c, n in baseline_nodes.items()}
-    best_node_map.update({c: v[4] for c, v in best.items()})
-    opt_expr = _format_egraph_expr(eg, root_r, best_node_map)
+        best[root_r] = (base_wall_us, base_fl, base_hbm, base_nk, baseline_nodes[root_r], base_stab, frozenset({(root_r, baseline_nodes[root_r])}))
 
-    # Also log hardware-slower stable alternatives at the root class (e.g. Strassen if stable in FP32)
+    opt_wall_us, _, _, _, opt_root_node, _, _ = best[root_r]
+    seen_slow: set[tuple[str, float]] = set()
     for n in eg.nodes(root_r):
-        if n == opt_root_node or any(eg.find(c) == root_r or eg.find(c) not in best for c in n.children):
+        ch_roots = [eg.find(c) for c in n.children]
+        if n == opt_root_node or any(cr == root_r or cr not in best for cr in ch_roots):
             continue
-        fl, hbm, nk, alg_tag, stab_kw = _enode_self_metrics(eg, root_r, n, dev, dk, b_elem, eval_mode)
-        stab = check_algebraic_stability(alg_tag, dk, max_rel_error_budget=tol, **stab_kw)
+        if any(any(dc == root_r for dc, _ in best[cr][6]) for cr in ch_roots):
+            continue
+        fl, hbm, nk, alg_tag, stab = _self_m(root_r, n)
         if stab["stable"]:
-            t_fl = fl + sum(best[eg.find(c)][1] for c in n.children)
-            t_hbm = hbm + sum(best[eg.find(c)][2] for c in n.children)
-            t_nk = nk + sum(best[eg.find(c)][3] for c in n.children)
+            by_cid = {root_r: n}
+            for cr in ch_roots:
+                for d_cid, d_n in best[cr][6]:
+                    by_cid[d_cid] = d_n
+            t_fl = sum(_self_m(dc, dn)[0] for dc, dn in by_cid.items())
+            t_hbm = sum(_self_m(dc, dn)[1] for dc, dn in by_cid.items())
+            t_nk = sum(_self_m(dc, dn)[2] for dc, dn in by_cid.items())
             t_w = _eval_plan_cost(t_fl, t_hbm, t_nk)
-            if t_w > opt_wall_us * 1.01:
+            skey = (n.op, round(t_w, 3))
+            if t_w > opt_wall_us * 1.01 and skey not in seen_slow:
+                seen_slow.add(skey)
                 rejected_candidates.append(
                     {
                         "op": n.op,
@@ -1915,15 +2160,281 @@ def discover_egraph_rewrites(
                         "stability": stab,
                     }
                 )
+    return best, rejected_candidates, base_wall_us, base_fl, base_hbm, base_nk
 
-    witness = _run_pure_python_schwartz_zippel(preset) if verify_numeric else {"verified": None, "note": "skipped"}
+
+def _eval_enode_concrete(
+    eg: TensorEGraph,
+    cid: int,
+    node_map: Mapping[int, ENode],
+    env: Mapping[str, Any],
+    memo: dict[int, Any],
+) -> Any:
+    """Evaluate a pure-Python small-matrix witness on an extracted E-Graph DAG (zero NumPy)."""
+    r = eg.find(cid)
+    if r in memo:
+        return memo[r]
+    n = node_map[r]
+    m = eg.meta(r)
+
+    def _mm(A: list[list[float]], B: list[list[float]]) -> list[list[float]]:
+        ra, ka, cb = len(A), len(A[0]), len(B[0])
+        return [[sum(A[i][t] * B[t][j] for t in range(ka)) for j in range(cb)] for i in range(ra)]
+
+    def _tr(A: list[list[float]]) -> list[list[float]]:
+        return [[A[i][j] for i in range(len(A))] for j in range(len(A[0]))]
+
+    if n.op in ("var", "param", "scalar"):
+        val = env[m.label]
+    elif n.op == "transpose":
+        val = _tr(_eval_enode_concrete(eg, n.children[0], node_map, env, memo))
+    elif n.op == "matmul":
+        a = _eval_enode_concrete(eg, n.children[0], node_map, env, memo)
+        b = _eval_enode_concrete(eg, n.children[1], node_map, env, memo)
+        a_2d = a if (isinstance(a, list) and a and isinstance(a[0], list)) else [a]
+        b_2d = b if (isinstance(b, list) and b and isinstance(b[0], list)) else [[v] for v in b]
+        val = _mm(a_2d, b_2d)
+    elif n.op == "add":
+        a = _eval_enode_concrete(eg, n.children[0], node_map, env, memo)
+        b = _eval_enode_concrete(eg, n.children[1], node_map, env, memo)
+        if isinstance(a, list) and a and isinstance(a[0], list):
+            val = [[a[i][j] + b[i][j] for j in range(len(a[0]))] for i in range(len(a))]
+        else:
+            val = [a[i] + b[i] for i in range(len(a))]
+    elif n.op == "bias_add":
+        a = _eval_enode_concrete(eg, n.children[0], node_map, env, memo)
+        b = _eval_enode_concrete(eg, n.children[1], node_map, env, memo)
+        brow = b[0] if (isinstance(b, list) and b and isinstance(b[0], list)) else b
+        val = [[a[i][j] + brow[j] for j in range(len(a[0]))] for i in range(len(a))]
+    elif n.op == "scale":
+        s = _eval_enode_concrete(eg, n.children[0], node_map, env, memo)
+        a = _eval_enode_concrete(eg, n.children[1], node_map, env, memo)
+        if isinstance(s, list):
+            sf = float(s[0][0] if isinstance(s[0], list) else s[0])
+        else:
+            sf = float(s)
+        if isinstance(a, list) and a and isinstance(a[0], list):
+            val = [[v * sf for v in row] for row in a]
+        else:
+            val = [v * sf for v in a]
+    elif n.op == "scale_rows":
+        g = _eval_enode_concrete(eg, n.children[0], node_map, env, memo)
+        w = _eval_enode_concrete(eg, n.children[1], node_map, env, memo)
+        gvec = g[0] if isinstance(g[0], list) else g
+        val = [[w[i][j] * gvec[i] for j in range(len(w[0]))] for i in range(len(w))]
+    elif n.op == "rmsnorm":
+        x = _eval_enode_concrete(eg, n.children[0], node_map, env, memo)
+        unit = []
+        for row in x:
+            rstd = 1.0 / math.sqrt(sum(v * v for v in row) / len(row) + 1e-6)
+            unit.append([v * rstd for v in row])
+        if len(n.children) == 2:
+            g = _eval_enode_concrete(eg, n.children[1], node_map, env, memo)
+            gvec = g[0] if isinstance(g[0], list) else g
+            val = [[row[j] * gvec[j] for j in range(len(row))] for row in unit]
+        else:
+            val = unit
+    elif n.op == "layernorm":
+        x = _eval_enode_concrete(eg, n.children[0], node_map, env, memo)
+        unit = []
+        for row in x:
+            mu = sum(row) / len(row)
+            var = sum((v - mu) ** 2 for v in row) / len(row)
+            rstd = 1.0 / math.sqrt(var + 1e-5)
+            unit.append([(v - mu) * rstd for v in row])
+        if len(n.children) == 3:
+            g = _eval_enode_concrete(eg, n.children[1], node_map, env, memo)
+            bt = _eval_enode_concrete(eg, n.children[2], node_map, env, memo)
+            gvec = g[0] if isinstance(g[0], list) else g
+            bvec = bt[0] if isinstance(bt[0], list) else bt
+            val = [[row[j] * gvec[j] + bvec[j] for j in range(len(row))] for row in unit]
+        else:
+            val = unit
+    elif n.op == "softmax":
+        x = _eval_enode_concrete(eg, n.children[0], node_map, env, memo)
+        val = []
+        for row in x:
+            mx = max(row)
+            ex = [math.exp(v - mx) for v in row]
+            s = sum(ex)
+            val.append([v / s for v in ex])
+    else:
+        raise ValueError(f"Concrete witness unsupported for op {n.op!r}")
+    memo[r] = val
+    return val
+
+
+def discover_egraph_from_expr(
+    expr: str,
+    tensors: Mapping[str, Mapping[str, Any]],
+    gpu: str | GPU = "h100",
+    *,
+    dtype: str = "bf16",
+    eval_mode: bool = True,
+    verify_numeric: bool = True,
+    max_rel_error_budget: float = 1e-2,
+) -> dict[str, Any]:
+    """Parse an arbitrary user tensor expression into `TensorEGraph`, saturate, and extract DAG-optimal form.
+
+    Supported expression syntax (parsed safely via `ast.parse`, never `eval()`):
+      - Binary ops: `A @ B` (matmul), `A + B` (add), `s * A` (scalar scale)
+      - Attributes: `A.T` (transpose)
+      - Calls: `RMSNorm(X, g)`, `LayerNorm(X, g, b)`, `Softmax(X)`, `Scale(s, A)`
+
+    `tensors` maps identifier -> `{"shape": [M, K], "const": bool}` (or `[1]` for scalars).
+    """
+    if not isinstance(expr, str) or not expr.strip():
+        raise ValueError("expr must be a non-empty tensor expression string")
+    if not isinstance(tensors, Mapping) or not tensors:
+        raise ValueError("tensors must be a non-empty mapping of symbol -> {'shape': [...], 'const': bool}")
+    dev = _resolve_gpu(gpu)
+    dk = _norm_dtype(dtype)
+    b_elem = float(dtype_bytes(dk))
+    _strict_bool(eval_mode, "eval_mode")
+    _strict_bool(verify_numeric, "verify_numeric")
+    tol = _strict_float(max_rel_error_budget, "max_rel_error_budget", min_val=1e-15, exclusive_min=True)
+
+    try:
+        tree = ast.parse(expr.strip(), mode="eval").body
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid tensor expression syntax: {exc}") from exc
+    eg = TensorEGraph(max_nodes=2500)
+    baseline_nodes: dict[int, ENode] = {}
+    leaf_ids: dict[str, int] = {}
+
+    def _add_b(node: ENode, meta: EClassMeta) -> int:
+        eid = eg.add(node, meta)
+        if eid < 0:
+            raise ValueError("Expression exceeded TensorEGraph max_nodes budget")
+        r = eg.find(eid)
+        if r not in baseline_nodes:
+            baseline_nodes[r] = eg._canonicalize_node(node)
+        return r
+
+    for sym, spec in tensors.items():
+        if not isinstance(sym, str) or not sym.isidentifier():
+            raise ValueError(f"Invalid tensor symbol {sym!r}")
+        if not isinstance(spec, Mapping) or "shape" not in spec:
+            raise ValueError(f"tensors[{sym!r}] must be a dict with 'shape'")
+        raw_shp = spec["shape"]
+        if not isinstance(raw_shp, (list, tuple)) or not raw_shp:
+            raise ValueError(f"tensors[{sym!r}]['shape'] must be a non-empty list of ints")
+        shp = tuple(_strict_int(d, f"tensors[{sym!r}].shape", min_val=1) for d in raw_shp)
+        is_c = bool(spec.get("const", False))
+        op_leaf = "scalar" if shp == (1,) else ("param" if is_c else "var")
+        leaf_ids[sym] = _add_b(ENode(op_leaf, (), (("name", sym),)), EClassMeta(shp, is_const=is_c, label=sym))
+
+    def _build(node: ast.AST) -> int:
+        if isinstance(node, ast.Name):
+            if node.id not in leaf_ids:
+                raise ValueError(f"Unknown symbol {node.id!r} in expr; declare it in tensors")
+            return leaf_ids[node.id]
+        if isinstance(node, ast.Attribute) and node.attr == "T":
+            inner = _build(node.value)
+            sh = eg.meta(inner).shape
+            if len(sh) < 2:
+                raise ValueError(f"Transpose .T requires rank >= 2, got shape {sh}")
+            tsh = sh[:-2] + (sh[-1], sh[-2])
+            return _add_b(ENode("transpose", (inner,)), EClassMeta(tsh, is_const=eg.meta(inner).is_const))
+        if isinstance(node, ast.BinOp):
+            l_id = _build(node.left)
+            r_id = _build(node.right)
+            sl, sr = eg.meta(l_id).shape, eg.meta(r_id).shape
+            is_c = eg.meta(l_id).is_const and eg.meta(r_id).is_const
+            if isinstance(node.op, ast.MatMult):
+                if len(sl) < 2 or len(sr) < 2 or sl[-1] != sr[-2]:
+                    raise ValueError(f"Incompatible matmul shapes {sl} @ {sr}")
+                bl, br = sl[:-2], sr[:-2]
+                if bl and br and bl != br:
+                    raise ValueError(f"Incompatible batched matmul prefix shapes {sl} @ {sr}")
+                b_pref = bl if len(bl) >= len(br) else br
+                osh = b_pref + (sl[-2], sr[-1])
+                return _add_b(ENode("matmul", (l_id, r_id)), EClassMeta(osh, is_const=is_c))
+            if isinstance(node.op, ast.Add):
+                if sl != sr:
+                    raise ValueError(f"Incompatible add shapes {sl} + {sr}")
+                return _add_b(ENode("add", (l_id, r_id)), EClassMeta(sl, is_const=is_c))
+            if isinstance(node.op, ast.Mult):
+                if sl == (1,):
+                    return _add_b(ENode("scale", (l_id, r_id)), EClassMeta(sr, is_const=is_c))
+                if sr == (1,):
+                    return _add_b(ENode("scale", (r_id, l_id)), EClassMeta(sl, is_const=is_c))
+                raise ValueError(f"Unsupported non-scalar '*' between shapes {sl} and {sr}; use scalar (1,) for Scale")
+            raise ValueError(f"Unsupported binary operator {type(node.op).__name__}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            fn = node.func.id
+            args_ids = [_build(a) for a in node.args]
+            if fn == "RMSNorm" and len(args_ids) == 2:
+                sx, sg = eg.meta(args_ids[0]).shape, eg.meta(args_ids[1]).shape
+                if len(sx) < 2 or sg != (sx[-1],):
+                    raise ValueError(f"RMSNorm(X, g) expects rank>=2 X and g shape ({sx[-1] if sx else '?'},), got {sx}, {sg}")
+                return _add_b(ENode("rmsnorm", tuple(args_ids), (("has_gamma", True),)), EClassMeta(sx, is_const=False))
+            if fn == "LayerNorm" and len(args_ids) == 3:
+                sx, sg, sb = eg.meta(args_ids[0]).shape, eg.meta(args_ids[1]).shape, eg.meta(args_ids[2]).shape
+                if len(sx) < 2 or sg != (sx[-1],) or sb != (sx[-1],):
+                    raise ValueError(f"LayerNorm(X, g, b) expects rank>=2 X and (D,) affine weights, got {sx}, {sg}, {sb}")
+                return _add_b(ENode("layernorm", tuple(args_ids), (("has_affine", True),)), EClassMeta(sx, is_const=False))
+            if fn == "Softmax" and len(args_ids) == 1:
+                return _add_b(ENode("softmax", (args_ids[0],)), EClassMeta(eg.meta(args_ids[0]).shape, is_const=False))
+            if fn == "Scale" and len(args_ids) == 2:
+                if eg.meta(args_ids[0]).shape != (1,):
+                    raise ValueError(f"Scale(s, A) expects scalar s shape (1,), got {eg.meta(args_ids[0]).shape}")
+                return _add_b(ENode("scale", (args_ids[0], args_ids[1])), EClassMeta(eg.meta(args_ids[1]).shape, is_const=(eg.meta(args_ids[0]).is_const and eg.meta(args_ids[1]).is_const)))
+            raise ValueError(f"Unsupported call {fn}({len(args_ids)} args)")
+        raise ValueError(f"Unsupported AST construct {type(node).__name__} in expr")
+
+    root = _build(tree)
+    base_expr = _format_egraph_expr(eg, root, baseline_nodes)
+    rules_applied = _saturate_tensor_egraph(eg, max_iters=8)
+    best, rejected_candidates, base_wall_us, base_fl, base_hbm, base_nk = _extract_dag_optimal(
+        eg, root, baseline_nodes, dev, dk, b_elem, eval_mode, tol
+    )
+    root_r = eg.find(root)
+    opt_wall_us, opt_fl, opt_hbm, opt_nk, _, opt_stab, _ = best[root_r]
+    best_node_map = {eg.find(c): n for c, n in baseline_nodes.items()}
+    best_node_map.update({c: v[4] for c, v in best.items()})
+    opt_expr = _format_egraph_expr(eg, root_r, best_node_map)
+
+    # Generic zero-NumPy randomized Schwartz-Zippel witness over scaled small shapes
+    witness: dict[str, Any] = {"verified": None, "note": "skipped"}
+    if verify_numeric:
+        rng = random.Random(101)
+        unique_dims = sorted({int(d) for spec in tensors.values() for d in spec["shape"] if int(d) > 1})
+        dim_map = {d: (2 + (idx % 4)) for idx, d in enumerate(unique_dims)}
+        dim_map[1] = 1
+        env: dict[str, Any] = {}
+        for sym, spec in tensors.items():
+            sh = tuple(dim_map[int(d)] for d in spec["shape"])
+            if len(sh) == 1:
+                env[sym] = [rng.uniform(0.4, 1.2) for _ in range(sh[0])]
+            elif len(sh) == 2:
+                env[sym] = [[rng.uniform(-0.6, 0.6) for _ in range(sh[1])] for _ in range(sh[0])]
+            else:
+                env = {}
+                break
+        if env:
+            try:
+                base_map = {eg.find(c): n for c, n in baseline_nodes.items()}
+                y_ref = _eval_enode_concrete(eg, root, base_map, env, {})
+                y_opt = _eval_enode_concrete(eg, root_r, best_node_map, env, {})
+                if isinstance(y_ref, list) and y_ref and isinstance(y_ref[0], list):
+                    err = max(abs(y_ref[i][j] - y_opt[i][j]) for i in range(len(y_ref)) for j in range(len(y_ref[0])))
+                elif isinstance(y_ref, list):
+                    err = max(abs(y_ref[i] - y_opt[i]) for i in range(len(y_ref)))
+                else:
+                    err = abs(float(y_ref) - float(y_opt))
+                witness = {"verified": bool(err < 1e-11), "max_abs_diff_fp64": float(f"{err:.3e}"), "witness": f"generic_dag_sz(dims={dim_map})"}
+            except Exception as exc:
+                witness = {"verified": None, "note": f"witness_skipped: {exc}"}
 
     return {
         "kind": "egraph_algebraic_discovery",
-        "preset": preset,
+        "preset": "custom_expr",
+        "input_expression": expr.strip(),
         "device": dev.name,
         "dtype": dk,
         "eval_mode": eval_mode,
+        "dag_aware_extraction": True,
         "egraph_stats": {
             "eclasses": eg.num_classes(),
             "enodes": eg.num_nodes(),
@@ -2022,7 +2533,24 @@ def _render_chunkwise_ssd_triton(seq_len: int, hidden_dim: int, state_dim: int, 
         "    # 3. Off-diagonal state contribution via Tensor Core GEMM\n"
         "    start_decay = torch.exp(csum).to(x.dtype).unsqueeze(-1)\n"
         "    y_off = torch.matmul(cc * start_decay, prev_states)\n"
-        "    return (y_diag + y_off).view(bsz, seq_pad, d_model)[:, :seq_t, :]\n"
+        "    return (y_diag + y_off).view(bsz, seq_pad, d_model)[:, :seq_t, :]\n\n"
+        "def blelloch_affine_scan_torch(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:\n"
+        "    \"\"\"O(log T) Hillis-Steele / Blelloch parallel associative scan for h_t = a_t * h_{t-1} + b_t along dim=1.\"\"\"\n"
+        "    seq_t = a.shape[1]\n"
+        "    aa = a.clone()\n"
+        "    bb = b.clone()\n"
+        "    offset = 1\n"
+        "    while offset < seq_t:\n"
+        "        a_prev = aa[:, :-offset]\n"
+        "        b_prev = bb[:, :-offset]\n"
+        "        a_cur = aa[:, offset:]\n"
+        "        b_cur = bb[:, offset:]\n"
+        "        new_a = a_cur * a_prev\n"
+        "        new_b = a_cur * b_prev + b_cur\n"
+        "        aa = torch.cat([aa[:, :offset], new_a], dim=1)\n"
+        "        bb = torch.cat([bb[:, :offset], new_b], dim=1)\n"
+        "        offset <<= 1\n"
+        "    return bb\n"
     )
 
 
@@ -2337,8 +2865,100 @@ def discover_fx_rewrites(
 
     rewrites_applied: list[dict[str, Any]] = []
     n_mla = 0
+    n_mla_out = 0
+    n_scale_absorb = 0
     n_lora = 0
+    n_linear_chain = 0
+    n_res_id = 0
     n_norm_absorb = 0
+
+    def _run_norm_affine_absorption() -> None:
+        nonlocal n_norm_absorb, modules
+        rmsnorm_cls = getattr(nn, "RMSNorm", None)
+        modules = dict(gm.named_modules())
+        for norm_node in list(gm.graph.nodes):
+            if norm_node.op != "call_module" or not norm_node.users:
+                continue
+            norm_mod = modules.get(str(norm_node.target))
+            is_ln = isinstance(norm_mod, nn.LayerNorm) and norm_mod.elementwise_affine and len(norm_mod.normalized_shape) == 1
+            is_rn = (
+                rmsnorm_cls is not None
+                and isinstance(norm_mod, rmsnorm_cls)
+                and getattr(norm_mod, "elementwise_affine", True)
+                and len(tuple(norm_mod.normalized_shape)) == 1
+            )
+            if not (is_ln or is_rn):
+                continue
+            norm_dim = int(tuple(norm_mod.normalized_shape)[0])
+            consumers = list(norm_node.users.keys())
+            lin_pairs: list[tuple[fx.Node, nn.Linear]] = []
+            all_linear = True
+            for c_nd in consumers:
+                if c_nd.op != "call_module" or c_nd.kwargs or len(c_nd.args) != 1 or c_nd.args[0] is not norm_node:
+                    all_linear = False
+                    break
+                c_mod = modules.get(str(c_nd.target))
+                if not isinstance(c_mod, nn.Linear) or int(c_mod.in_features) != norm_dim:
+                    all_linear = False
+                    break
+                lin_pairs.append((c_nd, c_mod))
+            if not all_linear or not lin_pairs:
+                continue
+
+            if is_ln and (norm_mod.weight is not None or norm_mod.bias is not None):
+                w_dtype = lin_pairs[0][1].weight.dtype
+                gamma = norm_mod.weight.detach() if norm_mod.weight is not None else torch.ones(norm_dim, dtype=w_dtype)
+                beta = norm_mod.bias.detach() if norm_mod.bias is not None else None
+                new_norm: nn.Module = nn.LayerNorm(norm_mod.normalized_shape, eps=norm_mod.eps, elementwise_affine=False)
+                rule_name = "layernorm_affine_absorption"
+                unit_attr = f"_proofline_unit_ln_{n_norm_absorb}"
+            elif is_rn and norm_mod.weight is not None:
+                gamma = norm_mod.weight.detach()
+                beta = None
+                new_norm = rmsnorm_cls((norm_dim,), eps=norm_mod.eps, elementwise_affine=False)
+                rule_name = "rmsnorm_gamma_absorption"
+                unit_attr = f"_proofline_unit_rn_{n_norm_absorb}"
+            else:
+                continue
+
+            gm.add_submodule(unit_attr, new_norm)
+            modules[unit_attr] = new_norm
+            with gm.graph.inserting_before(norm_node):
+                u_call = gm.graph.call_module(unit_attr, norm_node.args, norm_node.kwargs)
+            if "tensor_meta" in norm_node.meta:
+                u_call.meta["tensor_meta"] = norm_node.meta["tensor_meta"]
+            for idx_c, (c_nd, c_mod) in enumerate(lin_pairs):
+                need_b = (c_mod.bias is not None) or (beta is not None)
+                new_lin = nn.Linear(c_mod.in_features, c_mod.out_features, bias=need_b, dtype=c_mod.weight.dtype)
+                with torch.no_grad():
+                    new_lin.weight.copy_(c_mod.weight.detach() * gamma.unsqueeze(0))
+                    if need_b:
+                        bb = c_mod.bias.detach().clone() if c_mod.bias is not None else torch.zeros(c_mod.out_features, dtype=c_mod.weight.dtype)
+                        if beta is not None:
+                            bb = bb + (beta @ c_mod.weight.detach().T)
+                        new_lin.bias.copy_(bb)
+                lin_attr = f"_proofline_absorbed_lin_{n_norm_absorb}_{idx_c}"
+                gm.add_submodule(lin_attr, new_lin)
+                modules[lin_attr] = new_lin
+                with gm.graph.inserting_before(c_nd):
+                    l_call = gm.graph.call_module(lin_attr, (u_call,))
+                if "tensor_meta" in c_nd.meta:
+                    l_call.meta["tensor_meta"] = c_nd.meta["tensor_meta"]
+                c_nd.replace_all_uses_with(l_call)
+            n_norm_absorb += 1
+            rewrites_applied.append(
+                {
+                    "rule": rule_name,
+                    "target": f"{norm_node.target} -> [{', '.join(str(c.target) for c, _ in lin_pairs)}]",
+                    "consumers_absorbed": len(lin_pairs),
+                    "dim": norm_dim,
+                }
+            )
+        gm.graph.eliminate_dead_code()
+        modules = dict(gm.named_modules())
+
+    # Pass 0: Multi-Consumer Shared Norm affine absorption BEFORE MLA/LoRA/Chain passes so Q/K/V & SwiGLU compose cleanly!
+    _run_norm_affine_absorption()
 
     def _is_transpose_last2(node: fx.Node) -> fx.Node | None:
         if node.op == "call_method" and node.target == "transpose" and len(node.args) == 3:
@@ -2424,7 +3044,111 @@ def discover_fx_rewrites(
     gm.graph.eliminate_dead_code()
     modules = dict(gm.named_modules())
 
-    # Pass B: LoRA / Additive Linear Branch Merge: Linear_base(X) + Linear_B(Linear_A(X)) or Linear_1(X) + Linear_2(X)
+    # Pass A2: MLA Output Weight Absorption: Linear_O(matmul(P, Linear_V(C))) -> Linear_VO(matmul(P, C))
+    for node in list(gm.graph.nodes):
+        if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
+            mod_o = modules.get(str(node.target))
+            mm_nd = node.args[0]
+            if not (isinstance(mod_o, nn.Linear) and mm_nd.op == "call_function" and mm_nd.target in (operator.matmul, torch.matmul, torch.bmm) and len(mm_nd.users) == 1 and len(mm_nd.args) == 2):
+                continue
+            p_nd, v_nd = mm_nd.args
+            if not (isinstance(p_nd, fx.Node) and isinstance(v_nd, fx.Node)):
+                continue
+            if v_nd.op != "call_module" or len(v_nd.users) != 1 or len(v_nd.args) != 1 or not isinstance(v_nd.args[0], fx.Node):
+                continue
+            mod_v = modules.get(str(v_nd.target))
+            if not isinstance(mod_v, nn.Linear) or mod_v.bias is not None or mod_v.out_features != mod_o.in_features:
+                continue
+            c_nd = v_nd.args[0]
+            tm_p, tm_c = p_nd.meta.get("tensor_meta"), c_nd.meta.get("tensor_meta")
+            if tm_p is None or tm_c is None or len(tm_p.shape) < 2 or len(tm_c.shape) < 2:
+                continue
+            m_q, s_kv, d_c = int(tm_p.shape[-2]), int(tm_p.shape[-1]), int(mod_v.in_features)
+            d_mid, d_out = int(mod_v.out_features), int(mod_o.out_features)
+            b_prod = math.prod(int(s) for s in tm_p.shape[:-2])
+            fl_orig = 2.0 * b_prod * (s_kv * d_c * d_mid + m_q * s_kv * d_mid + m_q * d_mid * d_out)
+            fl_abs = 2.0 * b_prod * (m_q * s_kv * d_c + m_q * d_c * d_out)
+            if fl_abs < fl_orig * 0.95:
+                # (P @ (C @ W_V^T)) @ W_O^T + b_O = (P @ C) @ (W_O @ W_V)^T + b_O
+                vo_lin = nn.Linear(d_c, d_out, bias=(mod_o.bias is not None), dtype=mod_o.weight.dtype)
+                with torch.no_grad():
+                    vo_lin.weight.copy_(mod_o.weight.detach() @ mod_v.weight.detach())
+                    if mod_o.bias is not None:
+                        vo_lin.bias.copy_(mod_o.bias.detach())
+                attr_vo = f"_proofline_mla_out_absorbed_{n_mla_out}"
+                n_mla_out += 1
+                gm.add_submodule(attr_vo, vo_lin)
+                with gm.graph.inserting_before(node):
+                    pc_mm = gm.graph.call_function(torch.matmul, (p_nd, c_nd))
+                    vo_call = gm.graph.call_module(attr_vo, (pc_mm,))
+                node.replace_all_uses_with(vo_call)
+                rewrites_applied.append(
+                    {
+                        "rule": "mla_output_weight_absorption",
+                        "target": f"{v_nd.target} + {node.target}",
+                        "flops_before": fl_orig,
+                        "flops_after": fl_abs,
+                        "flop_reduction_x": round(fl_orig / max(fl_abs, 1.0), 3),
+                    }
+                )
+
+    gm.graph.eliminate_dead_code()
+    modules = dict(gm.named_modules())
+
+    # Pass A3: Attention / Softmax Scalar Scale Absorption into Linear_Q:
+    #   (Linear_Q(X) * s) or (Linear_Q(X) / s) or ((Linear_Q(X) @ K^T) * s) -> fold s into Linear_Q
+    for node in list(gm.graph.nodes):
+        if node.op == "call_function" and node.target in (operator.mul, torch.mul, operator.truediv, torch.div) and len(node.args) == 2 and not node.kwargs:
+            a0, a1 = node.args
+            is_div = node.target in (operator.truediv, torch.div)
+            t_nd: fx.Node | None = None
+            sc_val: float | None = None
+            if isinstance(a0, fx.Node) and isinstance(a1, (int, float)) and not isinstance(a1, bool):
+                t_nd, sc_val = a0, (1.0 / float(a1) if is_div and float(a1) != 0.0 else (None if is_div else float(a1)))
+            elif (not is_div) and isinstance(a1, fx.Node) and isinstance(a0, (int, float)) and not isinstance(a0, bool):
+                t_nd, sc_val = a1, float(a0)
+            if t_nd is None or sc_val is None or not math.isfinite(sc_val) or sc_val == 0.0:
+                continue
+            # Case 1: direct scale on single-use Linear(x)
+            lin_nd: fx.Node | None = None
+            if t_nd.op == "call_module" and not t_nd.kwargs and len(t_nd.users) == 1 and isinstance(modules.get(str(t_nd.target)), nn.Linear):
+                lin_nd = t_nd
+            # Case 2: scale on single-use matmul(Linear(x), K_t)
+            elif (
+                t_nd.op == "call_function"
+                and t_nd.target in (operator.matmul, torch.matmul, torch.bmm)
+                and not t_nd.kwargs
+                and len(t_nd.users) == 1
+                and len(t_nd.args) == 2
+                and isinstance(t_nd.args[0], fx.Node)
+                and t_nd.args[0].op == "call_module"
+                and not t_nd.args[0].kwargs
+                and len(t_nd.args[0].users) == 1
+                and isinstance(modules.get(str(t_nd.args[0].target)), nn.Linear)
+            ):
+                lin_nd = t_nd.args[0]
+            if lin_nd is not None:
+                orig_lin = modules[str(lin_nd.target)]
+                assert isinstance(orig_lin, nn.Linear)
+                sc_lin = nn.Linear(orig_lin.in_features, orig_lin.out_features, bias=(orig_lin.bias is not None), dtype=orig_lin.weight.dtype)
+                with torch.no_grad():
+                    sc_lin.weight.copy_(orig_lin.weight.detach() * sc_val)
+                    if orig_lin.bias is not None:
+                        sc_lin.bias.copy_(orig_lin.bias.detach() * sc_val)
+                attr_sc = f"_proofline_scaled_linear_{n_scale_absorb}"
+                n_scale_absorb += 1
+                gm.add_submodule(attr_sc, sc_lin)
+                modules[attr_sc] = sc_lin
+                with gm.graph.inserting_before(lin_nd):
+                    new_l = gm.graph.call_module(attr_sc, lin_nd.args, lin_nd.kwargs)
+                lin_nd.replace_all_uses_with(new_l)
+                node.replace_all_uses_with(new_l if t_nd is lin_nd else t_nd)
+                rewrites_applied.append({"rule": "scalar_scale_absorption", "target": str(lin_nd.target), "scale": sc_val})
+
+    gm.graph.eliminate_dead_code()
+    modules = dict(gm.named_modules())
+
+    # Pass B: LoRA / Additive Linear Branch Merge + Residual Identity Folding (x + Linear(x) -> Linear(W+I))
     for node in list(gm.graph.nodes):
         if node.op == "call_function" and node.target in (operator.add, torch.add) and len(node.args) == 2:
             a_nd, b_nd = node.args
@@ -2487,78 +3211,72 @@ def discover_fx_rewrites(
                         "merged_shape": [int(w1.shape[0]), int(w1.shape[1])],
                     }
                 )
+            else:
+                # Residual Identity Linear Folding: x + Linear(x) -> Linear(W + I, b) when in == out
+                for lin_cand, x_cand in ((a_nd, b_nd), (b_nd, a_nd)):
+                    if lin_cand.op == "call_module" and len(lin_cand.users) == 1 and len(lin_cand.args) == 1 and lin_cand.args[0] is x_cand:
+                        m_res = modules.get(str(lin_cand.target))
+                        if isinstance(m_res, nn.Linear) and m_res.in_features == m_res.out_features:
+                            folded = nn.Linear(m_res.in_features, m_res.out_features, bias=(m_res.bias is not None), dtype=m_res.weight.dtype)
+                            with torch.no_grad():
+                                eye = torch.eye(m_res.in_features, dtype=m_res.weight.dtype)
+                                folded.weight.copy_(m_res.weight.detach() + eye)
+                                if m_res.bias is not None:
+                                    folded.bias.copy_(m_res.bias.detach())
+                            attr_r = f"_proofline_res_id_folded_{n_res_id}"
+                            n_res_id += 1
+                            gm.add_submodule(attr_r, folded)
+                            with gm.graph.inserting_before(node):
+                                call_r = gm.graph.call_module(attr_r, (x_cand,))
+                            node.replace_all_uses_with(call_r)
+                            rewrites_applied.append({"rule": "residual_identity_linear_fold", "target": str(lin_cand.target), "dim": int(m_res.in_features)})
+                            break
 
     gm.graph.eliminate_dead_code()
     modules = dict(gm.named_modules())
 
-    # Pass C: LayerNorm / RMSNorm affine (gamma, beta) absorption into single-consumer downstream nn.Linear
-    rmsnorm_cls = getattr(nn, "RMSNorm", None)
-    for node in list(gm.graph.nodes):
-        if node.op != "call_module" or len(node.args) != 1 or not isinstance(node.args[0], fx.Node):
-            continue
-        lin_mod = modules.get(str(node.target))
-        prev = node.args[0]
-        if not isinstance(lin_mod, nn.Linear) or prev.op != "call_module" or len(prev.users) != 1:
-            continue
-        norm_mod = modules.get(str(prev.target))
-        if isinstance(norm_mod, nn.LayerNorm) and norm_mod.elementwise_affine and len(norm_mod.normalized_shape) == 1:
-            if int(norm_mod.normalized_shape[0]) == int(lin_mod.in_features) and (norm_mod.weight is not None or norm_mod.bias is not None):
-                gamma = norm_mod.weight.detach() if norm_mod.weight is not None else torch.ones(lin_mod.in_features, dtype=lin_mod.weight.dtype)
-                beta = norm_mod.bias.detach() if norm_mod.bias is not None else None
-                new_ln = nn.LayerNorm(norm_mod.normalized_shape, eps=norm_mod.eps, elementwise_affine=False)
-                need_b = (lin_mod.bias is not None) or (beta is not None)
-                new_lin = nn.Linear(lin_mod.in_features, lin_mod.out_features, bias=need_b, dtype=lin_mod.weight.dtype)
-                with torch.no_grad():
-                    new_lin.weight.copy_(lin_mod.weight.detach() * gamma.unsqueeze(0))
-                    if need_b:
-                        bb = lin_mod.bias.detach().clone() if lin_mod.bias is not None else torch.zeros(lin_mod.out_features, dtype=lin_mod.weight.dtype)
-                        if beta is not None:
-                            bb = bb + (beta @ lin_mod.weight.detach().T)
-                        new_lin.bias.copy_(bb)
-                ln_attr = f"_proofline_unit_ln_{n_norm_absorb}"
-                lin_attr = f"_proofline_absorbed_lin_{n_norm_absorb}"
-                n_norm_absorb += 1
-                gm.add_submodule(ln_attr, new_ln)
-                gm.add_submodule(lin_attr, new_lin)
-                with gm.graph.inserting_before(node):
-                    u_call = gm.graph.call_module(ln_attr, prev.args, prev.kwargs)
-                    l_call = gm.graph.call_module(lin_attr, (u_call,))
-                node.replace_all_uses_with(l_call)
-                rewrites_applied.append(
-                    {
-                        "rule": "layernorm_affine_absorption",
-                        "target": f"{prev.target} -> {node.target}",
-                        "dim": int(lin_mod.in_features),
-                    }
-                )
-        elif rmsnorm_cls is not None and isinstance(norm_mod, rmsnorm_cls) and getattr(norm_mod, "elementwise_affine", True):
-            nshape = tuple(int(s) for s in norm_mod.normalized_shape)
-            if len(nshape) == 1 and nshape[0] == int(lin_mod.in_features) and norm_mod.weight is not None:
-                gamma = norm_mod.weight.detach()
-                new_rn = rmsnorm_cls(nshape, eps=norm_mod.eps, elementwise_affine=False)
-                new_lin = nn.Linear(lin_mod.in_features, lin_mod.out_features, bias=(lin_mod.bias is not None), dtype=lin_mod.weight.dtype)
-                with torch.no_grad():
-                    new_lin.weight.copy_(lin_mod.weight.detach() * gamma.unsqueeze(0))
-                    if lin_mod.bias is not None:
-                        new_lin.bias.copy_(lin_mod.bias.detach())
-                rn_attr = f"_proofline_unit_rn_{n_norm_absorb}"
-                lin_attr = f"_proofline_absorbed_lin_{n_norm_absorb}"
-                n_norm_absorb += 1
-                gm.add_submodule(rn_attr, new_rn)
-                gm.add_submodule(lin_attr, new_lin)
-                with gm.graph.inserting_before(node):
-                    u_call = gm.graph.call_module(rn_attr, prev.args, prev.kwargs)
-                    l_call = gm.graph.call_module(lin_attr, (u_call,))
-                node.replace_all_uses_with(l_call)
-                rewrites_applied.append(
-                    {
-                        "rule": "rmsnorm_gamma_absorption",
-                        "target": f"{prev.target} -> {node.target}",
-                        "dim": int(lin_mod.in_features),
-                    }
-                )
+    # Pass B2: Consecutive nn.Linear Chain Collapse (with exact bias propagation, only when FLOP-beneficial!)
+    # Never collapses a narrow bottleneck where factored low-rank (d_in*d_mid + d_mid*d_out) < (d_in*d_out).
+    changed_chain = True
+    while changed_chain:
+        changed_chain = False
+        modules = dict(gm.named_modules())
+        for node in list(gm.graph.nodes):
+            if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
+                m2 = modules.get(str(node.target))
+                prev = node.args[0]
+                if not (isinstance(m2, nn.Linear) and prev.op == "call_module" and len(prev.users) == 1 and len(prev.args) == 1 and isinstance(prev.args[0], fx.Node)):
+                    continue
+                m1 = modules.get(str(prev.target))
+                if not isinstance(m1, nn.Linear) or m1.out_features != m2.in_features:
+                    continue
+                d_in, d_mid, d_out = int(m1.in_features), int(m1.out_features), int(m2.out_features)
+                if d_in * d_out < d_in * d_mid + d_mid * d_out:
+                    has_b = (m1.bias is not None) or (m2.bias is not None)
+                    col = nn.Linear(d_in, d_out, bias=has_b, dtype=m2.weight.dtype)
+                    with torch.no_grad():
+                        col.weight.copy_(m2.weight.detach() @ m1.weight.detach())
+                        if has_b:
+                            bb = m2.bias.detach().clone() if m2.bias is not None else torch.zeros(d_out, dtype=m2.weight.dtype)
+                            if m1.bias is not None:
+                                bb = bb + (m1.bias.detach() @ m2.weight.detach().T)
+                            col.bias.copy_(bb)
+                    attr_c = f"_proofline_chain_linear_{n_linear_chain}"
+                    n_linear_chain += 1
+                    gm.add_submodule(attr_c, col)
+                    with gm.graph.inserting_before(node):
+                        call_c = gm.graph.call_module(attr_c, (prev.args[0],))
+                    node.replace_all_uses_with(call_c)
+                    rewrites_applied.append({"rule": "consecutive_linear_chain_collapse", "target": f"{prev.target} -> {node.target}", "dims": [d_in, d_mid, d_out]})
+                    gm.graph.eliminate_dead_code()
+                    changed_chain = True
+                    break
 
     gm.graph.eliminate_dead_code()
+    modules = dict(gm.named_modules())
+
+    # Pass C: Second idempotent Norm affine pass (catches any Norm newly exposed after LoRA/Chain collapses)
+    _run_norm_affine_absorption()
     gm.recompile()
 
     # Pass D: Chain canonical FX optimizer (single-input models only; multi-input keeps our GraphModule)
@@ -2615,7 +3333,11 @@ def discover_fx_rewrites(
         "kept_original_reason": kept_reason,
         "counts": {
             "mla_weight_absorptions": n_mla,
+            "mla_output_absorptions": n_mla_out,
+            "scalar_scale_absorptions": n_scale_absorb,
             "lora_or_distributive_merges": n_lora,
+            "consecutive_linear_chain_collapses": n_linear_chain,
+            "residual_identity_folds": n_res_id,
             "norm_affine_absorptions": n_norm_absorb,
             **canonical_stats,
         },
@@ -2628,6 +3350,164 @@ def discover_fx_rewrites(
         "numerical_parity": parity,
     }
     return returned_mod, report
+
+
+def detect_recurrence_semiring_in_module(
+    model: Any,
+    example_input: Any,
+    gpu: str | GPU = "h100",
+    *,
+    dtype: str = "bf16",
+    emit_scaffold: bool = True,
+) -> dict[str, Any]:
+    """Trace an unrolled PyTorch recurrent `nn.Module` via FX and automatically classify semiring associativity.
+
+    Inspects the longest sequential data-dependency spine in the traced FX graph:
+      - Strictly affine/linear state updates (`add`, `sub`, `mul`, `matmul`, `bmm`, `linear`, views)
+        -> certifies `associative=True` and derives Blelloch O(log T) + Chunkwise SSD Dual speedup.
+      - Any nonlinear op on the state spine (`tanh`, `sigmoid`, `relu`, `silu`, `gelu`, `softmax`,
+        `layer_norm`, `rms_norm`, `clamp`, `exp`, `div`) -> certifies `associative=False`, pinpoints
+        the exact blocking FX node(s), and routes honestly to `persistent_megakernel`.
+    """
+    import torch
+    import torch.nn as nn
+    import torch.fx as fx
+    from torch.fx.passes.shape_prop import ShapeProp
+
+    dev = _resolve_gpu(gpu)
+    dk = _norm_dtype(dtype)
+    if isinstance(example_input, (tuple, list)):
+        if not example_input:
+            raise ValueError("example_input sequence must not be empty")
+        ex_args = tuple(t.detach().cpu().float() if torch.is_tensor(t) else t for t in example_input)
+    elif torch.is_tensor(example_input):
+        ex_args = (example_input.detach().cpu().float(),)
+    else:
+        raise ValueError("example_input must be a torch.Tensor or tuple/list of tensors")
+
+    gm = fx.symbolic_trace(copy.deepcopy(model).cpu().float().eval())
+    ShapeProp(gm).propagate(*ex_args)
+    modules = dict(gm.named_modules())
+
+    _NONLINEAR_NAMES = {
+        "tanh", "sigmoid", "relu", "silu", "gelu", "softmax", "log_softmax",
+        "layer_norm", "rms_norm", "batch_norm", "group_norm", "clamp", "exp", "log",
+        "sqrt", "rsqrt", "sin", "cos", "div", "truediv", "divide", "pow", "elu",
+        "leaky_relu", "softplus", "scaled_dot_product_attention",
+    }
+    _NONLINEAR_MODS = (nn.Tanh, nn.Sigmoid, nn.ReLU, nn.SiLU, nn.GELU, nn.Softmax, nn.LayerNorm)
+    rmsnorm_cls = getattr(nn, "RMSNorm", None)
+    if rmsnorm_cls is not None:
+        _NONLINEAR_MODS = (*_NONLINEAR_MODS, rmsnorm_cls)
+
+    # Longest-path DP over FX DAG to extract the dominant sequential state spine,
+    # PLUS backward reachability from all output nodes so parallel nonlinear branches are never missed.
+    dist: dict[fx.Node, int] = {}
+    pred: dict[fx.Node, fx.Node | None] = {}
+    output_nodes: list[fx.Node] = []
+    for nd in gm.graph.nodes:
+        if nd.op in ("placeholder", "get_attr"):
+            dist[nd] = 0
+            pred[nd] = None
+            continue
+        if nd.op == "output":
+            output_nodes.append(nd)
+            continue
+        parents = [a for a in nd.all_input_nodes if a in dist]
+        if not parents:
+            dist[nd] = 1
+            pred[nd] = None
+        else:
+            best_p = max(parents, key=lambda p_n: dist[p_n])
+            dist[nd] = dist[best_p] + 1
+            pred[nd] = best_p
+
+    if not dist:
+        raise ValueError("Traced FX graph has no computation nodes")
+    end_nd = max(dist.keys(), key=lambda n: dist[n])
+    spine: list[fx.Node] = []
+    cur: fx.Node | None = end_nd
+    while cur is not None:
+        if cur.op not in ("placeholder", "get_attr"):
+            spine.append(cur)
+        cur = pred.get(cur)
+    spine.reverse()
+
+    reachable: set[fx.Node] = set()
+    stack = list(output_nodes)
+    while stack:
+        cur_n = stack.pop()
+        for inp_n in cur_n.all_input_nodes:
+            if inp_n not in reachable and inp_n.op not in ("placeholder", "get_attr"):
+                reachable.add(inp_n)
+                stack.append(inp_n)
+    ordered_active = [nd for nd in gm.graph.nodes if nd in reachable]
+
+    blockers: list[dict[str, str]] = []
+    affine_ops = 0
+    for nd in ordered_active:
+        if nd.op == "call_module":
+            mod = modules.get(str(nd.target))
+            if isinstance(mod, _NONLINEAR_MODS):
+                blockers.append({"node": nd.name, "op": type(mod).__name__})
+            elif isinstance(mod, nn.Linear) and nd in spine:
+                affine_ops += 1
+        elif nd.op in ("call_function", "call_method"):
+            tname = str(getattr(nd.target, "__name__", nd.target)).lower().split(".")[-1].rstrip("_")
+            if tname in _NONLINEAR_NAMES:
+                blockers.append({"node": nd.name, "op": tname})
+            elif tname in ("add", "sub", "mul", "matmul", "bmm", "mm", "linear", "addmm") and nd in spine:
+                affine_ops += 1
+
+    # Infer state dims from end_nd tensor_meta
+    tm_end = end_nd.meta.get("tensor_meta")
+    shp = tuple(int(s) for s in tm_end.shape) if tm_end is not None and hasattr(tm_end, "shape") else (1, 64)
+    bsz = max(1, shp[0] if len(shp) >= 2 else 1)
+    d_hid = max(1, shp[-1] if shp else 64)
+    is_recurrent = affine_ops >= 3 or len(spine) >= 4
+    eff_steps = max(2, affine_ops // 2 if affine_ops >= 4 else len(spine))
+
+    if blockers:
+        sem_rep = analyze_semiring_and_recurrence(
+            "nonlinear_recurrence", dev, dtype=dk, batch=bsz, seq_len=eff_steps, hidden_dim=d_hid, emit_scaffold=False
+        )
+        return {
+            **sem_rep,
+            "kind": "fx_recurrence_semiring_detection",
+            "is_multi_step_recurrence": is_recurrent,
+            "spine_length": len(spine),
+            "affine_ops_on_spine": affine_ops,
+            "nonlinear_blockers": blockers,
+            "first_blocking_op": blockers[0],
+        }
+
+    if not is_recurrent:
+        return {
+            "kind": "fx_recurrence_semiring_detection",
+            "device": dev.name,
+            "dtype": dk,
+            "associative": False,
+            "exact_parallel_scan_possible": False,
+            "is_multi_step_recurrence": False,
+            "spine_length": len(spine),
+            "affine_ops_on_spine": affine_ops,
+            "nonlinear_blockers": [],
+            "first_blocking_op": None,
+            "recommended_exact_strategy": "no_multi_step_recurrence_detected",
+        }
+
+    sem_rep = analyze_semiring_and_recurrence(
+        "linear_recurrence", dev, dtype=dk, batch=bsz, seq_len=eff_steps, hidden_dim=d_hid, state_dim=min(64, d_hid), emit_scaffold=emit_scaffold
+    )
+    return {
+        **sem_rep,
+        "kind": "fx_recurrence_semiring_detection",
+        "is_multi_step_recurrence": True,
+        "spine_length": len(spine),
+        "affine_ops_on_spine": affine_ops,
+        "nonlinear_blockers": [],
+        "first_blocking_op": None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2657,7 +3537,7 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
             lines.append(f"  Witness    : verified={w['verified']} ({w.get('witness', '')})")
         return "\n".join(lines)
 
-    if kind == "einsum_contraction_and_hbl":
+    if kind in ("einsum_contraction_and_hbl", "einsum_synthesized_kernel"):
         hbl = report["hbl_multilevel_bound"]
         lr = report["left_to_right_baseline"]
         hw = report["hardware_optimal_tree"]
@@ -2671,14 +3551,18 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
         lines.append(f"  Fusion Gap : unfused HW tree HBM / fused HBL lower bound = {report['cross_op_fusion_hbm_headroom_x']:.2f}x")
         return "\n".join(lines)
 
-    if kind in ("semiring_recurrence_analysis", "semiring_online_monoid"):
-        lines.append(f"Proofline Discover [Semiring] | kind={report.get('recurrence_kind', report.get('op_kind'))} | gpu={report['device']} | dtype={report['dtype']}")
+    if kind in ("semiring_recurrence_analysis", "semiring_online_monoid", "fx_recurrence_semiring_detection"):
+        lines.append(f"Proofline Discover [Semiring] | kind={report.get('recurrence_kind', report.get('op_kind', kind))} | gpu={report['device']} | dtype={report['dtype']}")
         lines.append(f"  Associative: {report['associative']} (err={report.get('associativity_witness_err', 'N/A')})")
         if kind == "semiring_online_monoid":
             lines.append(f"  Monoid     : {report['monoid_operator']}")
             lines.append(f"  Passes     : {report['naive_hbm_passes']} -> {report['online_hbm_passes']} HBM passes | {report['naive_wall_us']:.3f} -> {report['online_wall_us']:.3f} us ({report['speedup_x']:.2f}x)")
         elif not report["associative"]:
-            lines.append(f"  Falsified  : {report['falsification_witness']['nonlinearity']} (gap={report['falsification_witness']['discrepancy']})")
+            fw = report.get("falsification_witness")
+            if fw:
+                lines.append(f"  Falsified  : {fw['nonlinearity']} (gap={fw['discrepancy']})")
+            if report.get("first_blocking_op"):
+                lines.append(f"  FX Blocker : {report['first_blocking_op']}")
             lines.append(f"  Exact Rec  : {report['recommended_exact_strategy']}")
         else:
             lines.append(f"  Semiring   : {report['semiring_operator']} | Blelloch depth drop={report['depth_reduction_blelloch_x']}x | opt_chunk C*={report['optimal_chunk_size']}")
