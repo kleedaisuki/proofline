@@ -837,6 +837,150 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "proofline_forge",
+        "description": (
+            "Launch-aware executable kernel synthesizer & closed-loop refinement engine: "
+            "compare 6 dispatch regimes including CUDA Graph/PDL/grouped/megakernel ('launch'), "
+            "synthesize AST-verified Triton/CUDA scaffolds with solved tiles + launch wrappers ('scaffold'), "
+            "or run a closed-loop mutation step from PTX/ptxas/SASS/NCU/parity/bench evidence ('iterate')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["launch", "scaffold", "iterate"]},
+                "gpu": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "rtx5090_measured"},
+                "kernel_est_us": {"type": "number", "minimum": 0.0},
+                "kernel_floor_us": {"type": "number", "exclusiveMinimum": 0.0},
+                "measured_us": {"type": "number", "exclusiveMinimum": 0.0},
+                "num_kernels_in_chain": {"type": "integer", "minimum": 1, "default": 1},
+                "static_shapes": {"type": "boolean", "default": True},
+                "has_host_sync": {"type": "boolean", "default": False},
+                "homogeneous_batch_launches": {"type": "boolean", "default": False},
+                "can_fuse_megakernel": {"type": "boolean", "default": False},
+                "smem_union_kb": {"type": "number", "minimum": 0.0},
+                "regs_union": {"type": "integer", "minimum": 1, "maximum": 512},
+                "family": {"type": "string", "enum": ["gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel"]},
+                "dtype": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "bf16"},
+                "backend": {"type": "string", "enum": ["triton", "cuda"], "default": "triton"},
+                "include_launch_wrapper": {"type": "boolean", "default": True},
+                "max_regs_per_thread": {"type": "integer", "minimum": 1, "maximum": 255, "default": 255},
+                "m": {"type": "integer", "minimum": 1},
+                "n": {"type": "integer", "minimum": 1},
+                "k": {"type": "integer", "minimum": 1},
+                "batch": {"type": "integer", "minimum": 1},
+                "num_q_heads": {"type": "integer", "minimum": 1},
+                "num_kv_heads": {"type": "integer", "minimum": 1},
+                "q_len": {"type": "integer", "minimum": 1},
+                "kv_len": {"type": "integer", "minimum": 1},
+                "head_dim": {"type": "integer", "minimum": 1},
+                "causal": {"type": "boolean"},
+                "op_kind": {"type": "string", "enum": ["rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"]},
+                "num_rows": {"type": "integer", "minimum": 1},
+                "hidden_dim": {"type": "integer", "minimum": 1},
+                "recurrent_steps": {"type": "integer", "minimum": 2, "maximum": 256},
+                "num_experts": {"type": "integer", "minimum": 1},
+                "total_tokens": {"type": "integer", "minimum": 1},
+                "top_k_experts": {"type": "integer", "minimum": 1},
+                "ffn_dim": {"type": "integer", "minimum": 1},
+                "skew_factor": {"type": "number", "minimum": 1.0},
+                "current_launch_mode": {"type": "string", "enum": ["eager_triton_python", "eager_cpp_aot_launcher", "cuda_graph_capture", "pdl_cuda_graph_chain", "grouped_single_launch", "persistent_megakernel"]},
+                "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
+                "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "ncu_csv": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "sass_dump": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "error_report": {"type": "object"},
+                "bench_report": {"type": "object"},
+                "schedule_hint": {"type": "object"},
+            },
+            "required": ["action"],
+            "allOf": [
+                {
+                    "if": {"properties": {"action": {"const": "launch"}}},
+                    "then": {
+                        "required": ["action", "kernel_est_us"],
+                        "properties": {
+                            "action": {"const": "launch"},
+                            "kernel_est_us": {"type": "number", "minimum": 0.0},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "num_kernels_in_chain": {"type": "integer", "minimum": 1},
+                            "static_shapes": {"type": "boolean"},
+                            "has_host_sync": {"type": "boolean"},
+                            "homogeneous_batch_launches": {"type": "boolean"},
+                            "can_fuse_megakernel": {"type": "boolean"},
+                            "smem_union_kb": {"type": "number", "minimum": 0.0},
+                            "regs_union": {"type": "integer", "minimum": 1, "maximum": 512},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "scaffold"}}},
+                    "then": {
+                        "required": ["action", "family"],
+                        "properties": {
+                            "action": {"const": "scaffold"},
+                            "family": {"type": "string", "enum": ["gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel"]},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "backend": {"type": "string", "enum": ["triton", "cuda"]},
+                            "include_launch_wrapper": {"type": "boolean"},
+                            "static_shapes": {"type": "boolean"},
+                            "max_regs_per_thread": {"type": "integer", "minimum": 1, "maximum": 255},
+                            "m": {"type": "integer", "minimum": 1},
+                            "n": {"type": "integer", "minimum": 1},
+                            "k": {"type": "integer", "minimum": 1},
+                            "batch": {"type": "integer", "minimum": 1},
+                            "num_q_heads": {"type": "integer", "minimum": 1},
+                            "num_kv_heads": {"type": "integer", "minimum": 1},
+                            "q_len": {"type": "integer", "minimum": 1},
+                            "kv_len": {"type": "integer", "minimum": 1},
+                            "head_dim": {"type": "integer", "minimum": 1},
+                            "causal": {"type": "boolean"},
+                            "op_kind": {"type": "string", "enum": ["rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"]},
+                            "num_rows": {"type": "integer", "minimum": 1},
+                            "hidden_dim": {"type": "integer", "minimum": 1},
+                            "recurrent_steps": {"type": "integer", "minimum": 2, "maximum": 256},
+                            "num_experts": {"type": "integer", "minimum": 1},
+                            "total_tokens": {"type": "integer", "minimum": 1},
+                            "top_k_experts": {"type": "integer", "minimum": 1},
+                            "ffn_dim": {"type": "integer", "minimum": 1},
+                            "skew_factor": {"type": "number", "minimum": 1.0},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "if": {"properties": {"action": {"const": "iterate"}}},
+                    "then": {
+                        "required": ["action", "kernel_floor_us"],
+                        "properties": {
+                            "action": {"const": "iterate"},
+                            "kernel_floor_us": {"type": "number", "exclusiveMinimum": 0.0},
+                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "measured_us": {"type": "number", "exclusiveMinimum": 0.0},
+                            "current_launch_mode": {"type": "string", "enum": ["eager_triton_python", "eager_cpp_aot_launcher", "cuda_graph_capture", "pdl_cuda_graph_chain", "grouped_single_launch", "persistent_megakernel"]},
+                            "num_kernels_in_chain": {"type": "integer", "minimum": 1},
+                            "static_shapes": {"type": "boolean"},
+                            "homogeneous_batch_launches": {"type": "boolean"},
+                            "can_fuse_megakernel": {"type": "boolean"},
+                            "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
+                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "ncu_csv": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "sass_dump": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                            "error_report": {"type": "object"},
+                            "bench_report": {"type": "object"},
+                            "schedule_hint": {"type": "object"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            ],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -2277,6 +2421,111 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 tolerance_pct=_req_strict_float(args, "tolerance_pct", 20.0, min_val=0.0, exclusive_min=True, max_val=200.0),
             )
         raise ValueError(f"unsupported proofline_cluster action: {act!r}")
+
+    if name == "proofline_forge":
+        from .kernel_forge import forge_iterate, plan_launch_strategy, synthesize_kernel_scaffold
+
+        act_f = _req_nonempty_str(args, "action")
+        if act_f == "launch":
+            _reject_unknown_keys(
+                args,
+                {"action", "kernel_est_us", "gpu", "num_kernels_in_chain", "static_shapes", "has_host_sync", "homogeneous_batch_launches", "can_fuse_megakernel", "smem_union_kb", "regs_union"},
+                "proofline_forge(launch)",
+            )
+            if "kernel_est_us" not in args:
+                raise ValueError("proofline_forge(launch) requires 'kernel_est_us'")
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "rtx5090_measured"), command="proofline_forge")
+            return plan_launch_strategy(
+                _req_strict_float(args, "kernel_est_us", 0.0, min_val=0.0),
+                gpu_o,
+                num_kernels_in_chain=_req_strict_int(args, "num_kernels_in_chain", 1, min_val=1),
+                static_shapes=_req_strict_bool(args, "static_shapes", True),
+                has_host_sync=_req_strict_bool(args, "has_host_sync", False),
+                homogeneous_batch_launches=_req_strict_bool(args, "homogeneous_batch_launches", False),
+                can_fuse_megakernel=_req_strict_bool(args, "can_fuse_megakernel", False),
+                smem_union_kb=_req_strict_float(args, "smem_union_kb", 0.0, min_val=0.0) if "smem_union_kb" in args else None,
+                regs_union=_req_strict_int(args, "regs_union", 1, min_val=1, max_val=512) if "regs_union" in args else None,
+            )
+        if act_f == "scaffold":
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "family", "gpu", "dtype", "backend", "include_launch_wrapper", "static_shapes",
+                    "max_regs_per_thread", "m", "n", "k", "batch", "num_q_heads", "num_kv_heads", "q_len",
+                    "kv_len", "head_dim", "causal", "op_kind", "num_rows", "hidden_dim", "recurrent_steps",
+                    "num_experts", "total_tokens", "top_k_experts", "ffn_dim", "skew_factor",
+                },
+                "proofline_forge(scaffold)",
+            )
+            fam = _req_nonempty_str(args, "family")
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "rtx5090_measured"), command="proofline_forge")
+            return synthesize_kernel_scaffold(
+                fam,
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                backend=_req_nonempty_str(args, "backend", "triton"),
+                include_launch_wrapper=_req_strict_bool(args, "include_launch_wrapper", True),
+                static_shapes=_req_strict_bool(args, "static_shapes", True),
+                max_regs_per_thread=_req_strict_int(args, "max_regs_per_thread", 255, min_val=1, max_val=255),
+                m=_req_strict_int(args, "m", 256, min_val=1),
+                n=_req_strict_int(args, "n", 4096, min_val=1),
+                k=_req_strict_int(args, "k", 4096, min_val=1),
+                batch=_req_strict_int(args, "batch", 1, min_val=1),
+                num_q_heads=_req_strict_int(args, "num_q_heads", 32, min_val=1),
+                num_kv_heads=_req_strict_int(args, "num_kv_heads", 8, min_val=1),
+                q_len=_req_strict_int(args, "q_len", 1, min_val=1),
+                kv_len=_req_strict_int(args, "kv_len", 4096, min_val=1),
+                head_dim=_req_strict_int(args, "head_dim", 128, min_val=1),
+                causal=_req_strict_bool(args, "causal", True),
+                op_kind=_req_nonempty_str(args, "op_kind", "rmsnorm_residual_rope"),
+                num_rows=_req_strict_int(args, "num_rows", 128, min_val=1),
+                hidden_dim=_req_strict_int(args, "hidden_dim", 4096, min_val=1),
+                recurrent_steps=_req_strict_int(args, "recurrent_steps", 8, min_val=2, max_val=256),
+                num_experts=_req_strict_int(args, "num_experts", 64, min_val=1),
+                total_tokens=_req_strict_int(args, "total_tokens", 128, min_val=1),
+                top_k_experts=_req_strict_int(args, "top_k_experts", 8, min_val=1),
+                ffn_dim=_req_strict_int(args, "ffn_dim", 14336, min_val=1),
+                skew_factor=_req_strict_float(args, "skew_factor", 1.25, min_val=1.0),
+            )
+        if act_f == "iterate":
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "kernel_floor_us", "gpu", "measured_us", "current_launch_mode",
+                    "num_kernels_in_chain", "static_shapes", "homogeneous_batch_launches", "can_fuse_megakernel",
+                    "target_efficiency", "ptx_source", "ptxas_log", "ncu_csv", "sass_dump",
+                    "error_report", "bench_report", "schedule_hint",
+                },
+                "proofline_forge(iterate)",
+            )
+            if "kernel_floor_us" not in args:
+                raise ValueError("proofline_forge(iterate) requires 'kernel_floor_us'")
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "rtx5090_measured"), command="proofline_forge")
+            for dict_k in ("error_report", "bench_report", "schedule_hint"):
+                if dict_k in args and not isinstance(args[dict_k], dict):
+                    raise ValueError(f"{dict_k} must be an object if provided")
+            for str_k in ("ptx_source", "ptxas_log", "ncu_csv", "sass_dump"):
+                if str_k in args and (not isinstance(args[str_k], str) or not args[str_k].strip()):
+                    raise ValueError(f"{str_k} must be a non-empty string if provided")
+            return forge_iterate(
+                _req_strict_float(args, "kernel_floor_us", 1.0, min_val=0.0, exclusive_min=True),
+                gpu_o,
+                measured_us=_req_strict_float(args, "measured_us", 1.0, min_val=0.0, exclusive_min=True) if "measured_us" in args else None,
+                current_launch_mode=_req_nonempty_str(args, "current_launch_mode", "eager_triton_python"),
+                num_kernels_in_chain=_req_strict_int(args, "num_kernels_in_chain", 1, min_val=1),
+                static_shapes=_req_strict_bool(args, "static_shapes", True),
+                homogeneous_batch_launches=_req_strict_bool(args, "homogeneous_batch_launches", False),
+                can_fuse_megakernel=_req_strict_bool(args, "can_fuse_megakernel", False),
+                target_efficiency=_req_strict_float(args, "target_efficiency", 0.88, min_val=0.1, max_val=1.0),
+                ptx_source=args.get("ptx_source"),
+                ptxas_log=args.get("ptxas_log"),
+                ncu_csv=args.get("ncu_csv"),
+                sass_dump=args.get("sass_dump"),
+                error_report=args.get("error_report"),
+                bench_report=args.get("bench_report"),
+                schedule_hint=args.get("schedule_hint"),
+            )
+        raise ValueError(f"unsupported proofline_forge action: {act_f!r}")
 
     raise KeyError(f"unknown tool: {name}")
 

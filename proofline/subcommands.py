@@ -31,7 +31,7 @@ def _suppress_faketensor_logs():
 
 KNOWN_SUBCOMMANDS = frozenset(
     {
-        "check", "fit", "diff", "gap", "plan", "cluster", "blueprint", "optimize",
+        "check", "fit", "diff", "gap", "plan", "cluster", "forge", "blueprint", "optimize",
         "schedule", "bench", "autoloop", "locate-error", "verify-ptx", "calibrate", "lint-triton", "mcp",
     }
 )
@@ -2470,6 +2470,139 @@ def _cmd_cluster(argv: list[str]) -> None:
         print(format_cluster_report(rep))
 
 
+def _cmd_forge(argv: list[str]) -> None:
+    from .kernel_forge import (
+        forge_iterate,
+        format_forge_report,
+        plan_launch_strategy,
+        synthesize_kernel_scaffold,
+    )
+
+    p = argparse.ArgumentParser(
+        prog="proofline forge",
+        description="Launch-aware executable kernel synthesizer & closed-loop refinement engine (Triton / CUDA + launch optimization).",
+        allow_abbrev=False,
+    )
+    sub = p.add_subparsers(dest="forge_action", required=True)
+
+    p_l = sub.add_parser("launch", help="Compare 6 launch/dispatch regimes (eager Triton, C++ AOT, CUDA Graph, PDL, grouped, megakernel)", allow_abbrev=False)
+    p_l.add_argument("--exec-us", type=_parse_cli_nonneg_float, required=True, help="Per-kernel execution floor in microseconds")
+    p_l.add_argument("--gpu", default="rtx5090_measured")
+    p_l.add_argument("--kernels", type=_parse_cli_pos_int, default=1, help="Number of kernels in chain/batch")
+    p_l.add_argument("--dynamic-shapes", action="store_true")
+    p_l.add_argument("--host-sync", action="store_true")
+    p_l.add_argument("--grouped", action="store_true", help="Homogeneous batch launches eligible for grouped single-launch")
+    p_l.add_argument("--megakernel", action="store_true", help="Eligible for persistent megakernel fusion")
+    p_l.add_argument("--smem-kb", type=_parse_cli_nonneg_float, default=None)
+    p_l.add_argument("--regs", type=lambda v: _parse_cli_int_bounds(v, min_val=1, max_val=512), default=None)
+    p_l.add_argument("--json", action="store_true")
+
+    p_s = sub.add_parser("scaffold", help="Synthesize AST-verified Triton/CUDA kernel scaffold with solved tiles + launch wrapper", allow_abbrev=False)
+    p_s.add_argument("family", choices=("gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel"))
+    p_s.add_argument("--gpu", default="rtx5090_measured")
+    p_s.add_argument("--dtype", default="bf16")
+    p_s.add_argument("--backend", choices=("triton", "cuda"), default="triton")
+    p_s.add_argument("--no-launch-wrapper", action="store_true")
+    p_s.add_argument("--dynamic-shapes", action="store_true")
+    p_s.add_argument("--max-regs", type=_parse_cli_regs_int, default=255)
+    p_s.add_argument("--m", type=_parse_cli_pos_int, default=256)
+    p_s.add_argument("--n", type=_parse_cli_pos_int, default=4096)
+    p_s.add_argument("--k", type=_parse_cli_pos_int, default=4096)
+    p_s.add_argument("--batch", type=_parse_cli_pos_int, default=1)
+    p_s.add_argument("--heads", type=_parse_cli_pos_int, default=32)
+    p_s.add_argument("--kv-heads", type=_parse_cli_pos_int, default=8)
+    p_s.add_argument("--q-len", type=_parse_cli_pos_int, default=1)
+    p_s.add_argument("--kv-len", type=_parse_cli_pos_int, default=4096)
+    p_s.add_argument("--head-dim", type=_parse_cli_pos_int, default=128)
+    p_s.add_argument("--no-causal", action="store_true")
+    p_s.add_argument("--op-kind", choices=("rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"), default="rmsnorm_residual_rope")
+    p_s.add_argument("--rows", type=_parse_cli_pos_int, default=128)
+    p_s.add_argument("--hidden", type=_parse_cli_pos_int, default=4096)
+    p_s.add_argument("--steps", type=lambda v: _parse_cli_int_bounds(v, min_val=2, max_val=256), default=8)
+    p_s.add_argument("--experts", type=_parse_cli_pos_int, default=64)
+    p_s.add_argument("--tokens", type=_parse_cli_pos_int, default=128)
+    p_s.add_argument("--top-k-experts", type=_parse_cli_pos_int, default=8)
+    p_s.add_argument("--ffn", type=_parse_cli_pos_int, default=14336)
+    p_s.add_argument("--skew", type=_parse_cli_ge1_float, default=1.25)
+    p_s.add_argument("--out", type=_parse_cli_nonempty_str, default=None, help="Write generated kernel code to file")
+    p_s.add_argument("--json", action="store_true")
+
+    p_i = sub.add_parser("iterate", help="Closed-loop mutation step from PTX/ptxas/SASS/NCU/parity/bench + launch overhead", allow_abbrev=False)
+    p_i.add_argument("--floor-us", type=_parse_cli_pos_float, required=True)
+    p_i.add_argument("--gpu", default="rtx5090_measured")
+    p_i.add_argument("--measured-us", type=_parse_cli_pos_float, default=None)
+    p_i.add_argument("--launch-mode", choices=("eager_triton_python", "eager_cpp_aot_launcher", "cuda_graph_capture", "pdl_cuda_graph_chain", "grouped_single_launch", "persistent_megakernel"), default="eager_triton_python")
+    p_i.add_argument("--kernels", type=_parse_cli_pos_int, default=1)
+    p_i.add_argument("--dynamic-shapes", action="store_true")
+    p_i.add_argument("--grouped", action="store_true")
+    p_i.add_argument("--megakernel", action="store_true")
+    p_i.add_argument("--target-eff", type=lambda v: _parse_cli_float_bounds(v, min_val=0.1, max_val=1.0), default=0.88)
+    p_i.add_argument("--ptx", type=_parse_cli_nonempty_raw_str, default=None)
+    p_i.add_argument("--ptxas-log", type=_parse_cli_nonempty_raw_str, default=None)
+    p_i.add_argument("--ncu-csv", type=_parse_cli_nonempty_raw_str, default=None)
+    p_i.add_argument("--sass", type=_parse_cli_nonempty_raw_str, default=None)
+    p_i.add_argument("--error-json", type=_parse_cli_nonempty_str, default=None)
+    p_i.add_argument("--bench-json", type=_parse_cli_nonempty_str, default=None)
+    p_i.add_argument("--json", action="store_true")
+
+    a = p.parse_args(argv)
+    gpu_o = _parse_single_gpu_spec(a.gpu, command=f"forge {a.forge_action}")
+    rep: dict[str, Any]
+    if a.forge_action == "launch":
+        rep = plan_launch_strategy(
+            a.exec_us, gpu_o, num_kernels_in_chain=a.kernels, static_shapes=not a.dynamic_shapes,
+            has_host_sync=a.host_sync, homogeneous_batch_launches=a.grouped, can_fuse_megakernel=a.megakernel,
+            smem_union_kb=a.smem_kb, regs_union=a.regs,
+        )
+    elif a.forge_action == "scaffold":
+        rep = synthesize_kernel_scaffold(
+            a.family, gpu_o, dtype=a.dtype, backend=a.backend,
+            include_launch_wrapper=not a.no_launch_wrapper, static_shapes=not a.dynamic_shapes,
+            max_regs_per_thread=a.max_regs, m=a.m, n=a.n, k=a.k, batch=a.batch,
+            num_q_heads=a.heads, num_kv_heads=a.kv_heads, q_len=a.q_len, kv_len=a.kv_len,
+            head_dim=a.head_dim, causal=not a.no_causal, op_kind=a.op_kind, num_rows=a.rows,
+            hidden_dim=a.hidden, recurrent_steps=a.steps, num_experts=a.experts,
+            total_tokens=a.tokens, top_k_experts=a.top_k_experts, ffn_dim=a.ffn, skew_factor=a.skew,
+        )
+        if a.out:
+            out_p = os.path.abspath(a.out)
+            if os.path.isdir(out_p):
+                raise ValueError(f"--out points to an existing directory: {a.out!r}")
+            parent = os.path.dirname(out_p)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(out_p, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(str(rep["code"]))
+    else:  # iterate
+        def _load_json_dict(path_s: str | None, flag: str) -> dict[str, Any] | None:
+            if not path_s:
+                return None
+            if not os.path.isfile(path_s):
+                raise ValueError(f"{flag} file not found: {path_s!r}")
+            try:
+                with open(path_s, "r", encoding="utf-8") as fh:
+                    obj = json.load(fh)
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"failed to load {flag} JSON {path_s!r}: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise ValueError(f"{flag} JSON root must be an object")
+            return obj
+
+        rep = forge_iterate(
+            a.floor_us, gpu_o, measured_us=a.measured_us, current_launch_mode=a.launch_mode,
+            num_kernels_in_chain=a.kernels, static_shapes=not a.dynamic_shapes,
+            homogeneous_batch_launches=a.grouped, can_fuse_megakernel=a.megakernel,
+            target_efficiency=a.target_eff, ptx_source=a.ptx, ptxas_log=a.ptxas_log,
+            ncu_csv=a.ncu_csv, sass_dump=a.sass,
+            error_report=_load_json_dict(a.error_json, "--error-json"),
+            bench_report=_load_json_dict(a.bench_json, "--bench-json"),
+        )
+    if a.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print(format_forge_report(rep))
+
+
 def run_subcommand(argv: list[str]) -> bool:
     """Dispatch `argv` if `argv[0]` is a known verb subcommand. Returns True if handled."""
     if not argv or argv[0] not in KNOWN_SUBCOMMANDS:
@@ -2487,6 +2620,8 @@ def run_subcommand(argv: list[str]) -> bool:
         _cmd_plan(rest)
     elif cmd == "cluster":
         _cmd_cluster(rest)
+    elif cmd == "forge":
+        _cmd_forge(rest)
     elif cmd == "blueprint":
         _cmd_blueprint(rest)
     elif cmd == "optimize":

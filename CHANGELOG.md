@@ -12,9 +12,13 @@ All notable changes to Proofline are documented here.
   - **Production Disaggregated Inference & Adaptive-Depth Looped Models (`analyze_cluster_inference`, `analyze_adaptive_depth_batching`)**: Models Colocated vs. Prefill–Decode (PD) Disaggregated fleets (`64–10,000+` GPUs) with Wide-EP decode, Prefill→Decode KV-cache transfer paths (`scale_up_nvlink`, `leaf_rdma_nixl`, `spine_rdma_nixl`) & fabric saturation, layerwise KV streaming, Allen–Cunneen `G/G/c` & overflow-safe Erlang-C P50/P95/P99 TTFT/TPOT queuing bounds, distributed prefix-cache router hit decay (`kv_aware_hash` vs. `round_robin`), and exact order-statistic modeling for adaptive-depth / looped transformers (`synchronous` straggler waste vs. `continuous_depth` batching).
   - **Cluster Production Evidence Parsers & Reconciliation (`parse_nccl_trace`, `parse_flight_recorder`, `parse_cluster_training_log`, `parse_serving_latency_log`, `reconcile_cluster_evidence`)**: Pure-Python zero-NumPy parsers for Kineto/NCCL Chrome traces (with exact interval-union compute/comm overlap), PyTorch Flight Recorder collective dumps, and training/serving JSON/JSONL/CSV telemetry, emitting `CONFIRMED`/`WARN`/`REFUTED`/`UNVERIFIED` checks and 9-bucket gap attribution.
   - **Offline Cluster HTML Visualizer (`render_cluster_html_report`)**: Self-contained HTML/SVG reports across all cluster subcommands (`--html`).
+- **Launch-Aware Executable Kernel Forge (`proofline/kernel_forge.py`, `proofline forge`, `proofline_forge` MCP)**:
+  - `plan_launch_strategy`: Jointly models kernel execution floors with 6 dispatch regimes (`eager_triton_python`, `eager_cpp_aot_launcher`, `cuda_graph_capture`, Hopper/Blackwell `pdl_cuda_graph_chain`, `grouped_single_launch`, `persistent_megakernel`), quantifying launch tax and ROI vs. inner-kernel micro-tuning.
+  - `synthesize_kernel_scaffold`: Emits AST-verified runnable Triton & CUDA/CuTe kernel scaffolds with solved tile/swizzle configs and integrated launch wrappers across `gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, and `recurrent_megakernel`.
+  - `forge_iterate`: Unified closed-loop kernel refinement step prioritizing soundness (PTX), numerical parity (`locate-error`), launch overhead, and `ptxas`/SASS/NCU microarchitecture mutations up to a model-floor stopping oracle.
 
 ### Changed
-- Expanded CLI to 16 task-oriented subcommands (`+ cluster`) and MCP server to 15 tools (`+ proofline_cluster`).
+- Expanded CLI to 17 task-oriented subcommands (`+ cluster`, `+ forge`) and MCP server to 16 tools (`+ proofline_cluster`, `+ proofline_forge`).
 
 ## v2.1.0
 

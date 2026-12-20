@@ -112,6 +112,12 @@ from .autoloop import (
     prune_and_rank_candidates,
 )
 from .error_locator import format_error_localization_report, locate_operator_error
+from .kernel_forge import (
+    forge_iterate,
+    format_forge_report,
+    plan_launch_strategy,
+    synthesize_kernel_scaffold,
+)
 from .latency_bounds import phase_report, print_phase_report, trace_stages
 from .layout_analyzer import (
     analyze_dag_layouts,
@@ -259,6 +265,10 @@ __all__ = [
     "prune_and_rank_candidates",
     "locate_operator_error",
     "format_error_localization_report",
+    "plan_launch_strategy",
+    "synthesize_kernel_scaffold",
+    "forge_iterate",
+    "format_forge_report",
     "solve_attention_schedule",
     "solve_moe_grouped_gemm_schedule",
     "solve_fused_reduction_schedule",

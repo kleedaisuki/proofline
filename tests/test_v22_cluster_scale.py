@@ -441,7 +441,7 @@ def test_cluster_cli_mcp_html_and_zero_numpy(tmp_path: Path) -> None:
     # MCP: strict schema enforcement for `proofline_cluster`
     list_r = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     tools = {t["name"]: t for t in list_r["result"]["tools"]}
-    assert len(tools) == 15 and "proofline_cluster" in tools
+    assert len(tools) == 16 and "proofline_cluster" in tools and "proofline_forge" in tools
 
     for req_id, args in (
         (10, {"action": "numbers", "gpu": "gb200", "world_size": 1024}),
