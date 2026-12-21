@@ -31,7 +31,7 @@ def _suppress_faketensor_logs():
 
 KNOWN_SUBCOMMANDS = frozenset(
     {
-        "check", "fit", "diff", "gap", "plan", "cluster", "discover", "forge", "autoopt", "blueprint", "optimize",
+        "check", "fit", "diff", "gap", "plan", "cluster", "discover", "forge", "autoopt", "pareto", "blueprint", "optimize",
         "schedule", "bench", "autoloop", "locate-error", "verify-ptx", "calibrate", "lint-triton", "mcp",
     }
 )
@@ -2545,6 +2545,17 @@ def _cmd_forge(argv: list[str]) -> None:
     p_i.add_argument("--bench-json", type=_parse_cli_nonempty_str, default=None)
     p_i.add_argument("--json", action="store_true")
 
+    p_fx = sub.add_parser("fx-codegen", help="Lower a PyTorch FX module into fused runnable Triton kernels with CPU parity", allow_abbrev=False)
+    p_fx.add_argument("target", help="Python model factory spec 'module:fn' or 'file.py:Class(k=v)'")
+    p_fx.add_argument("--input", required=True, type=_parse_cli_nonempty_str, help="Input tensor shape(s), e.g. '4,128' or '2,16,128;2,16,128'")
+    p_fx.add_argument("--gpu", default="h100")
+    p_fx.add_argument("--dtype", default="bf16")
+    p_fx.add_argument("--max-rel-error", type=_parse_cli_pos_float, default=None, help="Optional relative error budget for automatic mixed-precision planning")
+    p_fx.add_argument("--fuse-fp8-epilogue", action="store_true", help="Fuse blockwise FP8 quantization epilogue into GEMM kernels")
+    p_fx.add_argument("--no-verify-cpu", action="store_true", help="Skip CPU FP32 semantic parity verification")
+    p_fx.add_argument("--out", type=_parse_cli_nonempty_str, default=None, help="Write combined runnable Triton module to file")
+    p_fx.add_argument("--json", action="store_true")
+
     a = p.parse_args(argv)
     gpu_o = _parse_single_gpu_spec(a.gpu, command=f"forge {a.forge_action}")
     rep: dict[str, Any]
@@ -2573,6 +2584,38 @@ def _cmd_forge(argv: list[str]) -> None:
                 os.makedirs(parent, exist_ok=True)
             with open(out_p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(str(rep["code"]))
+    elif a.forge_action == "fx-codegen":
+        from .cli import _instantiate_model
+        from .fx_triton_codegen import format_fx_codegen_report, lower_fx_module_to_triton
+
+        out_p_fx: str | None = None
+        if a.out:
+            out_p_fx = os.path.abspath(a.out)
+            if os.path.isdir(out_p_fx):
+                raise ValueError(f"--out points to an existing directory: {a.out!r}")
+        with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+            _lbl, mod = _instantiate_model(a.target, meta_init=False)
+            ex_in = _materialize_fx_cli_inputs(str(a.input))
+            rep = lower_fx_module_to_triton(
+                mod,
+                ex_in,
+                gpu_o,
+                dtype=a.dtype,
+                max_rel_error=a.max_rel_error,
+                fuse_fp8_epilogue=bool(a.fuse_fp8_epilogue),
+                verify_cpu=not a.no_verify_cpu,
+            )
+            if out_p_fx is not None:
+                parent = os.path.dirname(out_p_fx)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out_p_fx, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(str(rep.get("combined_code", rep.get("code", ""))))
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+        else:
+            print(format_fx_codegen_report(rep))
+        return
     else:  # iterate
         def _load_json_dict(path_s: str | None, flag: str) -> dict[str, Any] | None:
             if not path_s:
@@ -2791,6 +2834,10 @@ def _cmd_autoopt(argv: list[str]) -> None:
         sp.add_argument("--gpu", default="h100")
         sp.add_argument("--dtype", default="bf16")
         sp.add_argument("--target-eff", type=float, default=0.85)
+        sp.add_argument("--max-rel-error", type=_parse_cli_pos_float, default=None, help="Optional relative error budget for Pareto precision selection")
+        sp.add_argument("--min-sqnr-db", type=lambda v: _parse_cli_float_bounds(v, min_val=-20.0, max_val=240.0), default=None, help="Optional minimum SQNR in dB")
+        sp.add_argument("--input-bound", type=_parse_cli_pos_float, default=6.0, help="Peak input magnitude bound for precision analysis")
+        sp.add_argument("--outlier-ratio", type=_parse_cli_ge1_float, default=3.5, help="Peak-to-RMS activation outlier ratio")
 
     pp = sub.add_parser("plan", help="One-shot algorithmic discovery + candidate portfolio + 4-gate pre-GPU pruning")
     _add_spec_args(pp)
@@ -2854,14 +2901,33 @@ def _cmd_autoopt(argv: list[str]) -> None:
 
     if a.action == "plan":
         gpu_o = _parse_single_gpu_spec(a.gpu, command="autoopt")
-        rep = auto_optimize_operator(_build_spec(), gpu_o, dtype=a.dtype, target_efficiency=a.target_eff)
+        rep = auto_optimize_operator(
+            _build_spec(),
+            gpu_o,
+            dtype=a.dtype,
+            target_efficiency=a.target_eff,
+            max_rel_error=a.max_rel_error,
+            min_sqnr_db=a.min_sqnr_db,
+            input_bound=a.input_bound,
+            outlier_ratio=a.outlier_ratio,
+        )
         if a.harness_out:
             with open(a.harness_out, "w", encoding="utf-8") as fh:
                 fh.write(str(rep["bench_harness_code"]))
     elif a.action == "init":
         gpu_o = _parse_single_gpu_spec(a.gpu, command="autoopt")
         sess = OperatorOptSession.create(
-            a.state, _build_spec(), gpu_o, dtype=a.dtype, target_efficiency=a.target_eff, max_rounds=a.max_rounds, patience=a.patience
+            a.state,
+            _build_spec(),
+            gpu_o,
+            dtype=a.dtype,
+            target_efficiency=a.target_eff,
+            max_rounds=a.max_rounds,
+            patience=a.patience,
+            max_rel_error=a.max_rel_error,
+            min_sqnr_db=a.min_sqnr_db,
+            input_bound=a.input_bound,
+            outlier_ratio=a.outlier_ratio,
         )
         rep = sess.status()
     elif a.action == "propose":
@@ -2896,6 +2962,149 @@ def _cmd_autoopt(argv: list[str]) -> None:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_autoopt_report(rep))
+
+
+def _cmd_pareto(argv: list[str]) -> None:
+    """Error-bounded precision & approximation Pareto optimizer (`proofline pareto <op|module>`)."""
+    from .accuracy_pareto import (
+        PARETO_OP_FAMILIES,
+        analyze_operator_pareto,
+        format_pareto_report,
+        solve_mixed_precision_pareto,
+    )
+
+    p = argparse.ArgumentParser(
+        prog="proofline pareto",
+        description=(
+            "Zero-GPU Error-Bounded Precision & Approximation Pareto optimizer: "
+            "single-operator Pareto frontier with overflow/conditioning cliff gating ('op') "
+            "or whole-model per-layer mixed-precision MCKP ('module')."
+        ),
+        allow_abbrev=False,
+    )
+    sub = p.add_subparsers(dest="pareto_action", required=True)
+
+    p_op = sub.add_parser("op", help="Compute Error-Speedup Pareto frontier for a single operator family", allow_abbrev=False)
+    p_op.add_argument("family", choices=PARETO_OP_FAMILIES, help="Operator family")
+    p_op.add_argument("--gpu", default="h100", help="Single GPU preset or profile .json")
+    p_op.add_argument("--m", type=_parse_cli_pos_int, default=None, help="GEMM/MLP rows M (default 256)")
+    p_op.add_argument("--n", type=_parse_cli_pos_int, default=None, help="GEMM/MLP output cols N (default 4096)")
+    p_op.add_argument("--k", type=_parse_cli_pos_int, default=None, help="GEMM/MLP reduction dim K (default 4096)")
+    p_op.add_argument("--batch", type=_parse_cli_pos_int, default=None, help="Batch size (default 1)")
+    p_op.add_argument("--heads", type=_parse_cli_pos_int, default=None, help="Attention query heads (default 32)")
+    p_op.add_argument("--kv-heads", type=_parse_cli_pos_int, default=None, help="Attention KV heads (default 8)")
+    p_op.add_argument("--q-len", type=_parse_cli_pos_int, default=None, help="Attention query length (default 1024)")
+    p_op.add_argument("--kv-len", type=_parse_cli_pos_int, default=None, help="Attention KV length (default 4096)")
+    p_op.add_argument("--head-dim", type=_parse_cli_pos_int, default=None, help="Attention head dim (default 128)")
+    p_op.add_argument("--no-causal", action="store_true", help="Disable causal attention mask")
+    p_op.add_argument("--rows", type=_parse_cli_pos_int, default=None, help="Reduction/norm/softmax rows (default 4096)")
+    p_op.add_argument("--hidden", type=_parse_cli_pos_int, default=None, help="Reduction/norm/softmax/MoE hidden dim (default 4096)")
+    p_op.add_argument("--c-in", type=_parse_cli_pos_int, default=None, help="Conv2d input channels (default 256)")
+    p_op.add_argument("--c-out", type=_parse_cli_pos_int, default=None, help="Conv2d output channels (default 256)")
+    p_op.add_argument("--h", type=_parse_cli_pos_int, default=None, help="Conv2d height (default 64)")
+    p_op.add_argument("--w", type=_parse_cli_pos_int, default=None, help="Conv2d width (default 64)")
+    p_op.add_argument("--kernel-size", type=_parse_cli_pos_int, default=None, help="Conv2d kernel size (default 3)")
+    p_op.add_argument("--experts", type=_parse_cli_pos_int, default=None, help="MoE total experts (default 64)")
+    p_op.add_argument("--tokens", type=_parse_cli_pos_int, default=None, help="MoE total tokens (default 128)")
+    p_op.add_argument("--top-k-experts", type=_parse_cli_pos_int, default=None, help="MoE active top-k experts (default 8)")
+    p_op.add_argument("--ffn", type=_parse_cli_pos_int, default=None, help="MoE FFN hidden dim (default 14336)")
+    p_op.add_argument("--input-bound", type=_parse_cli_pos_float, default=6.0, help="Peak input magnitude bound")
+    p_op.add_argument("--outlier-ratio", type=_parse_cli_ge1_float, default=3.5, help="Peak-to-RMS activation outlier ratio")
+    p_op.add_argument("--condition-number", type=_parse_cli_ge1_float, default=10.0, help="Operator condition number")
+    p_op.add_argument("--max-rel-error", type=_parse_cli_pos_float, default=None, help="Target relative error budget")
+    p_op.add_argument("--min-sqnr-db", type=lambda v: _parse_cli_float_bounds(v, min_val=-20.0, max_val=240.0), default=None, help="Target minimum SQNR in dB")
+    p_op.add_argument("--error-mode", choices=("typical_rms", "worst_case", "empirical_rms"), default="typical_rms")
+    p_op.add_argument("--verify-cpu", action="store_true", help="Run CPU reference fake-quantization simulation")
+    p_op.add_argument("--sparsity-calibrated", action="store_true", help="Assume 2:4 sparse weights are calibrated")
+    p_op.add_argument("--no-sparse", action="store_true", help="Exclude 2:4 sparsity recipes")
+    p_op.add_argument("--no-low-rank", action="store_true", help="Exclude low-rank SVD recipes")
+    p_op.add_argument("--no-winograd", action="store_true", help="Exclude Winograd Conv2d recipes")
+    p_op.add_argument("--seed", type=_parse_cli_seed_arg, default=0)
+    p_op.add_argument("--json", action="store_true")
+
+    p_mod = sub.add_parser("module", help="Solve whole-model per-layer mixed-precision MCKP on a PyTorch nn.Module", allow_abbrev=False)
+    p_mod.add_argument("target", help="Python model factory spec 'module:fn' or 'file.py:Class(k=v)'")
+    p_mod.add_argument("--input", required=True, type=_parse_cli_nonempty_str, help="Input tensor shape(s), e.g. '4,128' or '2,16,128;2,16,128'")
+    p_mod.add_argument("--gpu", default="h100", help="Single GPU preset or profile .json")
+    p_mod.add_argument("--max-rel-error", type=_parse_cli_pos_float, default=None, help="Target relative error budget")
+    p_mod.add_argument("--min-sqnr-db", type=lambda v: _parse_cli_float_bounds(v, min_val=-20.0, max_val=240.0), default=None, help="Target minimum SQNR in dB")
+    p_mod.add_argument("--no-verify-cpu", action="store_true", help="Skip end-to-end CPU mixed-precision verification")
+    p_mod.add_argument("--no-auto-tighten", action="store_true", help="Disable automatic layer tightening on coupling overshoot")
+    p_mod.add_argument("--no-cast-cost", action="store_true", help="Ignore inter-layer cast boundary traffic cost")
+    p_mod.add_argument("--seed", type=_parse_cli_seed_arg, default=0)
+    p_mod.add_argument("--json", action="store_true")
+
+    a = p.parse_args(argv)
+    gpu_o = _parse_single_gpu_spec(a.gpu, command=f"pareto {a.pareto_action}")
+
+    with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+        if a.pareto_action == "op":
+            shape_kw: dict[str, Any] = {}
+            for attr_name, kw_name in (
+                ("m", "m"),
+                ("n", "n"),
+                ("k", "k"),
+                ("batch", "batch"),
+                ("heads", "num_q_heads"),
+                ("kv_heads", "num_kv_heads"),
+                ("q_len", "q_len"),
+                ("kv_len", "kv_len"),
+                ("head_dim", "head_dim"),
+                ("rows", "num_rows"),
+                ("hidden", "hidden_dim"),
+                ("c_in", "c_in"),
+                ("c_out", "c_out"),
+                ("h", "h"),
+                ("w", "w"),
+                ("kernel_size", "kernel_size"),
+                ("experts", "num_experts"),
+                ("tokens", "total_tokens"),
+                ("top_k_experts", "top_k_experts"),
+                ("ffn", "ffn_dim"),
+            ):
+                val = getattr(a, attr_name)
+                if val is not None:
+                    shape_kw[kw_name] = val
+            if a.no_causal:
+                shape_kw["causal"] = False
+            rep = analyze_operator_pareto(
+                a.family,
+                gpu_o,
+                input_bound=a.input_bound,
+                outlier_ratio=a.outlier_ratio,
+                condition_number=a.condition_number,
+                max_rel_error=a.max_rel_error,
+                min_sqnr_db=a.min_sqnr_db,
+                error_mode=a.error_mode,
+                verify_cpu=bool(a.verify_cpu),
+                sparsity_calibrated=bool(a.sparsity_calibrated),
+                include_sparse=not a.no_sparse,
+                include_low_rank=not a.no_low_rank,
+                include_winograd=not a.no_winograd,
+                seed=a.seed,
+                **shape_kw,
+            )
+        else:
+            from .cli import _instantiate_model
+
+            _lbl, mod = _instantiate_model(a.target, meta_init=False)
+            ex_in = _materialize_fx_cli_inputs(str(a.input))
+            rep = solve_mixed_precision_pareto(
+                mod,
+                ex_in,
+                gpu_o,
+                max_rel_error=a.max_rel_error,
+                min_sqnr_db=a.min_sqnr_db,
+                verify_end_to_end_cpu=not a.no_verify_cpu,
+                auto_tighten=not a.no_auto_tighten,
+                include_cast_boundary_cost=not a.no_cast_cost,
+                seed=a.seed,
+            )
+
+    if a.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print(format_pareto_report(rep))
 
 
 def _parse_kv_dims(raw: str, flag_name: str = "dims") -> dict[str, int]:
@@ -2947,6 +3156,7 @@ _SUBCOMMAND_DISPATCH = {
     "discover": _cmd_discover,
     "forge": _cmd_forge,
     "autoopt": _cmd_autoopt,
+    "pareto": _cmd_pareto,
     "blueprint": _cmd_blueprint,
     "optimize": _cmd_optimize,
     "schedule": _cmd_schedule,

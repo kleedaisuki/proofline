@@ -34,12 +34,26 @@ def _dtype_key(dtype: Any) -> str:
         return "tf32"
     if s in ("fp64", "float64", "double"):
         return "fp64"
+    if s in ("fp16_accum", "fp16_acc", "fp16_fp16acc", "half_accum"):
+        return "fp16_accum"
     if s in ("fp16", "float16", "half"):
         return "fp16"
     if s in ("bf16", "bfloat16"):
         return "bf16"
+    if s in ("fp8_block", "fp8_block128", "fp8_1x128", "fp8_e4m3_block"):
+        return "fp8_block"
+    if s in ("mxfp8", "mx_fp8"):
+        return "mxfp8"
+    if s in ("mxfp6", "mx_fp6", "fp6"):
+        return "mxfp6"
+    if s in ("nvfp4", "nv_fp4", "fp4_block16", "fp4_e2m1_nv"):
+        return "nvfp4"
+    if s in ("mxfp4", "mx_fp4", "fp4_block32"):
+        return "mxfp4"
     if s in ("fp8", "float8", "float8_e4m3fn", "float8_e5m2", "fp8_e4m3", "fp8_e5m2"):
         return "fp8"
+    if s in ("w4a8", "int4_w4a8", "fp4_w4a8"):
+        return "w4a8"
     if s in ("w8a16", "int8_w8a16", "fp8_w8a16"):
         return "w8a16"
     if s in ("w4a16", "awq", "gptq", "nf4_w4a16", "int4_w4a16"):
@@ -57,9 +71,21 @@ def dtype_bytes(dtype: Any) -> float:
         return 8
     if k in ("fp32", "tf32"):
         return 4
+    if k in ("fp8_block", "mxfp8"):
+        # 1B FP8 + 4B/128 (1x128 blockwise) or 1B/32 (OCP E8M0 block-32) = 1.03125 B/elem
+        return 1.03125
+    if k == "mxfp6":
+        # 6-bit value + 1B E8M0 scale per 32 elements = 0.78125 B/elem
+        return 0.78125
+    if k == "nvfp4":
+        # 4-bit E2M1 + 1B E4M3 scale per 16 elements = 0.5625 B/elem
+        return 0.5625
+    if k == "mxfp4":
+        # 4-bit E2M1 + 1B E8M0 scale per 32 elements = 0.53125 B/elem
+        return 0.53125
     if k in ("fp8", "int8", "w8a16"):
         return 1
-    if k in ("int4", "w4a16"):
+    if k in ("int4", "w4a16", "w4a8"):
         return 0.5
     return 2
 
@@ -101,6 +127,8 @@ class GPU:
     interconnect_bw_gbs: float = 0.0
     unified_memory: bool = False
     hourly_usd: float = 0.0
+    fp16_accum_multiplier: float = 1.0
+    sfu_approx_multiplier: float = 2.0
 
     def vram_bytes(self) -> float:
         """Total device (or unified) memory capacity in bytes (`vram_gb` is binary GiB)."""
@@ -152,6 +180,33 @@ class GPU:
             base = fp32_peak / 2.0
         elif k == "tf32":
             base = self.F_tf32 if self.F_tf32 is not None else fp32_peak
+        elif k == "fp16_accum":
+            base = self.F * max(1.0, float(self.fp16_accum_multiplier))
+        elif k in ("fp8_block", "mxfp8"):
+            if self.supports_fp8:
+                base = self.F_fp8 if self.F_fp8 is not None else self.F * 2.0
+            else:
+                base = self.F
+        elif k == "mxfp6":
+            # Hardware MXFP6 executes at FP8 tensor core issue rate on FP8/FP4-capable chips; falls back to BF16/FP16 dequant otherwise
+            if self.supports_fp8:
+                base = self.F_fp8 if self.F_fp8 is not None else self.F * 2.0
+            else:
+                base = self.F
+        elif k in ("nvfp4", "mxfp4"):
+            if self.supports_fp4:
+                base = self.F_fp4 if self.F_fp4 is not None else (self.F_fp8 * 2.0 if self.F_fp8 is not None else self.F * 4.0)
+            elif self.supports_fp8:
+                base = self.F_fp8 if self.F_fp8 is not None else self.F * 2.0
+            else:
+                base = self.F
+        elif k == "w4a8":
+            if self.supports_fp8:
+                base = self.F_fp8 if self.F_fp8 is not None else self.F * 2.0
+            elif self.F_int8 is not None and self.F_int8 > self.F:
+                base = self.F_int8
+            else:
+                base = self.F
         elif k == "fp8":
             base = self.F_fp8 if self.F_fp8 is not None else self.F * 2.0
         elif k == "int8":
@@ -261,6 +316,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.35,
+        fp16_accum_multiplier=2.0,
     ),
     "rtx4090d": GPU(
         "RTX4090D", 147.8e12, 1008e9, 10.0e-6, F_fp32=73.9e12,
@@ -271,6 +327,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=1,
         supports_bf16=True, supports_fp8=True, supports_fp4=False,
         vram_gb=24.0, host_bw_gbs=26.0, interconnect_bw_gbs=26.0, hourly_usd=0.32,
+        fp16_accum_multiplier=2.0,
     ),
     "rtx5080": GPU(
         "RTX5080", 112.5e12, 960e9, 10.30e-6, F_fp32=56.3e12,
@@ -281,6 +338,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
         vram_gb=16.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.28,
+        fp16_accum_multiplier=2.0,
     ),
     "rtx5090": GPU(
         "RTX5090", 209.5e12, 1792e9, 10.32e-6, F_fp32=104.8e12,
@@ -291,6 +349,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
         vram_gb=32.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.55,
+        fp16_accum_multiplier=2.0,
     ),
     "rtx5090_measured": GPU(
         "RTX5090-measured", 195.7e12, 1508e9, 10.32e-6, F_fp32=95.0e12,
@@ -301,6 +360,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
         vram_gb=32.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=0.55,
+        fp16_accum_multiplier=2.0,
     ),
     "rtx_pro_6000": GPU(
         "RTX-PRO-6000", 252.0e12, 1792e9, 10.20e-6, F_fp32=126.0e12,
@@ -311,6 +371,7 @@ GPU_PRESETS = {
         tmem_per_sm_kb=0.0, cluster_max_sms=4,
         supports_bf16=True, supports_fp8=True, supports_fp4=True,
         vram_gb=96.0, host_bw_gbs=56.0, interconnect_bw_gbs=56.0, hourly_usd=1.40,
+        fp16_accum_multiplier=2.0,
     ),
     "a100": GPU(
         "A100-80G", 312.0e12, 2039e9, 10.0e-6, F_fp32=19.5e12,

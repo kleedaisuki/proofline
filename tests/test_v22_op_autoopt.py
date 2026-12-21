@@ -310,10 +310,10 @@ def test_autoopt_cli_mcp_jsonschema_and_zero_numpy(tmp_path: Path) -> None:
     ex = json.loads(_run_cli("autoopt", "export", "--state", str(state_json), "--out", str(winner_py), "--json"))
     assert ex["exported"] is True and winner_py.is_file()
 
-    # 2. MCP tools/list == 18 & proofline_autoopt all actions + strict unknown-key rejection
+    # 2. MCP tools/list == 19 & proofline_autoopt all actions + strict unknown-key rejection
     list_r = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     tools_map = {t["name"]: t for t in list_r["result"]["tools"]}
-    assert len(tools_map) == 18 and "proofline_autoopt" in tools_map
+    assert len(tools_map) == 19 and "proofline_autoopt" in tools_map and "proofline_pareto" in tools_map
 
     mcp_state = str(tmp_path / "mcp_sess.json")
     r_p = handle_mcp_message({"jsonrpc": "2.0", "id": 301, "method": "tools/call", "params": {"name": "proofline_autoopt", "arguments": {"action": "plan", "spec": {"mode": "family", "family": "gemm"}, "gpu": "h100"}}})

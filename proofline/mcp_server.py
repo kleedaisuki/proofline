@@ -200,7 +200,7 @@ _CLUSTER_PROPS: dict[str, Any] = {
 }
 
 _FORGE_PROPS: dict[str, Any] = {
-    "action": _s(enum=["launch", "scaffold", "iterate"]),
+    "action": _s(enum=["launch", "scaffold", "iterate", "fx_codegen"]),
     "gpu": _ns(default="rtx5090_measured"), "kernel_est_us": _n(0.0), "kernel_floor_us": _n(gt=0.0),
     "measured_us": _n(gt=0.0), "num_kernels_in_chain": _i(1, default=1),
     "static_shapes": _b(default=True), "has_host_sync": _b(default=False),
@@ -215,6 +215,12 @@ _FORGE_PROPS: dict[str, Any] = {
     "skew_factor": _n(1.0), "current_launch_mode": _s(enum=_LAUNCH_MODE_ENUM),
     "target_efficiency": _n(0.1, 1.0), "ptx_source": _ns(), "ptxas_log": _ns(),
     "ncu_csv": _ns(), "sass_dump": _ns(), "error_report": _OBJ, "bench_report": _OBJ, "schedule_hint": _OBJ,
+    "target": _ns("PyTorch module factory spec ('file.py:Class(k=v)' or 'module:fn')"),
+    "input_shape": _ns("Input tensor shape(s), e.g. '4,128' or '2,16,128;2,16,128'"),
+    "max_rel_error": _n(gt=0.0, desc="Optional relative error budget for automatic mixed-precision planning"),
+    "fuse_fp8_epilogue": _b("Fuse blockwise FP8 quantization epilogue into GEMM kernels", default=False),
+    "verify_cpu": _b("Verify lowered fused execution sequence against FP32 module on CPU", default=True),
+    "out_path": _ns("Optional output file path to write combined runnable Triton Python module"),
 }
 
 _DISCOVER_PROPS: dict[str, Any] = {
@@ -244,6 +250,41 @@ _AUTOOPT_PROPS: dict[str, Any] = {
     "max_abs_diff": _n(0.0), "ptx_source": _ns(), "ptxas_log": _ns(), "sass_dump": _ns(),
     "ncu_csv": _ns(), "error_report": _OBJ, "bench_report": _OBJ, "current_config": _OBJ,
     "floor_us": _n(gt=0.0), "schedule_hint": _OBJ,
+    "max_rel_error": _n(gt=0.0), "min_sqnr_db": _n(-20.0, 240.0),
+    "input_bound": _n(gt=0.0), "outlier_ratio": _n(1.0),
+}
+
+_PARETO_FAM_ENUM = [
+    "gemm", "attention", "conv2d", "reduction", "rmsnorm", "layernorm", "softmax", "mlp", "moe",
+]
+
+_PARETO_PROPS: dict[str, Any] = {
+    "action": _s(enum=["operator", "module"]),
+    "op_family": _s("Operator family", enum=_PARETO_FAM_ENUM),
+    "gpu": _ns("Single GPU preset (e.g. 'h100', 'b200', 'rtx5090_measured') or profile .json", default="h100"),
+    "input_bound": _n(gt=0.0, default=6.0, desc="Peak input magnitude bound for overflow/rounding analysis"),
+    "outlier_ratio": _n(1.0, default=3.5, desc="Peak-to-RMS activation outlier ratio"),
+    "condition_number": _n(1.0, default=10.0, desc="Operator condition number"),
+    "error_budgets": {"type": "array", "minItems": 1, "items": _n(gt=0.0), "description": "Optional list of relative error budgets"},
+    "max_rel_error": _n(gt=0.0, desc="Optional maximum relative error budget"),
+    "min_sqnr_db": _n(-20.0, 240.0, desc="Optional minimum SQNR in dB"),
+    "error_mode": _s(enum=["typical_rms", "worst_case", "empirical_rms"], default="typical_rms"),
+    "verify_cpu": _b("Run CPU reference fake-quantization simulation", default=False),
+    "sparsity_calibrated": _b("Assume 2:4 sparse weights are calibrated", default=False),
+    "include_sparse": _b(default=True),
+    "include_low_rank": _b(default=True),
+    "include_winograd": _b(default=True),
+    "seed": _i(0, _INT64_MAX, default=0),
+    "m": _i(1), "n": _i(1), "k": _i(1), "batch": _i(1),
+    "num_q_heads": _i(1), "num_kv_heads": _i(1), "q_len": _i(1), "kv_len": _i(1), "head_dim": _i(1), "causal": _b(),
+    "num_rows": _i(1), "hidden_dim": _i(1),
+    "c_in": _i(1), "c_out": _i(1), "h": _i(1), "w": _i(1), "kernel_size": _i(1),
+    "num_experts": _i(1), "total_tokens": _i(1), "top_k_experts": _i(1), "ffn_dim": _i(1),
+    "target": _ns("PyTorch module factory spec ('file.py:Class(k=v)' or 'module:fn')"),
+    "input_shape": _ns("Input tensor shape(s), e.g. '4,128' or '2,16,128;2,16,128'"),
+    "verify_end_to_end_cpu": _b("Verify composed mixed-precision module end-to-end on CPU", default=True),
+    "auto_tighten": _b("Automatically tighten layers if nonlinear coupling exceeds budget", default=True),
+    "include_cast_boundary_cost": _b("Include inter-layer cast boundary traffic cost in MCKP", default=True),
 }
 
 
@@ -600,6 +641,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "Launch-aware executable kernel synthesizer & closed-loop refinement engine: "
             "compare 6 dispatch regimes including CUDA Graph/PDL/grouped/megakernel ('launch'), "
             "synthesize AST-verified Triton/CUDA scaffolds with solved tiles + launch wrappers ('scaffold'), "
+            "lower PyTorch FX modules into fused runnable Triton kernels with CPU parity ('fx_codegen'), "
             "or run a closed-loop mutation step from PTX/ptxas/SASS/NCU/parity/bench evidence ('iterate')."
         ),
         "inputSchema": {
@@ -623,7 +665,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
                      "ptx_source", "ptxas_log", "ncu_csv", "sass_dump", "error_report", "bench_report", "schedule_hint"],
                     req=["kernel_floor_us"],
                 ),
+                _act_branch(
+                    "fx_codegen", _FORGE_PROPS,
+                    ["target", "input_shape", "gpu", "dtype", "max_rel_error", "fuse_fp8_epilogue", "verify_cpu", "out_path"],
+                    req=["target", "input_shape"],
+                ),
             ],
+            "additionalProperties": False,
         },
     },
     {
@@ -666,13 +714,52 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["action"],
             "properties": {"action": _s(enum=["plan", "init", "propose", "record", "mutate", "status"])},
             "allOf": [
-                _act_branch("plan", _AUTOOPT_PROPS, ["spec", "gpu", "dtype", "target_efficiency", "max_candidates", "verify_numeric"], req=["spec"]),
-                _act_branch("init", _AUTOOPT_PROPS, ["state_path", "spec", "gpu", "dtype", "target_efficiency", "max_rounds", "patience"], req=["state_path", "spec"]),
+                _act_branch("plan", _AUTOOPT_PROPS, ["spec", "gpu", "dtype", "target_efficiency", "max_candidates", "verify_numeric", "max_rel_error", "min_sqnr_db", "input_bound", "outlier_ratio"], req=["spec"]),
+                _act_branch("init", _AUTOOPT_PROPS, ["state_path", "spec", "gpu", "dtype", "target_efficiency", "max_rounds", "patience", "max_rel_error", "min_sqnr_db", "input_bound", "outlier_ratio"], req=["state_path", "spec"]),
                 _act_branch("propose", _AUTOOPT_PROPS, ["state_path", "batch_size"], req=["state_path"]),
                 _act_branch("record", _AUTOOPT_PROPS, ["state_path", "candidate_id", "measured_us", "parity_passed", "max_abs_diff", "ptx_source", "ptxas_log", "sass_dump", "ncu_csv", "error_report", "bench_report"], req=["state_path", "candidate_id", "measured_us"]),
                 _act_branch("mutate", _AUTOOPT_PROPS, ["spec", "current_config", "gpu", "dtype", "floor_us", "measured_us", "ptx_source", "ptxas_log", "sass_dump", "ncu_csv", "error_report", "bench_report", "schedule_hint", "target_efficiency"], req=["spec", "current_config"]),
                 _act_branch("status", _AUTOOPT_PROPS, ["state_path"], req=["state_path"]),
             ],
+        },
+    },
+    {
+        "name": "proofline_pareto",
+        "description": (
+            "Zero-GPU Error-Bounded Precision & Approximation Pareto optimizer: compute single-operator "
+            "accuracy-vs-speedup Pareto frontiers with overflow/conditioning cliff gating across 9 op families "
+            "('operator'), or solve whole-model per-layer mixed-precision MCKP with CPU end-to-end verification ('module')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": _PARETO_PROPS,
+            "required": ["action"],
+            "allOf": [
+                _act_branch(
+                    "operator",
+                    _PARETO_PROPS,
+                    [
+                        "op_family", "gpu", "input_bound", "outlier_ratio", "condition_number",
+                        "error_budgets", "max_rel_error", "min_sqnr_db", "error_mode",
+                        "verify_cpu", "sparsity_calibrated", "include_sparse", "include_low_rank",
+                        "include_winograd", "seed", "m", "n", "k", "batch",
+                        "num_q_heads", "num_kv_heads", "q_len", "kv_len", "head_dim", "causal",
+                        "num_rows", "hidden_dim", "c_in", "c_out", "h", "w", "kernel_size",
+                        "num_experts", "total_tokens", "top_k_experts", "ffn_dim",
+                    ],
+                    req=["op_family"],
+                ),
+                _act_branch(
+                    "module",
+                    _PARETO_PROPS,
+                    [
+                        "target", "input_shape", "gpu", "error_budgets", "max_rel_error", "min_sqnr_db",
+                        "verify_end_to_end_cpu", "auto_tighten", "include_cast_boundary_cost", "seed",
+                    ],
+                    req=["target", "input_shape"],
+                ),
+            ],
+            "additionalProperties": False,
         },
     },
 ]
@@ -795,6 +882,26 @@ def _materialize_fx_inputs(raw_in: str) -> Any:
     return tuple(_one(seg) for seg in segs) if len(segs) > 1 else _one(segs[0])
 
 
+def _opt_pos_float_list(args: dict[str, Any], key: str) -> list[float] | None:
+    if key not in args:
+        return None
+    raw_l = args[key]
+    if not isinstance(raw_l, list) or not raw_l:
+        raise ValueError(f"'{key}' must be a non-empty list of finite positive numbers")
+    out_l: list[float] = []
+    for idx, item in enumerate(raw_l):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"'{key}[{idx}]' must be a finite positive number, got {item!r}")
+        try:
+            fv = float(item)
+        except OverflowError as exc:
+            raise ValueError(f"'{key}[{idx}]' must be finite, got overflowing integer") from exc
+        if not math.isfinite(fv) or fv <= 0.0:
+            raise ValueError(f"'{key}[{idx}]' must be finite and > 0, got {item!r}")
+        out_l.append(fv)
+    return out_l
+
+
 def _reject_unknown_keys(args: dict[str, Any], allowed: set[str] | frozenset[str], tool_name: str) -> None:
     extra = sorted(k for k in args if k not in allowed)
     if extra:
@@ -866,6 +973,83 @@ def _run_target_check(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "proofline_pareto":
+        from .accuracy_pareto import analyze_operator_pareto, solve_mixed_precision_pareto
+        from .subcommands import _parse_single_gpu_spec
+
+        act_p = _req_nonempty_str(args, "action")
+        if act_p == "operator":
+            _int_shape_keys = (
+                "m", "n", "k", "batch", "num_q_heads", "num_kv_heads", "q_len", "kv_len", "head_dim",
+                "num_rows", "hidden_dim", "c_in", "c_out", "h", "w", "kernel_size",
+                "num_experts", "total_tokens", "top_k_experts", "ffn_dim",
+            )
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "op_family", "gpu", "input_bound", "outlier_ratio", "condition_number",
+                    "error_budgets", "max_rel_error", "min_sqnr_db", "error_mode",
+                    "verify_cpu", "sparsity_calibrated", "include_sparse", "include_low_rank",
+                    "include_winograd", "seed", "causal", *_int_shape_keys,
+                },
+                "proofline_pareto(operator)",
+            )
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_pareto")
+            err_mode = _req_nonempty_str(args, "error_mode", "typical_rms")
+            if err_mode not in ("typical_rms", "worst_case", "empirical_rms"):
+                raise ValueError(f"'error_mode' must be 'typical_rms', 'worst_case', or 'empirical_rms', got {err_mode!r}")
+            shape_kw: dict[str, Any] = {}
+            for sk in _int_shape_keys:
+                if sk in args:
+                    shape_kw[sk] = _req_strict_int(args, sk, 1, min_val=1)
+            if "causal" in args:
+                shape_kw["causal"] = _req_strict_bool(args, "causal", True)
+            return analyze_operator_pareto(
+                _req_nonempty_str(args, "op_family"),
+                gpu_o,
+                input_bound=_req_strict_float(args, "input_bound", 6.0, min_val=0.0, exclusive_min=True),
+                outlier_ratio=_req_strict_float(args, "outlier_ratio", 3.5, min_val=1.0),
+                condition_number=_req_strict_float(args, "condition_number", 10.0, min_val=1.0),
+                error_budgets=_opt_pos_float_list(args, "error_budgets"),
+                max_rel_error=_req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True) if "max_rel_error" in args else None,
+                min_sqnr_db=_req_strict_float(args, "min_sqnr_db", 40.0, min_val=-20.0, max_val=240.0) if "min_sqnr_db" in args else None,
+                error_mode=err_mode,
+                verify_cpu=_req_strict_bool(args, "verify_cpu", False),
+                sparsity_calibrated=_req_strict_bool(args, "sparsity_calibrated", False),
+                include_sparse=_req_strict_bool(args, "include_sparse", True),
+                include_low_rank=_req_strict_bool(args, "include_low_rank", True),
+                include_winograd=_req_strict_bool(args, "include_winograd", True),
+                seed=_req_strict_int(args, "seed", 0, min_val=0, max_val=_INT64_MAX),
+                **shape_kw,
+            )
+        if act_p == "module":
+            from .cli import _instantiate_model
+
+            _reject_unknown_keys(
+                args,
+                {
+                    "action", "target", "input_shape", "gpu", "error_budgets", "max_rel_error", "min_sqnr_db",
+                    "verify_end_to_end_cpu", "auto_tighten", "include_cast_boundary_cost", "seed",
+                },
+                "proofline_pareto(module)",
+            )
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_pareto")
+            _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
+            ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
+            return solve_mixed_precision_pareto(
+                mod,
+                ex_in,
+                gpu_o,
+                error_budgets=_opt_pos_float_list(args, "error_budgets"),
+                max_rel_error=_req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True) if "max_rel_error" in args else None,
+                min_sqnr_db=_req_strict_float(args, "min_sqnr_db", 40.0, min_val=-20.0, max_val=240.0) if "min_sqnr_db" in args else None,
+                verify_end_to_end_cpu=_req_strict_bool(args, "verify_end_to_end_cpu", True),
+                auto_tighten=_req_strict_bool(args, "auto_tighten", True),
+                include_cast_boundary_cost=_req_strict_bool(args, "include_cast_boundary_cost", True),
+                seed=_req_strict_int(args, "seed", 0, min_val=0, max_val=_INT64_MAX),
+            )
+        raise ValueError(f"unsupported proofline_pareto action: {act_p!r}")
+
     from .advisor import advise_gguf_graph, advise_torch_graph
     from .cli import _instantiate_model, _resolve_llm_config, load_target, parse_input_spec
     from .devices import parse_device_spec
@@ -2162,6 +2346,40 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 bench_report=args.get("bench_report"),
                 schedule_hint=args.get("schedule_hint"),
             )
+        if act_f == "fx_codegen":
+            from .fx_triton_codegen import lower_fx_module_to_triton
+
+            _reject_unknown_keys(
+                args,
+                {"action", "target", "input_shape", "gpu", "dtype", "max_rel_error", "fuse_fp8_epilogue", "verify_cpu", "out_path"},
+                "proofline_forge(fx_codegen)",
+            )
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_forge")
+            out_path = _opt_nonempty_str(args, "out_path")
+            out_abs: str | None = None
+            if out_path is not None:
+                out_abs = os.path.abspath(out_path)
+                if os.path.isdir(out_abs):
+                    raise ValueError(f"'out_path' points to an existing directory: {out_path!r}")
+            _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
+            ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
+            rep_fx = lower_fx_module_to_triton(
+                mod,
+                ex_in,
+                gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                max_rel_error=_req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True) if "max_rel_error" in args else None,
+                fuse_fp8_epilogue=_req_strict_bool(args, "fuse_fp8_epilogue", False),
+                verify_cpu=_req_strict_bool(args, "verify_cpu", True),
+            )
+            if out_abs is not None:
+                parent = os.path.dirname(out_abs)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out_abs, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(str(rep_fx.get("combined_code", rep_fx.get("code", ""))))
+                rep_fx = {**rep_fx, "out_path": out_abs}
+            return rep_fx
         raise ValueError(f"unsupported proofline_forge action: {act_f!r}")
 
     if name == "proofline_discover":
@@ -2279,7 +2497,10 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if act_a == "plan":
             _reject_unknown_keys(
                 args,
-                {"action", "spec", "gpu", "dtype", "target_efficiency", "max_candidates", "verify_numeric"},
+                {
+                    "action", "spec", "gpu", "dtype", "target_efficiency", "max_candidates",
+                    "verify_numeric", "max_rel_error", "min_sqnr_db", "input_bound", "outlier_ratio",
+                },
                 "proofline_autoopt(plan)",
             )
             if "spec" not in args or not isinstance(args["spec"], dict):
@@ -2292,11 +2513,18 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 target_efficiency=_req_strict_float(args, "target_efficiency", 0.85, min_val=0.1, max_val=1.0),
                 max_candidates=_req_strict_int(args, "max_candidates", 5, min_val=1, max_val=16),
                 verify_numeric=_req_strict_bool(args, "verify_numeric", True),
+                max_rel_error=_req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True) if "max_rel_error" in args else None,
+                min_sqnr_db=_req_strict_float(args, "min_sqnr_db", 40.0, min_val=-20.0, max_val=240.0) if "min_sqnr_db" in args else None,
+                input_bound=_req_strict_float(args, "input_bound", 6.0, min_val=0.0, exclusive_min=True),
+                outlier_ratio=_req_strict_float(args, "outlier_ratio", 3.5, min_val=1.0),
             )
         if act_a == "init":
             _reject_unknown_keys(
                 args,
-                {"action", "state_path", "spec", "gpu", "dtype", "target_efficiency", "max_rounds", "patience"},
+                {
+                    "action", "state_path", "spec", "gpu", "dtype", "target_efficiency",
+                    "max_rounds", "patience", "max_rel_error", "min_sqnr_db", "input_bound", "outlier_ratio",
+                },
                 "proofline_autoopt(init)",
             )
             if "spec" not in args or not isinstance(args["spec"], dict):
@@ -2310,6 +2538,10 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 target_efficiency=_req_strict_float(args, "target_efficiency", 0.85, min_val=0.1, max_val=1.0),
                 max_rounds=_req_strict_int(args, "max_rounds", 8, min_val=1, max_val=200),
                 patience=_req_strict_int(args, "patience", 3, min_val=1, max_val=50),
+                max_rel_error=_req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True) if "max_rel_error" in args else None,
+                min_sqnr_db=_req_strict_float(args, "min_sqnr_db", 40.0, min_val=-20.0, max_val=240.0) if "min_sqnr_db" in args else None,
+                input_bound=_req_strict_float(args, "input_bound", 6.0, min_val=0.0, exclusive_min=True),
+                outlier_ratio=_req_strict_float(args, "outlier_ratio", 3.5, min_val=1.0),
             )
             return sess.status()
         if act_a == "propose":

@@ -61,7 +61,7 @@ def _next_pow2(n: int) -> int:
 
 def _supports_pdl(arch: str) -> bool:
     """Hopper (sm90), Blackwell (sm100), and Blackwell desktop (sm120) support Programmatic Dependent Launch."""
-    return arch in ("sm90", "sm100", "sm120")
+    return str(arch).lower() in ("sm90", "sm90a", "sm100", "sm100a", "sm103", "sm120", "sm120a", "sm120f")
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +352,44 @@ def plan_launch_strategy(
 # 2. Executable Launch-Aware Kernel Codegen (`synthesize_kernel_scaffold`)
 # ---------------------------------------------------------------------------
 
+def _is_tl_dtype_node(node: ast.AST | None, dtype_name: str) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == dtype_name
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "tl"
+    )
+
+
+def _has_fp32_accumulation(code: str, tree: ast.AST | None) -> bool:
+    """Distinguish explicit FP32 accumulation (`tl.float32`) from FP16 accumulation (`tl.float16`)."""
+    if tree is None:
+        has_fp32 = any(tok in code for tok in ("dtype=tl.float32", "out_dtype=tl.float32", ".to(tl.float32)", "tl.float32"))
+        has_fp16_accum = any(tok in code for tok in ("out_dtype=tl.float16", "dtype=tl.float16"))
+        return has_fp32 and not has_fp16_accum
+
+    has_fp32 = False
+    has_fp16_accum = False
+    for node in ast.walk(tree):
+        if _is_tl_dtype_node(node, "float32"):
+            has_fp32 = True
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            is_tl_dot = isinstance(fn, ast.Attribute) and fn.attr == "dot" and isinstance(fn.value, ast.Name) and fn.value.id == "tl"
+            for kw in node.keywords:
+                if kw.arg in ("dtype", "out_dtype") and _is_tl_dtype_node(kw.value, "float32"):
+                    has_fp32 = True
+                if is_tl_dot and kw.arg == "out_dtype" and _is_tl_dtype_node(kw.value, "float16"):
+                    has_fp16_accum = True
+        elif isinstance(node, ast.Assign):
+            is_acc_target = any(isinstance(t, ast.Name) and t.id == "acc" for t in node.targets)
+            if is_acc_target and isinstance(node.value, ast.Call):
+                for kw in node.value.keywords:
+                    if kw.arg == "dtype" and _is_tl_dtype_node(kw.value, "float16"):
+                        has_fp16_accum = True
+    return has_fp32 and not has_fp16_accum
+
+
 def _audit_generated_triton_source(code: str, *, smem_kb: float | None, smem_cap_kb: float) -> dict[str, Any]:
     """Parse generated Python/Triton scaffold with `ast.parse` and run lightweight structural checks."""
     syntax_ok = True
@@ -367,7 +405,7 @@ def _audit_generated_triton_source(code: str, *, smem_kb: float | None, smem_cap
         "ast_syntax_valid": syntax_ok,
         "syntax_error": syntax_err,
         "has_masked_memory_ops": ("mask=" in code),
-        "has_fp32_accumulation": ("tl.float32" in code or "float" in code),
+        "has_fp32_accumulation": _has_fp32_accumulation(code, tree),
         "has_vector_alignment_hints": ("tl.multiple_of" in code or "tl.max_contiguous" in code or "float4" in code),
         "has_launch_optimization_wrapper": ("CUDAGraph" in code or "GraphRunner" in code or "cudaLaunchKernelEx" in code),
         "smem_within_cta_cap": (smem_kb is None) or (smem_kb <= smem_cap_kb),
@@ -378,30 +416,203 @@ def _audit_generated_triton_source(code: str, *, smem_kb: float | None, smem_cap
     return checks
 
 
-def _render_gemm_triton(m: int, n: int, k: int, dtype: str, bs: Mapping[str, Any], cfgs: Sequence[Mapping[str, Any]], epilogue: Sequence[str], include_wrapper: bool) -> str:
-    cfg_lines = []
-    for c in (cfgs[:6] or [bs.get("triton_config", {})]):
-        bm = int(c.get("BLOCK_SIZE_M", bs.get("BLOCK_M", 128)))
-        bn = int(c.get("BLOCK_SIZE_N", bs.get("BLOCK_N", 128)))
-        bk = int(c.get("BLOCK_SIZE_K", bs.get("BLOCK_K", 32)))
-        gm = int(c.get("GROUP_SIZE_M", bs.get("group_m", 8)))
-        sk = int(c.get("SPLIT_K", bs.get("split_k", 1)))
-        nw = int(c.get("num_warps", bs.get("num_warps", 4)))
-        ns = int(c.get("num_stages", bs.get("num_stages", 2)))
-        cfg_lines.append(
-            f"    triton.Config({{'BLOCK_M': {bm}, 'BLOCK_N': {bn}, 'BLOCK_K': {bk}, 'GROUP_M': {gm}, 'SPLIT_K': {sk}}}, num_warps={nw}, num_stages={ns}),"
+def _render_gemm_triton(
+    m: int,
+    n: int,
+    k: int,
+    dtype: str,
+    bs: Mapping[str, Any],
+    cfgs: Sequence[Mapping[str, Any]],
+    epilogue: Sequence[str],
+    include_wrapper: bool,
+    *,
+    arch: str = "sm90",
+    sm_count: int = 132,
+    config_overrides: Mapping[str, Any] | None = None,
+) -> str:
+    ov = dict(config_overrides or {})
+    fp32_accum = bool(ov.get("fp32_accum", True))
+    allow_tf32 = ov.get("allow_tf32")
+    persistent = bool(ov.get("persistent", False))
+    warp_spec = bool(ov.get("warp_specialized", arch in ("sm90", "sm90a", "sm100", "sm100a", "sm103")))
+    swizzle_xor = bool(ov.get("swizzle_xor", True))
+    vec_128b = bool(ov.get("vectorize_128b", False))
+    quant_mode = str(ov.get("quant_mode", "")).strip().lower()
+    fast_math_sfu = bool(ov.get("fast_math_sfu", False))
+    ov_split_k = ov.get("split_k") if ov.get("split_k") is not None else ov.get("SPLIT_K")
+    ov_group_m = ov.get("group_m") if ov.get("group_m") is not None else ov.get("GROUP_M")
+
+    # Build deduplicated autotune list, prioritizing concrete mutated config_overrides first!
+    raw_cfgs: list[dict[str, int]] = []
+    if any(
+        k_ov in ov and ov[k_ov] is not None
+        for k_ov in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "num_warps", "num_stages", "split_k", "SPLIT_K", "group_m", "GROUP_M")
+    ):
+        raw_cfgs.append(
+            {
+                "BLOCK_SIZE_M": int(ov["BLOCK_M"]) if ov.get("BLOCK_M") is not None else int(bs.get("BLOCK_M", 128)),
+                "BLOCK_SIZE_N": int(ov["BLOCK_N"]) if ov.get("BLOCK_N") is not None else int(bs.get("BLOCK_N", 128)),
+                "BLOCK_SIZE_K": int(ov["BLOCK_K"]) if ov.get("BLOCK_K") is not None else int(bs.get("BLOCK_K", 32)),
+                "GROUP_SIZE_M": int(ov_group_m) if ov_group_m is not None else int(bs.get("group_m", 8)),
+                "SPLIT_K": int(ov_split_k) if ov_split_k is not None else int(bs.get("split_k", 1)),
+                "num_warps": int(ov["num_warps"]) if ov.get("num_warps") is not None else int(bs.get("num_warps", 4)),
+                "num_stages": int(ov["num_stages"]) if ov.get("num_stages") is not None else int(bs.get("num_stages", 2)),
+            }
         )
-    ep_code = ""
-    if "silu" in epilogue:
-        ep_code = "    acc = acc * tl.sigmoid(acc)  # Fused SiLU epilogue in FP32 registers\n"
-    elif "relu" in epilogue:
-        ep_code = "    acc = tl.maximum(acc, 0.0)  # Fused ReLU epilogue in FP32 registers\n"
-    swizzle_comment = str(bs.get("smem_swizzle", "CuTe XOR swizzle"))
-    has_split_k = any(int(c.get("SPLIT_K", bs.get("split_k", 1))) > 1 for c in (cfgs[:6] or [bs.get("triton_config", {})]))
+    for c in (cfgs[:6] or [bs.get("triton_config", {})]):
+        raw_cfgs.append(
+            {
+                "BLOCK_SIZE_M": int(c.get("BLOCK_SIZE_M", bs.get("BLOCK_M", 128))),
+                "BLOCK_SIZE_N": int(c.get("BLOCK_SIZE_N", bs.get("BLOCK_N", 128))),
+                "BLOCK_SIZE_K": int(c.get("BLOCK_SIZE_K", bs.get("BLOCK_K", 32))),
+                "GROUP_SIZE_M": int(ov_group_m) if ov_group_m is not None else int(c.get("GROUP_SIZE_M", bs.get("group_m", 8))),
+                "SPLIT_K": int(ov_split_k) if ov_split_k is not None else int(c.get("SPLIT_K", bs.get("split_k", 1))),
+                "num_warps": int(c.get("num_warps", bs.get("num_warps", 4))),
+                "num_stages": int(c.get("num_stages", bs.get("num_stages", 2))),
+            }
+        )
+    seen_cfg: set[tuple[int, ...]] = set()
+    final_cfgs: list[dict[str, int]] = []
+    for c in raw_cfgs:
+        key = (c["BLOCK_SIZE_M"], c["BLOCK_SIZE_N"], c["BLOCK_SIZE_K"], c["GROUP_SIZE_M"], c["SPLIT_K"], c["num_warps"], c["num_stages"])
+        if key not in seen_cfg:
+            seen_cfg.add(key)
+            final_cfgs.append(c)
+        if len(final_cfgs) >= 6:
+            break
+
+    cfg_lines = [
+        f"    triton.Config({{'BLOCK_M': {c['BLOCK_SIZE_M']}, 'BLOCK_N': {c['BLOCK_SIZE_N']}, 'BLOCK_K': {c['BLOCK_SIZE_K']}, 'GROUP_M': {c['GROUP_SIZE_M']}, 'SPLIT_K': {c['SPLIT_K']}}}, num_warps={c['num_warps']}, num_stages={c['num_stages']}),"
+        for c in final_cfgs
+    ]
+
+    ep_lines: list[str] = []
+    ep_set = [str(e).strip().lower() for e in epilogue]
+    if fast_math_sfu and not any(e in ep_set for e in ("silu", "gelu", "sigmoid", "fp8_quant")):
+        ep_lines.append("    # Fast-math SFU mode enabled (tl.math.exp2 / tl.math.fast_dividef for fused transcendental epilogues)")
+    if "bias" in ep_set:
+        ep_lines.append("    # Fused bias add in registers (pass bias_ptr in extended wrapper)")
+    if "silu" in ep_set:
+        if fast_math_sfu:
+            ep_lines.append("    acc = acc * tl.math.fast_dividef(1.0, 1.0 + tl.math.exp2(-acc * 1.4426950408889634))  # Fast-SFU SiLU epilogue (ex2.approx + fast_dividef)")
+        else:
+            ep_lines.append("    acc = acc * tl.sigmoid(acc)  # Fused SiLU epilogue in registers")
+    if "relu" in ep_set:
+        ep_lines.append("    acc = tl.maximum(acc, 0.0)  # Fused ReLU epilogue in registers")
+    if "gelu" in ep_set:
+        if fast_math_sfu:
+            ep_lines.append("    acc = acc * tl.math.fast_dividef(1.0, 1.0 + tl.math.exp2(-1.702 * acc * 1.4426950408889634))  # Fast-SFU GELU epilogue (ex2.approx + fast_dividef)")
+        else:
+            ep_lines.append("    acc = 0.5 * acc * (1.0 + tl.extra.cuda.libdevice.tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)))  # Fused tanh-GELU epilogue")
+    if "sigmoid" in ep_set:
+        if fast_math_sfu:
+            ep_lines.append("    acc = tl.math.fast_dividef(1.0, 1.0 + tl.math.exp2(-acc * 1.4426950408889634))  # Fast-SFU Sigmoid epilogue (ex2.approx + fast_dividef)")
+        else:
+            ep_lines.append("    acc = tl.sigmoid(acc)  # Fused Sigmoid epilogue")
+    if "fp8_quant" in ep_set:
+        ep_lines.append("    row_amax = tl.maximum(tl.max(tl.abs(acc), axis=1, keep_dims=True), 1e-12)")
+        if fast_math_sfu:
+            ep_lines.append("    acc = tl.clamp(acc * tl.math.fast_dividef(448.0, row_amax), -448.0, 448.0)  # Fast-SFU blockwise FP8 E4M3 epilogue quant")
+        else:
+            ep_lines.append("    acc = tl.clamp(acc * (448.0 / row_amax), -448.0, 448.0)  # Fused blockwise FP8 E4M3 epilogue quant")
+    ep_code = ("\n".join(ep_lines) + "\n") if ep_lines else ""
+
+    acc_tl_dtype = "tl.float32" if fp32_accum else "tl.float16"
+    split_k_torch_dtype = "torch.float32" if fp32_accum else "torch.float16"
+    dot_prec = ""
+    if allow_tf32 is False:
+        dot_prec = ", input_precision='ieee'"
+    elif allow_tf32 is True:
+        dot_prec = ", input_precision='tf32'"
+    swizzle_comment = str(bs.get("smem_swizzle", "CuTe XOR swizzle")) if swizzle_xor else "linear_no_swizzle"
+    vec_hint = " # LDG.E.128 16B-aligned contiguous inner-dim" if vec_128b else ""
+    ws_tag = f" | warp_spec={arch}" if warp_spec else ""
+    q_tag = f" | quant={quant_mode}" if quant_mode else ""
+    sfu_tag = " | fast_math_sfu=True" if fast_math_sfu else ""
+    sfu_param = "    FAST_SFU: tl.constexpr,\n" if fast_math_sfu else ""
+    sfu_arg = "        FAST_SFU=True,\n" if fast_math_sfu else ""
+    has_split_k = any(c["SPLIT_K"] > 1 for c in final_cfgs)
     reset_clause = ", reset_to_zero=['c_ptr']" if has_split_k else ""
     wrapper = ("\n\n" + _emit_cuda_graph_wrapper("FusedGemm", True)) if include_wrapper else ""
+
+    if persistent:
+        # Persistent SM-resident tile loop (preserves SPLIT_K > 1 cleanly via persistent tile-k partitioning)
+        sk_tag = " | persistent_split_k=True" if has_split_k else ""
+        return (
+            f'"""Proofline Forge Persistent GEMM scaffold ({m}x{n}x{k}, {dtype} | arch={arch} | swizzle={swizzle_comment} | fp32_accum={fp32_accum}{ws_tag}{q_tag}{sfu_tag}{sk_tag})."""\n'
+            "import torch\n"
+            "import triton\n"
+            "import triton.language as tl\n\n"
+            "_PROOFLINE_AUTOTUNE_CONFIGS = [\n"
+            + "\n".join(cfg_lines)
+            + "\n]\n\n"
+            f"@triton.autotune(configs=_PROOFLINE_AUTOTUNE_CONFIGS, key=['M', 'N', 'K']{reset_clause})\n"
+            "@triton.jit\n"
+            "def proofline_gemm_kernel(\n"
+            "    a_ptr, b_ptr, c_ptr,\n"
+            "    M, N, K, NUM_SMS,\n"
+            "    stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,\n"
+            "    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,\n"
+            "    GROUP_M: tl.constexpr, SPLIT_K: tl.constexpr,\n"
+            f"{sfu_param}"
+            "):\n"
+            "    start_pid = tl.program_id(0)\n"
+            "    num_pid_m = tl.cdiv(M, BLOCK_M)\n"
+            "    num_pid_n = tl.cdiv(N, BLOCK_N)\n"
+            "    num_mn_tiles = num_pid_m * num_pid_n\n"
+            "    num_tiles = num_mn_tiles * SPLIT_K\n"
+            "    num_pid_in_group = GROUP_M * num_pid_n\n"
+            "    for tile_id in range(start_pid, num_tiles, NUM_SMS):\n"
+            "        mn_tile_id = tile_id // SPLIT_K\n"
+            "        pid_k = tile_id % SPLIT_K\n"
+            "        group_id = mn_tile_id // num_pid_in_group\n"
+            "        first_pid_m = group_id * GROUP_M\n"
+            "        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)\n"
+            "        pid_m = first_pid_m + ((mn_tile_id % num_pid_in_group) % group_size_m)\n"
+            "        pid_n = (mn_tile_id % num_pid_in_group) // group_size_m\n"
+            f"        offs_m = tl.max_contiguous(tl.multiple_of((pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M, BLOCK_M), BLOCK_M){vec_hint}\n"
+            "        offs_n = tl.max_contiguous(tl.multiple_of((pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N, BLOCK_N), BLOCK_N)\n"
+            "        offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)\n"
+            "        a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak\n"
+            "        b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn\n"
+            f"        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype={acc_tl_dtype})\n"
+            "        k_tiles = tl.cdiv(K, BLOCK_K * SPLIT_K)\n"
+            "        for kt in range(0, k_tiles):\n"
+            "            k_cur = pid_k * BLOCK_K + kt * BLOCK_K * SPLIT_K\n"
+            "            k_mask = (k_cur + tl.arange(0, BLOCK_K)) < K\n"
+            "            a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)\n"
+            "            b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)\n"
+            f"            acc = tl.dot(a, b, acc=acc, out_dtype={acc_tl_dtype}{dot_prec})\n"
+            "            a_ptrs += BLOCK_K * SPLIT_K * stride_ak\n"
+            "            b_ptrs += BLOCK_K * SPLIT_K * stride_bk\n"
+            + ("\n".join("    " + ln for ln in ep_lines) + "\n" if ep_lines else "")
+            + "        cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)\n"
+            "        cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)\n"
+            "        c_ptrs = c_ptr + cm[:, None] * stride_cm + cn[None, :] * stride_cn\n"
+            "        c_mask = (cm[:, None] < M) & (cn[None, :] < N)\n"
+            "        if SPLIT_K == 1:\n"
+            "            tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)\n"
+            "        else:\n"
+            "            # Persistent Split-K partial-tile merge (prefer 2-stage workspace reduction for strict determinism)\n"
+            "            tl.atomic_add(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)\n\n"
+            "def launch_proofline_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:\n"
+            "    M, K = a.shape\n"
+            "    _, N = b.shape\n"
+            "    use_split_k = any(c.kwargs.get('SPLIT_K', 1) > 1 for c in _PROOFLINE_AUTOTUNE_CONFIGS)\n"
+            f"    c = torch.zeros((M, N), device=a.device, dtype={split_k_torch_dtype} if use_split_k else a.dtype)\n"
+            f"    num_sms = {int(sm_count)}\n"
+            "    grid = lambda meta: (min(num_sms, triton.cdiv(M, meta['BLOCK_M']) * triton.cdiv(N, meta['BLOCK_N']) * meta['SPLIT_K']),)\n"
+            "    proofline_gemm_kernel[grid](\n"
+            "        a, b, c, M, N, K, num_sms,\n"
+            "        a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),\n"
+            f"{sfu_arg}"
+            "    )\n"
+            "    return c.to(a.dtype) if use_split_k else c\n"
+            f"{wrapper}"
+        )
+
     return (
-        f'"""Proofline Forge GEMM scaffold ({m}x{n}x{k}, {dtype} | schedule={bs.get("schedule_kind")} | swizzle={swizzle_comment})."""\n'
+        f'"""Proofline Forge GEMM scaffold ({m}x{n}x{k}, {dtype} | schedule={bs.get("schedule_kind")} | swizzle={swizzle_comment} | fp32_accum={fp32_accum}{ws_tag}{q_tag}{sfu_tag})."""\n'
         "import torch\n"
         "import triton\n"
         "import triton.language as tl\n\n"
@@ -416,6 +627,7 @@ def _render_gemm_triton(m: int, n: int, k: int, dtype: str, bs: Mapping[str, Any
         "    stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,\n"
         "    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,\n"
         "    GROUP_M: tl.constexpr, SPLIT_K: tl.constexpr,\n"
+        f"{sfu_param}"
         "):\n"
         "    pid = tl.program_id(0)\n"
         "    pid_k = tl.program_id(1)\n"
@@ -427,19 +639,19 @@ def _render_gemm_triton(m: int, n: int, k: int, dtype: str, bs: Mapping[str, Any
         "    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)\n"
         "    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)\n"
         "    pid_n = (pid % num_pid_in_group) // group_size_m\n\n"
-        "    offs_m = tl.max_contiguous(tl.multiple_of((pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M, BLOCK_M), BLOCK_M)\n"
+        f"    offs_m = tl.max_contiguous(tl.multiple_of((pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M, BLOCK_M), BLOCK_M){vec_hint}\n"
         "    offs_n = tl.max_contiguous(tl.multiple_of((pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N, BLOCK_N), BLOCK_N)\n"
         "    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)\n"
         "    a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak\n"
         "    b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn\n\n"
-        "    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)\n"
+        f"    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype={acc_tl_dtype})\n"
         "    k_tiles = tl.cdiv(K, BLOCK_K * SPLIT_K)\n"
         "    for kt in range(0, k_tiles):\n"
         "        k_cur = pid_k * BLOCK_K + kt * BLOCK_K * SPLIT_K\n"
         "        k_mask = (k_cur + tl.arange(0, BLOCK_K)) < K\n"
         "        a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)\n"
         "        b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)\n"
-        "        acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)\n"
+        f"        acc = tl.dot(a, b, acc=acc, out_dtype={acc_tl_dtype}{dot_prec})\n"
         "        a_ptrs += BLOCK_K * SPLIT_K * stride_ak\n"
         "        b_ptrs += BLOCK_K * SPLIT_K * stride_bk\n"
         f"{ep_code}"
@@ -450,24 +662,41 @@ def _render_gemm_triton(m: int, n: int, k: int, dtype: str, bs: Mapping[str, Any
         "    if SPLIT_K == 1:\n"
         "        tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)\n"
         "    else:\n"
-        "        # Prefer deterministic 2-stage FP32 workspace reduction for parity-critical runs\n"
-        "        tl.atomic_add(c_ptrs, acc, mask=c_mask)\n\n"
+        "        # Prefer deterministic 2-stage workspace reduction for parity-critical runs\n"
+        "        tl.atomic_add(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)\n\n"
         "def launch_proofline_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:\n"
         "    M, K = a.shape\n"
         "    _, N = b.shape\n"
         "    use_split_k = any(c.kwargs.get('SPLIT_K', 1) > 1 for c in _PROOFLINE_AUTOTUNE_CONFIGS)\n"
-        "    c = torch.zeros((M, N), device=a.device, dtype=torch.float32 if use_split_k else a.dtype)\n"
+        f"    c = torch.zeros((M, N), device=a.device, dtype={split_k_torch_dtype} if use_split_k else a.dtype)\n"
         "    grid = lambda meta: (triton.cdiv(M, meta['BLOCK_M']) * triton.cdiv(N, meta['BLOCK_N']), meta['SPLIT_K'])\n"
         "    proofline_gemm_kernel[grid](\n"
         "        a, b, c, M, N, K,\n"
         "        a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),\n"
+        f"{sfu_arg}"
         "    )\n"
         "    return c.to(a.dtype) if use_split_k else c\n"
         f"{wrapper}"
     )
 
 
-def _render_attention_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], include_wrapper: bool) -> str:
+def _render_attention_triton(
+    prob: Mapping[str, Any],
+    bs: Mapping[str, Any],
+    include_wrapper: bool,
+    *,
+    config_overrides: Mapping[str, Any] | None = None,
+) -> str:
+    ov = dict(config_overrides or {})
+    fast_math_sfu = bool(ov.get("fast_math_sfu", False))
+    fp32_accum = bool(ov.get("fp32_accum", True))
+    allow_tf32 = ov.get("allow_tf32")
+    acc_tl_dtype = "tl.float32" if fp32_accum else "tl.float16"
+    dot_prec = ""
+    if allow_tf32 is False:
+        dot_prec = ", input_precision='ieee'"
+    elif allow_tf32 is True:
+        dot_prec = ", input_precision='tf32'"
     br = int(bs.get("Br", 64))
     bc = int(bs.get("Bc", 64))
     nw = int(bs.get("num_warps", 4))
@@ -476,9 +705,34 @@ def _render_attention_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], inc
     d_actual = int(prob["head_dim"])
     hd = _next_pow2(d_actual)
     causal_flag = "True" if prob.get("causal", True) else "False"
+    sfu_tag = ", fast_math_sfu=True" if fast_math_sfu else ""
+    sfu_param = " FAST_SFU: tl.constexpr," if fast_math_sfu else ""
+    sfu_arg = " FAST_SFU=True," if fast_math_sfu else ""
+    qk_scale_line = (
+        "    qk_scale = sm_scale * 1.4426950408889634  # Fast-SFU ex2.approx mode (MUFU.EX2, ~2 ULP)\n"
+        if fast_math_sfu
+        else "    qk_scale = sm_scale  # IEEE natural-base softmax scale (set fast_math_sfu=True for ex2.approx)\n"
+    )
+    p_expr = "tl.math.exp2(qk - safe_m_ij[:, None])" if fast_math_sfu else "tl.exp(qk - safe_m_ij[:, None])"
+    alpha_expr = "tl.math.exp2(m_i - safe_m_ij)" if fast_math_sfu else "tl.exp(m_i - safe_m_ij)"
+    out_expr = (
+        "tl.math.fast_dividef(acc, tl.maximum(l_i[:, None], 1e-6))"
+        if fast_math_sfu
+        else "acc / tl.maximum(l_i[:, None], 1e-6)"
+    )
+    lse_expr = (
+        "m_i + tl.math.log2(tl.maximum(l_i, 1e-6))"
+        if fast_math_sfu
+        else "m_i + tl.log(tl.maximum(l_i, 1e-6))"
+    )
+    acc_update = (
+        f"        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, out_dtype={acc_tl_dtype}{dot_prec})\n"
+        if fp32_accum
+        else f"        acc = (acc * alpha[:, None]).to(tl.float16) + tl.dot(p.to(v.dtype), v, out_dtype={acc_tl_dtype}{dot_prec})\n"
+    )
     wrapper = ("\n\n" + _emit_cuda_graph_wrapper("FlashAttnDecode", True)) if include_wrapper else ""
     return (
-        f'"""Proofline Forge Attention scaffold (Br={br}, Bc={bc}, split_kv={skv}, warps={nw}, stages={ns}, causal={causal_flag})."""\n'
+        f'"""Proofline Forge Attention scaffold (Br={br}, Bc={bc}, split_kv={skv}, warps={nw}, stages={ns}, causal={causal_flag}, fp32_accum={fp32_accum}{sfu_tag})."""\n'
         "import math\n"
         "import torch\n"
         "import triton\n"
@@ -491,7 +745,7 @@ def _render_attention_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], inc
         "    stride_kb, stride_kh, stride_kn, stride_kd,\n"
         "    stride_vb, stride_vh, stride_vn, stride_vd,\n"
         "    stride_ob, stride_oh, stride_om, stride_od,\n"
-        "    BR: tl.constexpr, BC: tl.constexpr, D_ACTUAL: tl.constexpr, HEAD_DIM: tl.constexpr, CAUSAL: tl.constexpr,\n"
+        f"    BR: tl.constexpr, BC: tl.constexpr, D_ACTUAL: tl.constexpr, HEAD_DIM: tl.constexpr, CAUSAL: tl.constexpr,{sfu_param}\n"
         "):\n"
         "    pid_m = tl.program_id(0)\n"
         "    pid_bh = tl.program_id(1)\n"
@@ -509,15 +763,15 @@ def _render_attention_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], inc
         "    q = tl.load(q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd, mask=q_mask, other=0.0)\n"
         "    m_i = tl.full([BR], float('-inf'), dtype=tl.float32)\n"
         "    l_i = tl.zeros([BR], dtype=tl.float32)\n"
-        "    acc = tl.zeros([BR, HEAD_DIM], dtype=tl.float32)\n"
-        "    qk_scale = sm_scale * 1.4426950408889634  # Pre-scale for fast SFU exp2 (MUFU.EX2)\n"
+        f"    acc = tl.zeros([BR, HEAD_DIM], dtype={acc_tl_dtype})\n"
+        f"{qk_scale_line}"
         "    hi = tl.maximum(0, tl.minimum(kv_len, (pid_m + 1) * BR + (kv_len - q_len))) if CAUSAL else kv_len\n"
         "    for start_n in range(0, hi, BC):\n"
         "        offs_n = start_n + tl.arange(0, BC)\n"
         "        k_mask = (offs_n[:, None] < kv_len) & d_mask\n"
         "        k = tl.load(k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd, mask=k_mask, other=0.0)\n"
         "        v = tl.load(v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd, mask=k_mask, other=0.0)\n"
-        "        qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * qk_scale\n"
+        f"        qk = tl.dot(q, tl.trans(k), out_dtype={acc_tl_dtype}{dot_prec}) * qk_scale\n"
         "        if CAUSAL:\n"
         "            causal_mask = (offs_m[:, None] + (kv_len - q_len)) >= offs_n[None, :]\n"
         "            qk = tl.where(causal_mask & (offs_n[None, :] < kv_len), qk, float('-inf'))\n"
@@ -526,14 +780,14 @@ def _render_attention_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], inc
         "        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))\n"
         "        valid_row = m_ij > float('-inf')\n"
         "        safe_m_ij = tl.where(valid_row, m_ij, 0.0)\n"
-        "        p = tl.where(valid_row[:, None], tl.math.exp2(qk - safe_m_ij[:, None]), 0.0)\n"
-        "        alpha = tl.where(m_i > float('-inf'), tl.math.exp2(m_i - safe_m_ij), 0.0)\n"
-        "        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, out_dtype=tl.float32)\n"
+        f"        p = tl.where(valid_row[:, None], {p_expr}, 0.0)\n"
+        f"        alpha = tl.where(m_i > float('-inf'), {alpha_expr}, 0.0)\n"
+        f"{acc_update}"
         "        l_i = l_i * alpha + tl.sum(p, axis=1)\n"
         "        m_i = m_ij\n"
-        "    out = tl.where(l_i[:, None] > 0.0, acc / tl.maximum(l_i[:, None], 1e-6), 0.0)\n"
+        f"    out = tl.where(l_i[:, None] > 0.0, {out_expr}, 0.0)\n"
         "    tl.store(o_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od, out.to(o_ptr.dtype.element_ty), mask=q_mask)\n"
-        "    lse_val = tl.where(l_i > 0.0, m_i + tl.math.log2(tl.maximum(l_i, 1e-6)), float('-inf'))\n"
+        f"    lse_val = tl.where(l_i > 0.0, {lse_expr}, float('-inf'))\n"
         "    tl.store(lse_ptr + pid_bh * q_len + offs_m, lse_val, mask=(offs_m < q_len))\n\n"
         "def launch_proofline_flash_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:\n"
         "    B, Hq, Q, D = q.shape\n"
@@ -547,14 +801,29 @@ def _render_attention_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], inc
         "        k.stride(0), k.stride(1), k.stride(2), k.stride(3),\n"
         "        v.stride(0), v.stride(1), v.stride(2), v.stride(3),\n"
         "        o.stride(0), o.stride(1), o.stride(2), o.stride(3),\n"
-        f"        BR={br}, BC={bc}, D_ACTUAL={d_actual}, HEAD_DIM={hd}, CAUSAL={causal_flag}, num_warps={nw}, num_stages={ns},\n"
+        f"        BR={br}, BC={bc}, D_ACTUAL={d_actual}, HEAD_DIM={hd}, CAUSAL={causal_flag},{sfu_arg} num_warps={nw}, num_stages={ns},\n"
         "    )\n"
         "    return o\n"
         f"{wrapper}"
     )
 
 
-def _render_reduction_triton(op_kind: str, hidden_dim: int, bs: Mapping[str, Any], include_wrapper: bool) -> str:
+def _render_reduction_triton(
+    op_kind: str,
+    hidden_dim: int,
+    bs: Mapping[str, Any],
+    include_wrapper: bool,
+    *,
+    config_overrides: Mapping[str, Any] | None = None,
+) -> str:
+    ov = dict(config_overrides or {})
+    fast_math_sfu = bool(ov.get("fast_math_sfu", False))
+    fp32_accum = bool(ov.get("fp32_accum", True))
+    acc_tl_dtype = "tl.float32" if fp32_accum else "tl.float16"
+    sfu_tag = " | fast_math_sfu=True" if fast_math_sfu else ""
+    sfu_param = ", FAST_SFU: tl.constexpr" if fast_math_sfu else ""
+    sfu_arg = ", FAST_SFU=True" if fast_math_sfu else ""
+    sfu_comment = "    # Fast-math SFU mode enabled (ex2.approx / fast_rsqrtf ~2 ULP)\n" if fast_math_sfu else ""
     regime = str(bs.get("regime", "persistent_register"))
     nw = max(1, min(32, int(bs.get("num_warps", 8))))
     block_n = min(4096, _next_pow2(hidden_dim))
@@ -562,42 +831,63 @@ def _render_reduction_triton(op_kind: str, hidden_dim: int, bs: Mapping[str, Any
         block_n = max(2, block_n)  # ensures half = BLOCK_N // 2 >= 1 (valid power-of-2 tl.arange)
     wrapper = ("\n\n" + _emit_cuda_graph_wrapper("FusedReduction", True)) if include_wrapper else ""
     if op_kind == "softmax":
+        exp_m = "tl.math.exp2((m_i - m_new) * 1.4426950408889634)" if fast_math_sfu else "tl.exp(m_i - m_new)"
+        exp_x = "tl.math.exp2((x - m_new) * 1.4426950408889634)" if fast_math_sfu else "tl.exp(x - m_new)"
+        inv_l_line = (
+            "    inv_l = tl.math.fast_dividef(1.0, tl.maximum(l_i, 1e-6))\n"
+            if fast_math_sfu
+            else "    inv_l = 1.0 / tl.maximum(l_i, 1e-6)\n"
+        )
+        y_line = (
+            "        y = tl.math.exp2((x - m_i) * 1.4426950408889634) * inv_l\n"
+            if fast_math_sfu
+            else "        y = tl.exp(x - m_i) * inv_l\n"
+        )
         return (
-            f'"""Proofline Forge Fused Softmax scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N)."""\n'
+            f'"""Proofline Forge Fused Softmax scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N{sfu_tag})."""\n'
             "import torch\nimport triton\nimport triton.language as tl\n\n"
             "@triton.jit\n"
-            "def proofline_fused_reduction_kernel(x_ptr, y_ptr, stride_x, stride_y, N, BLOCK_N: tl.constexpr):\n"
+            f"def proofline_fused_reduction_kernel(x_ptr, y_ptr, stride_x, stride_y, N, BLOCK_N: tl.constexpr{sfu_param}):\n"
+            f"{sfu_comment}"
             "    row = tl.program_id(0)\n"
             "    m_i = float('-inf')\n"
             "    l_i = 0.0\n"
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        cols = col0 + tl.arange(0, BLOCK_N)\n"
             "        mask = cols < N\n"
-            "        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)\n"
+            f"        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to({acc_tl_dtype})\n"
             "        m_blk = tl.max(x, axis=0)\n"
             "        m_new = tl.maximum(m_i, m_blk)\n"
-            "        l_i = l_i * tl.math.exp2((m_i - m_new) * 1.4426950408889634) + tl.sum(tl.where(mask, tl.math.exp2((x - m_new) * 1.4426950408889634), 0.0), axis=0)\n"
+            f"        l_i = l_i * {exp_m} + tl.sum(tl.where(mask, {exp_x}, 0.0), axis=0)\n"
             "        m_i = m_new\n"
-            "    inv_l = 1.0 / tl.maximum(l_i, 1e-6)\n"
+            f"{inv_l_line}"
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        cols = col0 + tl.arange(0, BLOCK_N)\n"
             "        mask = cols < N\n"
-            "        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)\n"
-            "        y = tl.math.exp2((x - m_i) * 1.4426950408889634) * inv_l\n"
+            f"        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to({acc_tl_dtype})\n"
+            f"{y_line}"
             "        tl.store(y_ptr + row * stride_y + cols, y.to(y_ptr.dtype.element_ty), mask=mask)\n\n"
             "def launch_proofline_reduction(x: torch.Tensor) -> torch.Tensor:\n"
             "    rows, N = x.shape\n"
             "    y = torch.empty_like(x)\n"
-            f"    proofline_fused_reduction_kernel[(rows,)](x, y, x.stride(0), y.stride(0), N, BLOCK_N={block_n}, num_warps={nw})\n"
+            f"    proofline_fused_reduction_kernel[(rows,)](x, y, x.stride(0), y.stride(0), N, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
             "    return y\n"
             f"{wrapper}"
         )
     if op_kind == "cross_entropy":
+        exp_m = "tl.math.exp2((m_i - m_new) * 1.4426950408889634)" if fast_math_sfu else "tl.exp(m_i - m_new)"
+        exp_x = "tl.math.exp2((x - m_new) * 1.4426950408889634)" if fast_math_sfu else "tl.exp(x - m_new)"
+        log_expr = (
+            "tl.math.log2(tl.maximum(l_i, 1e-12)) * 0.6931471805599453"
+            if fast_math_sfu
+            else "tl.log(tl.maximum(l_i, 1e-12))"
+        )
         return (
-            f'"""Proofline Forge Online Fused Cross-Entropy scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw})."""\n'
+            f'"""Proofline Forge Online Fused Cross-Entropy scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw}{sfu_tag})."""\n'
             "import torch\nimport triton\nimport triton.language as tl\n\n"
             "@triton.jit\n"
-            "def proofline_fused_reduction_kernel(logits_ptr, target_ptr, loss_ptr, stride_x, N, BLOCK_N: tl.constexpr):\n"
+            f"def proofline_fused_reduction_kernel(logits_ptr, target_ptr, loss_ptr, stride_x, N, BLOCK_N: tl.constexpr{sfu_param}):\n"
+            f"{sfu_comment}"
             "    row = tl.program_id(0)\n"
             "    tgt = tl.load(target_ptr + row)\n"
             "    m_i = float('-inf')\n"
@@ -606,68 +896,80 @@ def _render_reduction_triton(op_kind: str, hidden_dim: int, bs: Mapping[str, Any
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        cols = col0 + tl.arange(0, BLOCK_N)\n"
             "        mask = cols < N\n"
-            "        x = tl.load(logits_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)\n"
+            f"        x = tl.load(logits_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to({acc_tl_dtype})\n"
             "        m_new = tl.maximum(m_i, tl.max(x, axis=0))\n"
-            "        l_i = l_i * tl.exp(m_i - m_new) + tl.sum(tl.where(mask, tl.exp(x - m_new), 0.0), axis=0)\n"
+            f"        l_i = l_i * {exp_m} + tl.sum(tl.where(mask, {exp_x}, 0.0), axis=0)\n"
             "        m_i = m_new\n"
             "        tgt_logit += tl.sum(tl.where(cols == tgt, x, 0.0), axis=0)\n"
-            "    loss = (m_i + tl.log(tl.maximum(l_i, 1e-12))) - tgt_logit\n"
+            f"    loss = (m_i + {log_expr}) - tgt_logit\n"
             "    tl.store(loss_ptr + row, loss)\n\n"
             "def launch_proofline_reduction(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:\n"
             "    rows, N = logits.shape\n"
-            "    loss = torch.empty((rows,), device=logits.device, dtype=torch.float32)\n"
-            f"    proofline_fused_reduction_kernel[(rows,)](logits, targets, loss, logits.stride(0), N, BLOCK_N={block_n}, num_warps={nw})\n"
+            f"    loss = torch.empty((rows,), device=logits.device, dtype={'torch.float32' if fp32_accum else 'logits.dtype'})\n"
+            f"    proofline_fused_reduction_kernel[(rows,)](logits, targets, loss, logits.stride(0), N, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
             "    return loss\n"
             f"{wrapper}"
         )
     if op_kind == "layernorm":
+        rstd_line = (
+            "    rstd = tl.extra.cuda.libdevice.fast_rsqrtf(var + eps)  # Fast-SFU rsqrt.approx.ftz\n"
+            if fast_math_sfu
+            else "    rstd = tl.rsqrt(var + eps)\n"
+        )
         return (
-            f'"""Proofline Forge Fused LayerNorm scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N)."""\n'
+            f'"""Proofline Forge Fused LayerNorm scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N{sfu_tag})."""\n'
             "import torch\nimport triton\nimport triton.language as tl\n\n"
             "@triton.jit\n"
-            "def proofline_fused_reduction_kernel(x_ptr, w_ptr, b_ptr, y_ptr, stride_x, stride_y, N, eps, BLOCK_N: tl.constexpr):\n"
+            f"def proofline_fused_reduction_kernel(x_ptr, w_ptr, b_ptr, y_ptr, stride_x, stride_y, N, eps, BLOCK_N: tl.constexpr{sfu_param}):\n"
+            f"{sfu_comment}"
             "    row = tl.program_id(0)\n"
             "    s1 = 0.0\n"
             "    s2 = 0.0\n"
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        cols = col0 + tl.arange(0, BLOCK_N)\n"
             "        mask = cols < N\n"
-            "        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)\n"
+            f"        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to({acc_tl_dtype})\n"
             "        s1 += tl.sum(x, axis=0)\n"
             "        s2 += tl.sum(x * x, axis=0)\n"
             "    mean = s1 / float(N)\n"
             "    var = tl.maximum(0.0, s2 / float(N) - mean * mean)\n"
-            "    rstd = tl.rsqrt(var + eps)\n"
+            f"{rstd_line}"
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        cols = col0 + tl.arange(0, BLOCK_N)\n"
             "        mask = cols < N\n"
-            "        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)\n"
-            "        w = tl.load(w_ptr + cols, mask=mask, other=1.0).to(tl.float32)\n"
-            "        b = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)\n"
+            f"        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to({acc_tl_dtype})\n"
+            f"        w = tl.load(w_ptr + cols, mask=mask, other=1.0).to({acc_tl_dtype})\n"
+            f"        b = tl.load(b_ptr + cols, mask=mask, other=0.0).to({acc_tl_dtype})\n"
             "        y = ((x - mean) * rstd) * w + b\n"
             "        tl.store(y_ptr + row * stride_y + cols, y.to(y_ptr.dtype.element_ty), mask=mask)\n\n"
             "def launch_proofline_reduction(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:\n"
             "    rows, N = x.shape\n"
             "    y = torch.empty_like(x)\n"
-            f"    proofline_fused_reduction_kernel[(rows,)](x, w, b, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}, num_warps={nw})\n"
+            f"    proofline_fused_reduction_kernel[(rows,)](x, w, b, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
             "    return y\n"
             f"{wrapper}"
         )
     if op_kind == "rmsnorm_residual_rope":
+        rstd_line = (
+            "    rstd = tl.extra.cuda.libdevice.fast_rsqrtf(ss / float(N) + eps)  # Fast-SFU rsqrt.approx.ftz\n"
+            if fast_math_sfu
+            else "    rstd = tl.rsqrt(ss / float(N) + eps)\n"
+        )
         return (
-            f'"""Proofline Forge Fused Residual+RMSNorm+RoPE scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N)."""\n'
+            f'"""Proofline Forge Fused Residual+RMSNorm+RoPE scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N{sfu_tag})."""\n'
             "import torch\nimport triton\nimport triton.language as tl\n\n"
             "@triton.jit\n"
-            "def proofline_fused_reduction_kernel(x_ptr, res_ptr, w_ptr, cos_ptr, sin_ptr, u_ptr, y_ptr, stride_x, stride_y, N, eps, BLOCK_N: tl.constexpr):\n"
+            f"def proofline_fused_reduction_kernel(x_ptr, res_ptr, w_ptr, cos_ptr, sin_ptr, u_ptr, y_ptr, stride_x, stride_y, N, eps, BLOCK_N: tl.constexpr{sfu_param}):\n"
+            f"{sfu_comment}"
             "    row = tl.program_id(0)\n"
             "    ss = 0.0\n"
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        cols = col0 + tl.arange(0, BLOCK_N)\n"
             "        mask = cols < N\n"
-            "        u = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(res_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)\n"
+            f"        u = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to({acc_tl_dtype}) + tl.load(res_ptr + row * stride_x + cols, mask=mask, other=0.0).to({acc_tl_dtype})\n"
             "        tl.store(u_ptr + row * stride_y + cols, u.to(u_ptr.dtype.element_ty), mask=mask)\n"
             "        ss += tl.sum(u * u, axis=0)\n"
-            "    rstd = tl.rsqrt(ss / float(N) + eps)\n"
+            f"{rstd_line}"
             "    half = BLOCK_N // 2\n"
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        pair = tl.arange(0, half)\n"
@@ -675,50 +977,75 @@ def _render_reduction_triton(op_kind: str, hidden_dim: int, bs: Mapping[str, Any
             "        c1 = c0 + 1\n"
             "        m0 = c0 < N\n"
             "        m1 = c1 < N\n"
-            "        u0 = tl.load(u_ptr + row * stride_y + c0, mask=m0, other=0.0).to(tl.float32) * rstd * tl.load(w_ptr + c0, mask=m0, other=1.0).to(tl.float32)\n"
-            "        u1 = tl.load(u_ptr + row * stride_y + c1, mask=m1, other=0.0).to(tl.float32) * rstd * tl.load(w_ptr + c1, mask=m1, other=1.0).to(tl.float32)\n"
-            "        cs = tl.load(cos_ptr + row * (N // 2) + (col0 // 2) + pair, mask=m1, other=1.0).to(tl.float32)\n"
-            "        sn = tl.load(sin_ptr + row * (N // 2) + (col0 // 2) + pair, mask=m1, other=0.0).to(tl.float32)\n"
+            f"        u0 = tl.load(u_ptr + row * stride_y + c0, mask=m0, other=0.0).to({acc_tl_dtype}) * rstd * tl.load(w_ptr + c0, mask=m0, other=1.0).to({acc_tl_dtype})\n"
+            f"        u1 = tl.load(u_ptr + row * stride_y + c1, mask=m1, other=0.0).to({acc_tl_dtype}) * rstd * tl.load(w_ptr + c1, mask=m1, other=1.0).to({acc_tl_dtype})\n"
+            f"        cs = tl.load(cos_ptr + row * (N // 2) + (col0 // 2) + pair, mask=m1, other=1.0).to({acc_tl_dtype})\n"
+            f"        sn = tl.load(sin_ptr + row * (N // 2) + (col0 // 2) + pair, mask=m1, other=0.0).to({acc_tl_dtype})\n"
             "        tl.store(y_ptr + row * stride_y + c0, (u0 * cs - u1 * sn).to(y_ptr.dtype.element_ty), mask=m0)\n"
             "        tl.store(y_ptr + row * stride_y + c1, (u0 * sn + u1 * cs).to(y_ptr.dtype.element_ty), mask=m1)\n\n"
             "def launch_proofline_reduction(x: torch.Tensor, residual: torch.Tensor, w: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, eps: float = 1e-6):\n"
             "    rows, N = x.shape\n"
             "    u = torch.empty_like(x)\n"
             "    y = torch.empty_like(x)\n"
-            f"    proofline_fused_reduction_kernel[(rows,)](x, residual, w, cos, sin, u, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}, num_warps={nw})\n"
+            f"    proofline_fused_reduction_kernel[(rows,)](x, residual, w, cos, sin, u, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
             "    return y, u\n"
             f"{wrapper}"
         )
     # Default: rmsnorm (tiled over full N)
+    rstd_line = (
+        "    rstd = tl.extra.cuda.libdevice.fast_rsqrtf(ss / float(N) + eps)  # Fast-SFU rsqrt.approx.ftz\n"
+        if fast_math_sfu
+        else "    rstd = tl.rsqrt(ss / float(N) + eps)\n"
+    )
     return (
-        f'"""Proofline Forge Fused RMSNorm scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N)."""\n'
+        f'"""Proofline Forge Fused RMSNorm scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N{sfu_tag})."""\n'
         "import torch\nimport triton\nimport triton.language as tl\n\n"
         "@triton.jit\n"
-        "def proofline_fused_reduction_kernel(x_ptr, w_ptr, y_ptr, stride_x, stride_y, N, eps, BLOCK_N: tl.constexpr):\n"
+        f"def proofline_fused_reduction_kernel(x_ptr, w_ptr, y_ptr, stride_x, stride_y, N, eps, BLOCK_N: tl.constexpr{sfu_param}):\n"
+        f"{sfu_comment}"
         "    row = tl.program_id(0)\n"
         "    ss = 0.0\n"
         "    for col0 in range(0, N, BLOCK_N):\n"
         "        cols = col0 + tl.arange(0, BLOCK_N)\n"
         "        mask = cols < N\n"
-        "        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)\n"
+        f"        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to({acc_tl_dtype})\n"
         "        ss += tl.sum(x * x, axis=0)\n"
-        "    rstd = tl.rsqrt(ss / float(N) + eps)\n"
+        f"{rstd_line}"
         "    for col0 in range(0, N, BLOCK_N):\n"
         "        cols = col0 + tl.arange(0, BLOCK_N)\n"
         "        mask = cols < N\n"
-        "        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)\n"
-        "        w = tl.load(w_ptr + cols, mask=mask, other=1.0).to(tl.float32)\n"
+        f"        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to({acc_tl_dtype})\n"
+        f"        w = tl.load(w_ptr + cols, mask=mask, other=1.0).to({acc_tl_dtype})\n"
         "        tl.store(y_ptr + row * stride_y + cols, (x * rstd * w).to(y_ptr.dtype.element_ty), mask=mask)\n\n"
         "def launch_proofline_reduction(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:\n"
         "    rows, N = x.shape\n"
         "    y = torch.empty_like(x)\n"
-        f"    proofline_fused_reduction_kernel[(rows,)](x, w, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}, num_warps={nw})\n"
+        f"    proofline_fused_reduction_kernel[(rows,)](x, w, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
         "    return y\n"
         f"{wrapper}"
     )
 
 
-def _render_moe_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], include_wrapper: bool) -> str:
+def _render_moe_triton(
+    prob: Mapping[str, Any],
+    bs: Mapping[str, Any],
+    include_wrapper: bool,
+    *,
+    config_overrides: Mapping[str, Any] | None = None,
+) -> str:
+    ov = dict(config_overrides or {})
+    fp32_accum = bool(ov.get("fp32_accum", True))
+    fast_math_sfu = bool(ov.get("fast_math_sfu", False))
+    allow_tf32 = ov.get("allow_tf32")
+    acc_tl_dtype = "tl.float32" if fp32_accum else "tl.float16"
+    dot_prec = ""
+    if allow_tf32 is False:
+        dot_prec = ", input_precision='ieee'"
+    elif allow_tf32 is True:
+        dot_prec = ", input_precision='tf32'"
+    sfu_tag = ", fast_math_sfu=True" if fast_math_sfu else ""
+    sfu_param = " FAST_SFU: tl.constexpr," if fast_math_sfu else ""
+    sfu_arg = " FAST_SFU=True," if fast_math_sfu else ""
     bm = int(bs.get("BLOCK_M", 64))
     bn = int(bs.get("BLOCK_N", 128))
     bk = int(bs.get("BLOCK_K", 32))
@@ -727,7 +1054,7 @@ def _render_moe_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], include_w
     n_exp = int(prob["num_experts"])
     wrapper = ("\n\n" + _emit_cuda_graph_wrapper("PersistentMoEGroupedGemm", True)) if include_wrapper else ""
     return (
-        f'"""Proofline Forge Persistent MoE Grouped GEMM scaffold (E={n_exp}, single coalesced launch vs {n_exp} eager launches)."""\n'
+        f'"""Proofline Forge Persistent MoE Grouped GEMM scaffold (E={n_exp}, single coalesced launch vs {n_exp} eager launches, fp32_accum={fp32_accum}{sfu_tag})."""\n'
         "import torch\n"
         "import triton\n"
         "import triton.language as tl\n\n"
@@ -736,7 +1063,7 @@ def _render_moe_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], include_w
         "    x_ptr, w_ptr, y_ptr, expert_offsets_ptr, tile_expert_id_ptr, tile_m_start_ptr,\n"
         "    N, K, total_tiles, num_sms,\n"
         "    stride_xm, stride_xk, stride_we, stride_wk, stride_wn, stride_ym, stride_yn,\n"
-        "    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,\n"
+        f"    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,{sfu_param}\n"
         "):\n"
         "    # Persistent CTA work-stealing loop: 1 grid launch replaces E separate expert launches\n"
         "    pid = tl.program_id(0)\n"
@@ -750,12 +1077,12 @@ def _render_moe_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], include_w
         "        m_end = tl.load(expert_offsets_ptr + eid + 1)\n"
         "        offs_m = m_start + tl.arange(0, BLOCK_M)\n"
         "        offs_n = tl.multiple_of(n_tile_idx * BLOCK_N + tl.arange(0, BLOCK_N), 8)\n"
-        "        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)\n"
+        f"        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype={acc_tl_dtype})\n"
         "        for k0 in range(0, K, BLOCK_K):\n"
         "            offs_k = k0 + tl.arange(0, BLOCK_K)\n"
         "            x = tl.load(x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk, mask=(offs_m[:, None] < m_end) & (offs_k[None, :] < K), other=0.0)\n"
         "            w = tl.load(w_ptr + eid * stride_we + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn, mask=(offs_k[:, None] < K) & (offs_n[None, :] < N), other=0.0)\n"
-        "            acc = tl.dot(x, w, acc=acc, out_dtype=tl.float32)\n"
+        f"            acc = tl.dot(x, w, acc=acc, out_dtype={acc_tl_dtype}{dot_prec})\n"
         "        tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :] * stride_yn, acc.to(y_ptr.dtype.element_ty), mask=(offs_m[:, None] < m_end) & (offs_n[None, :] < N))\n"
         "        tile_id += num_sms\n\n"
         "def launch_proofline_moe_grouped_gemm(x, w, expert_offsets, tile_expert_id, tile_m_start, num_sms: int):\n"
@@ -767,37 +1094,57 @@ def _render_moe_triton(prob: Mapping[str, Any], bs: Mapping[str, Any], include_w
         "        x, w, y, expert_offsets, tile_expert_id, tile_m_start,\n"
         "        N, K, total_tiles, num_sms,\n"
         "        x.stride(0), x.stride(1), w.stride(0), w.stride(1), w.stride(2), y.stride(0), y.stride(1),\n"
-        f"        BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk}, num_warps={nw}, num_stages={ns},\n"
+        f"        BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk},{sfu_arg} num_warps={nw}, num_stages={ns},\n"
         "    )\n"
         "    return y\n"
         f"{wrapper}"
     )
 
 
-def _render_recurrent_megakernel_triton(hidden_dim: int, steps: int, num_warps: int, include_wrapper: bool) -> str:
+def _render_recurrent_megakernel_triton(
+    hidden_dim: int,
+    steps: int,
+    num_warps: int,
+    include_wrapper: bool,
+    *,
+    config_overrides: Mapping[str, Any] | None = None,
+) -> str:
+    ov = dict(config_overrides or {})
+    fp32_accum = bool(ov.get("fp32_accum", True))
+    fast_math_sfu = bool(ov.get("fast_math_sfu", False))
+    acc_tl_dtype = "tl.float32" if fp32_accum else "tl.float16"
+    sfu_tag = ", fast_math_sfu=True" if fast_math_sfu else ""
+    sfu_param = " FAST_SFU: tl.constexpr," if fast_math_sfu else ""
+    sfu_arg = " FAST_SFU=True," if fast_math_sfu else ""
+    rsqrt_fn = "tl.extra.cuda.libdevice.fast_rsqrtf" if fast_math_sfu else "tl.rsqrt"
+    sig_expr = (
+        "tl.math.fast_dividef(1.0, 1.0 + tl.math.exp2(-h_norm * 1.4426950408889634))"
+        if fast_math_sfu
+        else "tl.sigmoid(h_norm)"
+    )
     block_d = min(4096, _next_pow2(hidden_dim))
     wrapper = ("\n\n" + _emit_cuda_graph_wrapper("PersistentRecurrentLoop", True)) if include_wrapper else ""
     return (
-        f'"""Proofline Forge Persistent Recurrent Megakernel scaffold (K={steps} steps, D={hidden_dim}, 1 launch vs {steps} eager launches)."""\n'
+        f'"""Proofline Forge Persistent Recurrent Megakernel scaffold (K={steps} steps, D={hidden_dim}, 1 launch vs {steps} eager launches, fp32_accum={fp32_accum}{sfu_tag})."""\n'
         "import torch\n"
         "import triton\n"
         "import triton.language as tl\n\n"
         "@triton.jit\n"
         "def proofline_recurrent_megakernel(\n"
         "    state_ptr, w_ptr, out_ptr, stride_s, D, eps,\n"
-        "    STEPS: tl.constexpr, BLOCK_D: tl.constexpr,\n"
+        f"    STEPS: tl.constexpr, BLOCK_D: tl.constexpr,{sfu_param}\n"
         "):\n"
         "    # Eliminates STEPS-1 Python launches & global grid drains; tiles arbitrary D cleanly\n"
         "    row = tl.program_id(0)\n"
         "    if D <= BLOCK_D:\n"
         "        offs = tl.arange(0, BLOCK_D)\n"
         "        mask = offs < D\n"
-        "        h = tl.load(state_ptr + row * stride_s + offs, mask=mask, other=0.0).to(tl.float32)\n"
-        "        w = tl.load(w_ptr + offs, mask=mask, other=1.0).to(tl.float32)\n"
+        f"        h = tl.load(state_ptr + row * stride_s + offs, mask=mask, other=0.0).to({acc_tl_dtype})\n"
+        f"        w = tl.load(w_ptr + offs, mask=mask, other=1.0).to({acc_tl_dtype})\n"
         "        for _ in range(STEPS):\n"
         "            var = tl.sum(h * h, axis=0) / float(D)\n"
-        "            h_norm = h * tl.rsqrt(var + eps)\n"
-        "            h = h + (h_norm * w) * tl.sigmoid(h_norm)\n"
+        f"            h_norm = h * {rsqrt_fn}(var + eps)\n"
+        f"            h = h + (h_norm * w) * {sig_expr}\n"
         "        tl.store(out_ptr + row * stride_s + offs, h.to(out_ptr.dtype.element_ty), mask=mask)\n"
         "    else:\n"
         "        # Tiled multi-chunk fallback for D > BLOCK_D (no uninitialized tail elements)\n"
@@ -811,50 +1158,198 @@ def _render_recurrent_megakernel_triton(hidden_dim: int, steps: int, num_warps: 
         "            for d0 in range(0, D, BLOCK_D):\n"
         "                offs = d0 + tl.arange(0, BLOCK_D)\n"
         "                mask = offs < D\n"
-        "                h = tl.load(out_ptr + row * stride_s + offs, mask=mask, other=0.0).to(tl.float32)\n"
+        f"                h = tl.load(out_ptr + row * stride_s + offs, mask=mask, other=0.0).to({acc_tl_dtype})\n"
         "                ss += tl.sum(h * h, axis=0)\n"
-        "            rstd = tl.rsqrt(ss / float(D) + eps)\n"
+        f"            rstd = {rsqrt_fn}(ss / float(D) + eps)\n"
         "            for d0 in range(0, D, BLOCK_D):\n"
         "                offs = d0 + tl.arange(0, BLOCK_D)\n"
         "                mask = offs < D\n"
-        "                h = tl.load(out_ptr + row * stride_s + offs, mask=mask, other=0.0).to(tl.float32)\n"
-        "                w = tl.load(w_ptr + offs, mask=mask, other=1.0).to(tl.float32)\n"
+        f"                h = tl.load(out_ptr + row * stride_s + offs, mask=mask, other=0.0).to({acc_tl_dtype})\n"
+        f"                w = tl.load(w_ptr + offs, mask=mask, other=1.0).to({acc_tl_dtype})\n"
         "                h_norm = h * rstd\n"
-        "                h = h + (h_norm * w) * tl.sigmoid(h_norm)\n"
+        f"                h = h + (h_norm * w) * {sig_expr}\n"
         "                tl.store(out_ptr + row * stride_s + offs, h.to(out_ptr.dtype.element_ty), mask=mask)\n\n"
         "def launch_proofline_recurrent_megakernel(state: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:\n"
         "    rows, D = state.shape\n"
         "    out = torch.empty_like(state)\n"
         "    proofline_recurrent_megakernel[(rows,)](\n"
-        f"        state, w, out, state.stride(0), D, eps, STEPS={steps}, BLOCK_D={block_d}, num_warps={num_warps},\n"
+        f"        state, w, out, state.stride(0), D, eps, STEPS={steps}, BLOCK_D={block_d},{sfu_arg} num_warps={num_warps},\n"
         "    )\n"
         "    return out\n"
         f"{wrapper}"
     )
 
 
-def _render_cuda_cute_scaffold(family: str, arch: str, bs: Mapping[str, Any]) -> str:
+def _render_cuda_cute_scaffold(
+    family: str,
+    arch: str,
+    bs: Mapping[str, Any],
+    *,
+    dtype: str = "bf16",
+    config_overrides: Mapping[str, Any] | None = None,
+) -> str:
+    ov = dict(config_overrides or {})
     swizzle = str(bs.get("smem_swizzle", "CuTe Swizzle<3,3,3>"))
-    regs = int(bs.get("est_regs_per_thread", 128))
-    bm = int(bs.get("BLOCK_M", bs.get("Br", 64)))
-    bn = int(bs.get("BLOCK_N", bs.get("Bc", 64)))
-    bk = int(bs.get("BLOCK_K", 32))
-    stages = int(bs.get("num_stages", 2))
-    pdl_line = "  cudaTriggerProgrammaticLaunchCompletion();\n" if _supports_pdl(arch) else ""
+    regs = int(ov.get("max_regs_per_thread") or bs.get("est_regs_per_thread", 128))
+    bm = int(ov.get("BLOCK_M") or bs.get("BLOCK_M", bs.get("Br", 128)))
+    bn = int(ov.get("BLOCK_N") or bs.get("BLOCK_N", bs.get("Bc", 128)))
+    bk = int(ov.get("BLOCK_K") or bs.get("BLOCK_K", 64))
+    stages = int(ov.get("num_stages") or bs.get("num_stages", 3))
+    fp32_accum = bool(ov.get("fp32_accum", True))
+    fast_math_sfu = bool(ov.get("fast_math_sfu", False))
+    acc_type = "float" if fp32_accum else "__half"
+    sfu_tag = " | fast_math_sfu=True" if fast_math_sfu else ""
+    sfu_cuda_line = (
+        "  // Fast-math SFU enabled: ex2.approx.ftz.f32 / rsqrt.approx.ftz.f32 (~2 ULP)\n"
+        if fast_math_sfu
+        else ""
+    )
+    a_low = str(arch).lower()
+    pdl_line = "  cudaTriggerProgrammaticLaunchCompletion();\n" if _supports_pdl(a_low) else ""
+
+    if a_low in ("sm100", "sm100a", "sm103"):
+        # Datacenter Blackwell (B200/GB200/B300): tcgen05.mma + 256 KB/SM TMEM + setmaxnreg + 2-CTA Cluster TMA multicast
+        is_fp4 = dtype.lower() in ("nvfp4", "mxfp4", "fp4", "int4")
+        mma_isa = "tcgen05.mma.cta_group::2.kind::mxf4nvf4.block_scale" if is_fp4 else "tcgen05.mma.cta_group::2.kind::f16"
+        return (
+            f"// Proofline Forge Blackwell CuTe/CUTLASS-4 Warp-Specialized Kernel | family={family} | arch={arch} | dtype={dtype}{sfu_tag}\n"
+            f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
+            "#include <cuda_runtime.h>\n"
+            "#include <cuda_bf16.h>\n"
+            "#include <cuda/barrier>\n"
+            "#include <cute/tensor.hpp>\n\n"
+            "using namespace cute;\n\n"
+            f"template <int BM={bm}, int BN={bn}, int BK={bk}, int STAGES={stages}>\n"
+            "__global__ __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1)\n"
+            f"void proofline_{family}_kernel(\n"
+            "    CUtensorMap tma_a, CUtensorMap tma_b, __nv_bfloat16* __restrict__ C,\n"
+            "    int M, int N, int K, int num_tiles) {\n"
+            "  extern __shared__ __align__(128) char smem_buf[];\n"
+            "  // Swizzled TMA ring-buffer layouts (128B GMMA/UTMMA swizzle => 1-way bank-conflict free)\n"
+            "  auto sA_layout = composition(Swizzle<3, 4, 3>{}, make_layout(make_shape(Int<BM>{}, Int<BK>{}, Int<STAGES>{})));\n"
+            "  auto sB_layout = composition(Swizzle<3, 4, 3>{}, make_layout(make_shape(Int<BN>{}, Int<BK>{}, Int<STAGES>{})));\n"
+            "  __shared__ uint64_t full_mbar[STAGES], empty_mbar[STAGES], tmem_mbar[2];\n"
+            "  const int warp_idx = threadIdx.x >> 5;\n"
+            "  if (warp_idx == 0) {\n"
+            "    // Producer Warp: Blackwell 2-CTA Cluster Multicast TMA loads (cp.async.bulk.tensor.2d.shared::cluster)\n"
+            "    asm volatile(\"setmaxnreg.dec.sync.aligned.u32 40;\" ::: \"memory\");\n"
+            "    for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += gridDim.x) {\n"
+            "      for (int kt = 0; kt < (K + BK - 1) / BK; ++kt) {\n"
+            "        int stage = kt % STAGES;\n"
+            "        // Issue TMA multicast load into sA_layout(_, _, stage) & sB_layout(_, _, stage)\n"
+            "      }\n"
+            "    }\n"
+            "  } else if (warp_idx == 1) {\n"
+            f"    // MMA Issue Warp: Blackwell asynchronous Tensor Memory ({mma_isa})\n"
+            "    // Double-buffered TMEM accumulator (256 KB/SM) overlaps epilogue drain with next K-loop\n"
+            "    asm volatile(\"setmaxnreg.dec.sync.aligned.u32 40;\" ::: \"memory\");\n"
+            "  } else {\n"
+            "    // Epilogue Warpgroup: tcgen05.ld TMEM -> registers -> fused epilogue -> TMA store\n"
+            f"    asm volatile(\"setmaxnreg.inc.sync.aligned.u32 {min(240, max(128, regs))};\" ::: \"memory\");\n"
+            "  }\n"
+            f"{sfu_cuda_line}"
+            f"{pdl_line}"
+            "}\n\n"
+            + _emit_pdl_cuda_snippet()
+        )
+
+    if a_low in ("sm120", "sm120a", "sm120f"):
+        # GeForce/Workstation Blackwell (RTX 5090/5080/PRO 6000):
+        # TMA async bulk loads + Swizzle<3,4,3> + warp-level mma.sync.aligned (block-scaled FP4/FP8 or BF16/FP16) + PDL
+        dt_low = dtype.lower().replace("torch.", "").strip()
+        if dt_low in ("nvfp4", "mxfp4", "fp4", "e2m1"):
+            mma_isa = f"mma.sync.aligned.block_scale.m16n8k64.{acc_type}"
+        elif dt_low in ("fp8", "fp8_e4m3", "fp8_e5m2", "float8_e4m3fn", "float8_e5m2", "e4m3", "e5m2", "mxfp8"):
+            mma_isa = f"mma.sync.aligned.block_scale.m16n8k64.{acc_type} (or mma.sync.aligned.m16n8k32.{acc_type} for unscaled FP8)"
+        else:
+            mma_isa = f"mma.sync.aligned.m16n8k16.{acc_type}"
+        n_threads = max(128, min(512, int(ov.get("num_warps") or bs.get("num_warps", 4)) * 32))
+        return (
+            f"// Proofline Forge GeForce/Workstation Blackwell (sm120) CuTe TMA + mma.sync Kernel | family={family} | arch={arch} | dtype={dtype}{sfu_tag}\n"
+            f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
+            "// Arch profile: 100 KiB SMEM/SM (99 KiB/CTA opt-in), 48 warps/SM, 24 CTAs/SM, register-file accumulator\n"
+            "#include <cuda_runtime.h>\n"
+            "#include <cuda_bf16.h>\n"
+            "#include <cuda/barrier>\n"
+            "#include <cute/tensor.hpp>\n\n"
+            "using namespace cute;\n\n"
+            f"template <int BM={bm}, int BN={bn}, int BK={bk}, int STAGES={stages}>\n"
+            f"__global__ __launch_bounds__({n_threads}, 1)\n"
+            f"void proofline_{family}_kernel(\n"
+            "    CUtensorMap tma_a, CUtensorMap tma_b, __nv_bfloat16* __restrict__ C,\n"
+            "    int M, int N, int K, int num_tiles) {\n"
+            "  extern __shared__ __align__(128) char smem_buf[];\n"
+            "  // Swizzled TMA ring-buffer layouts (128B swizzle => bank-conflict free within 99 KiB/CTA SMEM cap)\n"
+            "  auto sA_layout = composition(Swizzle<3, 4, 3>{}, make_layout(make_shape(Int<BM>{}, Int<BK>{}, Int<STAGES>{})));\n"
+            "  auto sB_layout = composition(Swizzle<3, 4, 3>{}, make_layout(make_shape(Int<BN>{}, Int<BK>{}, Int<STAGES>{})));\n"
+            "  __shared__ uint64_t full_mbar[STAGES], empty_mbar[STAGES];\n"
+            "  // TMA async bulk tensor loads (cp.async.bulk.tensor.2d.shared::cta) with mbarrier phase flip across STAGES\n"
+            "  for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += gridDim.x) {\n"
+            "    for (int kt = 0; kt < (K + BK - 1) / BK; ++kt) {\n"
+            "      int stage = kt % STAGES;\n"
+            "      // Issue TMA async bulk load into sA_layout(_, _, stage) & sB_layout(_, _, stage)\n"
+            f"      // Warp-level synchronous MMA: {mma_isa} accumulating directly into {acc_type} registers\n"
+            "    }\n"
+            "  }\n"
+            f"{sfu_cuda_line}"
+            f"{pdl_line}"
+            "}\n\n"
+            + _emit_pdl_cuda_snippet()
+        )
+
+    if a_low in ("sm90", "sm90a"):
+        # Hopper architecture: Producer/Consumer Warp-Specialized TMA + wgmma.mma_async + setmaxnreg ping-pong
+        return (
+            f"// Proofline Forge Hopper CuTe/CUTLASS-3 Warp-Specialized Kernel | family={family} | arch={arch} | dtype={dtype}{sfu_tag}\n"
+            f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
+            "#include <cuda_runtime.h>\n"
+            "#include <cuda_bf16.h>\n"
+            "#include <cuda/barrier>\n"
+            "#include <cute/tensor.hpp>\n\n"
+            "using namespace cute;\n\n"
+            f"template <int BM={bm}, int BN={bn}, int BK={bk}, int STAGES={stages}>\n"
+            "__global__ __launch_bounds__(384, 1)\n"
+            f"void proofline_{family}_kernel(\n"
+            "    CUtensorMap tma_a, CUtensorMap tma_b, __nv_bfloat16* __restrict__ C,\n"
+            "    int M, int N, int K, int num_tiles) {\n"
+            "  extern __shared__ __align__(128) char smem_buf[];\n"
+            "  auto sA_layout = composition(Swizzle<3, 4, 3>{}, make_layout(make_shape(Int<BM>{}, Int<BK>{}, Int<STAGES>{})));\n"
+            "  auto sB_layout = composition(Swizzle<3, 4, 3>{}, make_layout(make_shape(Int<BN>{}, Int<BK>{}, Int<STAGES>{})));\n"
+            "  __shared__ uint64_t full_mbar[STAGES], empty_mbar[STAGES];\n"
+            "  const int wg_idx = threadIdx.x >> 7;  // 0 = TMA producer WG, 1..2 = Ping-Pong WGMMA consumer WGs\n"
+            "  if (wg_idx == 0) {\n"
+            "    asm volatile(\"setmaxnreg.dec.sync.aligned.u32 40;\" ::: \"memory\");\n"
+            "    // Producer Warpgroup: TMA async bulk tensor copy with mbarrier phase flip across STAGES ring buffer\n"
+            "  } else {\n"
+            f"    asm volatile(\"setmaxnreg.inc.sync.aligned.u32 {min(232, max(128, regs))};\" ::: \"memory\");\n"
+            f"    // Consumer Warpgroup: wgmma.mma_async.sync.aligned.m64n{min(256, bn)}k16.{acc_type} + ping-pong epilogue\n"
+            "  }\n"
+            f"{sfu_cuda_line}"
+            f"{pdl_line}"
+            "}\n\n"
+            + _emit_pdl_cuda_snippet()
+        )
+
+    # Ampere / Ada / Generic CUDA: cp.async multi-stage ring buffer + CuTe Swizzle + mma.sync
     return (
-        f"// Proofline Forge CUDA/CuTe scaffold | family={family} | arch={arch}\n"
-        f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, est_regs={regs}\n"
+        f"// Proofline Forge CUDA/CuTe Pipelined Kernel | family={family} | arch={arch} | dtype={dtype}{sfu_tag}\n"
+        f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
         "#include <cuda_runtime.h>\n"
-        "#include <cuda_bf16.h>\n\n"
+        "#include <cuda_bf16.h>\n"
+        "#include <cute/tensor.hpp>\n\n"
+        "using namespace cute;\n\n"
         f"template <int BM={bm}, int BN={bn}, int BK={bk}, int STAGES={stages}>\n"
-        f"__global__ __launch_bounds__({int(bs.get('num_warps', 4)) * 32}, 2)\n"
+        f"__global__ __launch_bounds__({int(ov.get('num_warps') or bs.get('num_warps', 4)) * 32}, 2)\n"
         f"void proofline_{family}_kernel(const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ B, __nv_bfloat16* __restrict__ C, int M, int N, int K) {{\n"
-        "  // Apply CuTe XOR swizzle on SMEM tile loads to guarantee 1-way bank-conflict-free access.\n"
-        "  // Use cp.async.cg.shared.global (16B) / TMA bulk tensor copy across STAGES ring buffer.\n"
-        "  // Accumulate dot products strictly in FP32 registers before epilogue cast.\n"
+        "  extern __shared__ __align__(128) __nv_bfloat16 smem[];\n"
+        "  auto sA_layout = composition(Swizzle<3, 3, 3>{}, make_layout(make_shape(Int<BM>{}, Int<BK>{}, Int<STAGES>{})));\n"
+        "  auto sB_layout = composition(Swizzle<3, 3, 3>{}, make_layout(make_shape(Int<BN>{}, Int<BK>{}, Int<STAGES>{})));\n"
+        "  // Async cp.async.cg.shared.global (16B vectorized) into STAGES ring buffer\n"
+        f"  // Warp-level mma.sync.aligned.m16n8k16 accumulating into {acc_type} registers\n"
+        f"{sfu_cuda_line}"
         f"{pdl_line}"
         "}\n\n"
-        + (_emit_pdl_cuda_snippet() if _supports_pdl(arch) else "// Capture kernel chain in cudaGraph_t / cudaGraphExec_t to eliminate host launch latency.\n")
+        + (_emit_pdl_cuda_snippet() if _supports_pdl(a_low) else "// Capture kernel chain in cudaGraph_t / cudaGraphExec_t to eliminate host launch latency.\n")
     )
 
 
@@ -867,6 +1362,7 @@ def synthesize_kernel_scaffold(
     include_launch_wrapper: bool = True,
     static_shapes: bool = True,
     max_regs_per_thread: int = 255,
+    config_overrides: Mapping[str, Any] | None = None,
     # GEMM / fused_mlp params
     m: int = 256,
     n: int = 4096,
@@ -931,9 +1427,12 @@ def synthesize_kernel_scaffold(
         regs_u = int(bs.get("est_regs_per_thread", 128))
         fn_label = "FusedMlp" if family == "fused_mlp" else "FusedGemm"
         code = (
-            _render_gemm_triton(m_i, n_i, k_i, dtype, bs, autotune_cfgs, ep_ops, include_launch_wrapper)
+            _render_gemm_triton(
+                m_i, n_i, k_i, dtype, bs, autotune_cfgs, ep_ops, include_launch_wrapper,
+                arch=cap.arch, sm_count=dev.sm_count, config_overrides=config_overrides,
+            )
             if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap.arch, bs)
+            else _render_cuda_cute_scaffold(family, cap.arch, bs, dtype=dtype, config_overrides=config_overrides)
         )
     elif family == "attention":
         from .non_gemm_solvers import solve_attention_schedule
@@ -956,10 +1455,12 @@ def synthesize_kernel_scaffold(
         smem_u = float(bs.get("staged_smem_kb", 16.0))
         regs_u = int(bs.get("est_regs_per_thread", 64))
         fn_label = "FlashAttn"
+        if config_overrides:
+            bs = {**bs, **{k_o: v_o for k_o, v_o in config_overrides.items() if k_o in ("Br", "Bc", "num_warps", "num_stages", "split_kv") and v_o is not None}}
         code = (
-            _render_attention_triton(sched["problem"], bs, include_launch_wrapper)
+            _render_attention_triton(sched["problem"], bs, include_launch_wrapper, config_overrides=config_overrides)
             if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap.arch, bs)
+            else _render_cuda_cute_scaffold(family, cap.arch, bs, dtype=dtype, config_overrides=config_overrides)
         )
     elif family == "reduction":
         from .non_gemm_solvers import solve_fused_reduction_schedule
@@ -978,10 +1479,12 @@ def synthesize_kernel_scaffold(
         smem_u = float(bs.get("staged_smem_kb", 4.0))
         regs_u = int(bs.get("est_regs_per_thread", 32))
         fn_label = "FusedReduction"
+        if config_overrides:
+            bs = {**bs, **{k_o: v_o for k_o, v_o in config_overrides.items() if k_o in ("num_warps", "regime") and v_o is not None}}
         code = (
-            _render_reduction_triton(op_kind, hd, bs, include_launch_wrapper)
+            _render_reduction_triton(op_kind, hd, bs, include_launch_wrapper, config_overrides=config_overrides)
             if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap.arch, bs)
+            else _render_cuda_cute_scaffold(family, cap.arch, bs, dtype=dtype, config_overrides=config_overrides)
         )
     elif family == "moe":
         from .non_gemm_solvers import solve_moe_grouped_gemm_schedule
@@ -1004,10 +1507,12 @@ def synthesize_kernel_scaffold(
         smem_u = float(bs.get("staged_smem_kb", 16.0))
         regs_u = int(bs.get("est_regs_per_thread", 64))
         fn_label = "PersistentMoE"
+        if config_overrides:
+            bs = {**bs, **{k_o: v_o for k_o, v_o in config_overrides.items() if k_o in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "num_warps", "num_stages") and v_o is not None}}
         code = (
-            _render_moe_triton(sched["problem"], bs, include_launch_wrapper)
+            _render_moe_triton(sched["problem"], bs, include_launch_wrapper, config_overrides=config_overrides)
             if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap.arch, bs)
+            else _render_cuda_cute_scaffold(family, cap.arch, bs, dtype=dtype, config_overrides=config_overrides)
         )
     else:  # recurrent_megakernel
         nr = _strict_int(num_rows, "num_rows", min_val=1)
@@ -1034,10 +1539,11 @@ def synthesize_kernel_scaffold(
         smem_u = float(bs["staged_smem_kb"])
         regs_u = int(bs["est_regs_per_thread"])
         fn_label = "PersistentRecurrentLoop"
+        nw = int((config_overrides or {}).get("num_warps") or nw)
         code = (
-            _render_recurrent_megakernel_triton(hd, st, nw, include_launch_wrapper)
+            _render_recurrent_megakernel_triton(hd, st, nw, include_launch_wrapper, config_overrides=config_overrides)
             if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap.arch, bs)
+            else _render_cuda_cute_scaffold(family, cap.arch, bs, dtype=dtype, config_overrides=config_overrides)
         )
 
     launch_plan = plan_launch_strategy(

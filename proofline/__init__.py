@@ -8,6 +8,10 @@ from typing import Any
 __version__ = "2.2.0"
 
 _EXPORTS_BY_MOD: dict[str, tuple[str, ...]] = {
+    "accuracy_pareto": (
+        "AccuracyRecipe", "PARETO_OP_FAMILIES", "analyze_operator_pareto",
+        "format_pareto_report", "solve_mixed_precision_pareto",
+    ),
     "advisor": ("GraphPrescription", "advise_gguf_graph", "advise_torch_graph", "diagnose", "print_graph_advice"),
     "alg_discover": (
         "EGRAPH_PRESETS", "ONLINE_MONOID_OPS", "SEMIRING_KINDS", "TensorEGraph",
@@ -17,8 +21,9 @@ _EXPORTS_BY_MOD: dict[str, tuple[str, ...]] = {
         "solve_einsum_and_hbl_io", "solve_hbl_io_bound", "synthesize_einsum_kernel",
     ),
     "op_autoopt": (
-        "AUTOOPT_MODES", "OperatorOptSession", "auto_optimize_operator",
-        "emit_operator_bench_harness", "format_autoopt_report", "mutate_kernel_from_evidence",
+        "AUTOOPT_MODES", "MultiFactorCalibrator", "OperatorOptSession", "auto_optimize_operator",
+        "compile_and_extract_ptx_evidence", "emit_operator_bench_harness", "format_autoopt_report",
+        "mutate_kernel_from_evidence",
     ),
     "arch_specs": (
         "ArchCapability", "allocated_regs_per_warp", "compute_littles_law_hiding",
@@ -57,6 +62,7 @@ _EXPORTS_BY_MOD: dict[str, tuple[str, ...]] = {
         "infer_interconnect", "prove_distributed_step_z3", "recommend_optimal_parallelism",
     ),
     "fusion_blueprint": ("KernelContract", "plan_fusion_blueprint"),
+    "fx_triton_codegen": ("format_fx_codegen_report", "lower_fx_module_to_triton"),
     "graph_rewrites": ("RewriteGroup", "RewriteVariant", "enumerate_rewrite_candidates"),
     "hw_evidence": (
         "format_reconciliation_report", "inspect_inductor_cache", "parse_ncu_csv",
@@ -94,7 +100,7 @@ _EXPORTS_BY_MOD: dict[str, tuple[str, ...]] = {
         "solve_attention_schedule", "solve_fused_reduction_schedule", "solve_moe_grouped_gemm_schedule",
     ),
     "optimizer": ("format_optimization_plan", "optimize_module"),
-    "precision": ("PrecisionSpec", "precision_sweep", "print_precision_sweep"),
+    "precision": ("PrecisionSpec", "precision_pareto_sweep", "precision_sweep", "print_precision_sweep"),
     "ptx_perf": ("audit_ptx_performance", "inspect_inductor_kernels", "parse_ptxas_log"),
     "_fp_bounds": ("infer_fp_error_bound",),
     "ptx_verify": (
