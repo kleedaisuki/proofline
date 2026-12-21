@@ -354,7 +354,7 @@ def _attach_contract_fp_bound(
     knodes: list[OpNode] | None = None,
 ) -> None:
     """Attach TensorLean Section 4.4 inductive FP round-off bound summary using real contract dimensions & op semantics."""
-    from .ptx_verify import _CANON_DTYPE, _FP_FORMAT_PARAMS, infer_fp_error_bound
+    from ._fp_bounds import _CANON_DTYPE, _FP_FORMAT_PARAMS, infer_fp_error_bound
 
     ops_low = [str(o).lower() for o in kc.op_names]
     tc = kc.tile_config or {}
@@ -2415,49 +2415,6 @@ _OUTPUT_SUFFICIENT_OPS = frozenset({
 })
 
 
-def _op_needs_input_for_dx(nd: OpNode) -> bool:
-    """Return True iff computing `dX` for `nd` requires saving/recomputing a forward activation tensor."""
-    nm = nd.name.lower()
-    if nm in _PURE_LINEAR_DX_OPS or _is_fft_op(nd):
-        return False
-    if nm in ("native_dropout", "_fused_dropout"):
-        return False
-    if nm == "native_batch_norm" and not bool(nd.attrs.get("bn_training", True)):
-        return False
-    if nm == "mul":
-        if (
-            nd.attrs.get("scalar_val") is not None
-            or nd.attrs.get("const_tensor_pos") is not None
-            or int(nd.attrs.get("n_tensor_inputs", 1) or 1) <= 1
-        ):
-            return False
-        return True
-    if nm in ("div", "true_divide"):
-        n_tin = int(nd.attrs.get("n_tensor_inputs", 1) or 1)
-        if n_tin <= 1:
-            # tensor / scalar (pos_scalar_idx == 1) needs no save; scalar / tensor (pos_scalar_idx == 0) MUST save denominator!
-            psi = nd.attrs.get("pos_scalar_idx")
-            return psi == 0
-        ctp = nd.attrs.get("const_tensor_pos")
-        if ctp == 1:
-            return False
-        return True
-    if nd.kind == "conv" or "conv" in nm:
-        return False
-    if nd.kind == "gemm" or nm in ("linear", "addmm", "baddbmm", "mm", "bmm", "matmul"):
-        # Param-bearing projections compute `dX = dY @ W` (needs W, not X); activation x activation matmul needs operands!
-        if nm == "linear":
-            return False
-        if nm in ("addmm", "baddbmm", "mm", "bmm", "matmul"):
-            act_ops = nd.attrs.get("act_gemm_operands")
-            if isinstance(act_ops, (tuple, list)) and len(act_ops) == 2:
-                return bool(act_ops[0] and act_ops[1])
-        if nd.attrs.get("is_linear", False) or bool(nd.attrs.get("param_root_ids")):
-            return False
-        return True
-    return True
-
-
 def _op_needs_input_for_dw(nd: OpNode) -> bool:
     """Return True iff computing `dW` for `nd` requires the forward input activation `X`."""
     if not nd.requires_grad_param:
@@ -2595,54 +2552,20 @@ def _op_required_operand_indices(
             )
         elif need_dw and bool(nd.attrs.get("bn_weight_requires_grad", True)):
             _mark_primal(0)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nm in ("index_select", "gather", "take", "embedding"):
+    elif nm in ("index_select", "gather", "take", "embedding"):
         # Needs integer index operand(s) saved (whether dynamic activation or registered buffer!)
         for i in range(n_in):
             if _is_nonparam(i) and (i < len(op_is_diff) and not op_is_diff[i]):
                 _mark_primal(i)
         if not save_idxs and not buf_idxs and n_in >= 2 and _is_nonparam(1):
             _mark_primal(1)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nm in _PURE_LINEAR_DX_OPS or _is_fft_op(nd):
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nm == "where":
+    elif nm in _PURE_LINEAR_DX_OPS or _is_fft_op(nd):
+        pass
+    elif nm == "where":
         _mark_primal(0)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nm in ("masked_fill", "masked_fill_"):
+    elif nm in ("masked_fill", "masked_fill_"):
         _mark_primal(1)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nm in ("div", "true_divide"):
+    elif nm in ("div", "true_divide"):
         n_tin = int(nd.attrs.get("n_tensor_inputs", n_in) or n_in)
         if n_tin <= 1:
             if nd.attrs.get("pos_scalar_idx") == 0 and _want_grad(0):
@@ -2660,46 +2583,24 @@ def _op_required_operand_indices(
                 if _want_grad(1):
                     _mark_primal(0)
                     _mark_primal(1)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nm == "mul":
+    elif nm == "mul":
         n_tin = int(nd.attrs.get("n_tensor_inputs", n_in) or n_in)
         if n_tin >= 2 and nd.attrs.get("const_tensor_pos") is None:
             if _want_grad(0):
                 _mark_primal(1)
             if _want_grad(1):
                 _mark_primal(0)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nm == "pow":
+    elif nm == "pow":
         n_tin = int(nd.attrs.get("n_tensor_inputs", n_in) or n_in)
         if n_tin <= 1:
             sc_args = nd.attrs.get("scalar_args") or ()
             exp_val = sc_args[0] if sc_args else None
             if exp_val not in (0, 1, 0.0, 1.0) and _want_grad(0):
                 _mark_primal(0)
-        else:
-            if _want_grad(0) or _want_grad(1):
-                _mark_primal(0)
-                _mark_primal(1)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nd.kind == "gemm" or nm in ("linear", "addmm", "baddbmm", "mm", "bmm", "matmul"):
+        elif _want_grad(0) or _want_grad(1):
+            _mark_primal(0)
+            _mark_primal(1)
+    elif nd.kind == "gemm" or nm in ("linear", "addmm", "baddbmm", "mm", "bmm", "matmul"):
         if nm == "linear":
             if need_dw and _op_needs_input_for_dw(nd):
                 _mark_primal(0)
@@ -2709,44 +2610,22 @@ def _op_required_operand_indices(
                 _mark_primal(i1)
             if _want_grad(i1):
                 _mark_primal(i0)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if nd.kind == "conv" or "conv" in nm:
+    elif nd.kind == "conv" or "conv" in nm:
         if need_dw and _op_needs_input_for_dw(nd):
             _mark_primal(0)
+    elif nm in _OUTPUT_SUFFICIENT_OPS and need_dx and not need_dw and output_already_materialized:
         return {
             "save_operand_indices": save_idxs,
             "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
+            "use_output_primal": True,
             "extra_mandatory_saves": extra_mandatory,
         }
-
-    if nm in _OUTPUT_SUFFICIENT_OPS and need_dx and not need_dw and output_already_materialized:
-        use_out_primal = True
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": use_out_primal,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    if any(tok in nm for tok in _NORM_TOKENS):
+    elif any(tok in nm for tok in _NORM_TOKENS):
         _mark_primal(0)
-        return {
-            "save_operand_indices": save_idxs,
-            "buffer_primal_indices": buf_idxs,
-            "use_output_primal": False,
-            "extra_mandatory_saves": extra_mandatory,
-        }
-
-    # Default non-linear op: save all non-param operands (activations in saved_activations, buffers as buffer primals)
-    for i in range(n_in):
-        _mark_primal(i)
+    else:
+        # Default non-linear op: save all non-param operands (activations in saved_activations, buffers as buffer primals)
+        for i in range(n_in):
+            _mark_primal(i)
     return {
         "save_operand_indices": save_idxs,
         "buffer_primal_indices": buf_idxs,
@@ -4420,7 +4299,7 @@ def _synthesize_backward_blueprint(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Synthesize Checkmate saved-activation plan with transitive anchor closure, reverse-topo backward kernels,
     exact shared-HW + DAG precedence timing, shared-weight joins, and strict joint acyclicity check."""
-    from .ptx_verify import _CANON_DTYPE, infer_fp_error_bound
+    from ._fp_bounds import _CANON_DTYPE, infer_fp_error_bound
 
     f_tc = float(device.peak_flops(dtype))
     f_alu = float(device.peak_flops("fp32"))

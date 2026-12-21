@@ -2,469 +2,152 @@
 
 from __future__ import annotations
 
+import importlib
+from typing import Any
+
 __version__ = "2.2.0"
 
-from .advisor import (
-    GraphPrescription,
-    advise_gguf_graph,
-    advise_torch_graph,
-    diagnose,
-    print_graph_advice,
-)
-from .alg_discover import (
-    EGRAPH_PRESETS,
-    ONLINE_MONOID_OPS,
-    SEMIRING_KINDS,
-    TensorEGraph,
-    analyze_semiring_and_recurrence,
-    check_algebraic_stability,
-    detect_recurrence_semiring_in_module,
-    discover_egraph_from_expr,
-    discover_egraph_rewrites,
-    discover_fx_rewrites,
-    format_discover_report,
-    solve_einsum_and_hbl_io,
-    solve_hbl_io_bound,
-    synthesize_einsum_kernel,
-)
-from .op_autoopt import (
-    AUTOOPT_MODES,
-    OperatorOptSession,
-    auto_optimize_operator,
-    emit_operator_bench_harness,
-    format_autoopt_report,
-    mutate_kernel_from_evidence,
-)
-from .arch_specs import (
-    ArchCapability,
-    allocated_regs_per_warp,
-    compute_littles_law_hiding,
-    compute_sm_occupancy,
-    get_arch_capability,
-    quantize_regs_per_thread,
-    recommend_async_pipeline_note,
-)
-from .autodiff_bounds import (
-    ComputeDAG,
-    OpNode,
-    dag_from_op,
-    dag_from_torch_module,
-    evaluate_dag_bounds,
-)
-from .canonical import (
-    canonical_report,
-    canonicalize_dag,
-    evaluate_canonical_bounds,
-    optimize_fx_module,
-    trace_canonical_dag,
-)
-from .cluster_scale import (
-    CLUSTER_STORAGE_PRESETS,
-    CLUSTER_TOPOLOGY_PRESETS,
-    ClusterReliabilitySpec,
-    ClusterStorageSpec,
-    ClusterTopologySpec,
-    analyze_adaptive_depth_batching,
-    analyze_cluster_collective,
-    analyze_cluster_inference,
-    analyze_cluster_training,
-    cluster_latency_numbers,
-    format_cluster_latency_numbers,
-    format_cluster_report,
-    infer_cluster_storage,
-    infer_cluster_topology,
-    parse_cluster_training_log,
-    parse_flight_recorder,
-    parse_nccl_trace,
-    parse_serving_latency_log,
-    prove_cluster_training_z3,
-    recommend_cluster_training,
-    reconcile_cluster_evidence,
-)
-from .custom_ops import (
-    CustomModuleSpec,
-    CustomOpCost,
-    CustomOpSpec,
-    DynamicTracePolicy,
-    dynamic_trace_context,
-    intercept_custom_ops,
-    list_custom_ops,
-    register_custom_module,
-    register_custom_op,
-    unregister_custom_module,
-    unregister_custom_op,
-)
-from .devices import GPU, GPU_PRESETS, Cost, DeviceSpec, bound_by, dtype_bytes, parse_device_spec, score
-from .ecosystem import (
-    analyze_inductor_gap,
-    analyze_onnx_file,
-    emit_launch_configs,
-    format_profile_submission,
-    get_validation_scorecard,
-    inspect_onnx_file,
-    lint_triton_kernel,
-    parse_inductor_code,
-)
-from .distributed import (
-    INTERCONNECT_PRESETS,
-    InterconnectSpec,
-    ParallelStrategy,
-    analyze_collective,
-    analyze_distributed_llm,
-    analyze_distributed_module,
-    emit_distributed_lean4_certificate,
-    infer_interconnect,
-    prove_distributed_step_z3,
-    recommend_optimal_parallelism,
-)
-from .fusion_blueprint import KernelContract, plan_fusion_blueprint
-from .graph_rewrites import RewriteGroup, RewriteVariant, enumerate_rewrite_candidates
-from .hw_evidence import (
-    format_reconciliation_report,
-    inspect_inductor_cache,
-    parse_ncu_csv,
-    parse_sass_dump,
-    reconcile_hardware_evidence,
-)
-from .bench import attach_bench_to_plan, benchmark_pair, format_bench_report, validate_bench_report
-from .autoloop import (
-    OnlineResidualCalibrator,
-    OptimizationSession,
-    calibrate_for_autoloop,
-    diagnose_optimization_gap,
-    format_autoloop_report,
-    prune_and_rank_candidates,
-)
-from .error_locator import format_error_localization_report, locate_operator_error
-from .kernel_forge import (
-    forge_iterate,
-    format_forge_report,
-    plan_launch_strategy,
-    synthesize_kernel_scaffold,
-)
-from .latency_bounds import phase_report, print_phase_report, trace_stages
-from .layout_analyzer import (
-    analyze_dag_layouts,
-    analyze_smem_bank_conflicts,
-    analyze_warp_coalescing,
-    classify_tensor_layout,
-    max_legal_vector_width,
-)
-from .llm_moe import (
-    LLMConfig,
-    LLMQuantSpec,
-    MoELayerConfig,
-    analyze_gguf_generation,
-    analyze_llm_generation,
-    analyze_moe_offload_placement,
-    analyze_moe_routing_bounds,
-    analyze_serving_slo,
-    compare_serving_economics,
-    deepseek_v3_config,
-    emit_llm_trajectory_lean4_certificate,
-    inspect_gguf_header,
-    inspect_safetensors_header,
-    llm_config_from_module,
-    llm_quantization_sweep,
-    load_hf_config,
-    prove_hybrid_moe_offload_bound_z3,
-    prove_llm_trajectory_z3,
-    prove_moe_routing_bounds_z3,
-    qwen3_5_122b_a10b_config,
-    qwen3_8_flash_next_config,
-    scan_gguf_file,
-    trace_dynamic_module_bounds,
-)
-from .megakernel import analyze_inter_kernel_boundaries
-from .meter import analyze, compare_models, print_compare
-from .microarch import (
-    compare_hardware,
-    evaluate_microarch_dag,
-    fuse_stage_dag,
-    microarch_report,
-    print_hardware_compare,
-)
-from .non_gemm_solvers import (
-    solve_attention_schedule,
-    solve_fused_reduction_schedule,
-    solve_moe_grouped_gemm_schedule,
-)
-from .optimizer import format_optimization_plan, optimize_module
-from .precision import PrecisionSpec, precision_sweep, print_precision_sweep
-from .ptx_perf import audit_ptx_performance, inspect_inductor_kernels, parse_ptxas_log
-from .ptx_verify import (
-    emit_tensorlean_spec,
-    infer_fp_error_bound,
-    parse_ptx_kernels,
-    run_tensorlean_bridge,
-    verify_ptx_kernel,
-    verify_triton_kernel,
-)
-from .recurrent_and_gap import (
-    analyze_recurrent_rollout,
-    attribute_from_profiler_trace,
-    profile_live_gap,
-    sweep_2d_phase_surface,
-)
-from .reporting import (
-    diff_reports,
-    format_diff_markdown,
-    render_blueprint_html_report,
-    render_cluster_html_report,
-    render_html_report,
-    render_optimize_html_report,
-)
-from .schedule_solver import prove_schedule_z3, solve_2d_tile_pareto, solve_gemm_schedule
-from .training_and_concurrency import (
-    ConcurrentWorkloadSpec,
-    analyze_concurrent_workloads,
-    analyze_diffusion_generation,
-    analyze_grpo_step,
-    analyze_lora_training,
-    analyze_training_saturation,
-    emit_concurrent_lean4_certificate,
-    prove_concurrent_makespan_z3,
-    residual_gpu_envelope,
-    sweep_optimal_job_packing,
-    workload_from_llm,
-    workload_from_module,
-)
+_EXPORTS_BY_MOD: dict[str, tuple[str, ...]] = {
+    "advisor": ("GraphPrescription", "advise_gguf_graph", "advise_torch_graph", "diagnose", "print_graph_advice"),
+    "alg_discover": (
+        "EGRAPH_PRESETS", "ONLINE_MONOID_OPS", "SEMIRING_KINDS", "TensorEGraph",
+        "analyze_semiring_and_recurrence", "check_algebraic_stability",
+        "detect_recurrence_semiring_in_module", "discover_egraph_from_expr",
+        "discover_egraph_rewrites", "discover_fx_rewrites", "format_discover_report",
+        "solve_einsum_and_hbl_io", "solve_hbl_io_bound", "synthesize_einsum_kernel",
+    ),
+    "op_autoopt": (
+        "AUTOOPT_MODES", "OperatorOptSession", "auto_optimize_operator",
+        "emit_operator_bench_harness", "format_autoopt_report", "mutate_kernel_from_evidence",
+    ),
+    "arch_specs": (
+        "ArchCapability", "allocated_regs_per_warp", "compute_littles_law_hiding",
+        "compute_sm_occupancy", "get_arch_capability", "quantize_regs_per_thread",
+        "recommend_async_pipeline_note",
+    ),
+    "autodiff_bounds": ("ComputeDAG", "OpNode", "dag_from_op", "dag_from_torch_module", "evaluate_dag_bounds"),
+    "canonical": (
+        "canonical_report", "canonicalize_dag", "evaluate_canonical_bounds",
+        "optimize_fx_module", "trace_canonical_dag",
+    ),
+    "cluster_scale": (
+        "CLUSTER_STORAGE_PRESETS", "CLUSTER_TOPOLOGY_PRESETS", "ClusterReliabilitySpec",
+        "ClusterStorageSpec", "ClusterTopologySpec", "analyze_adaptive_depth_batching",
+        "analyze_cluster_collective", "analyze_cluster_inference", "analyze_cluster_training",
+        "cluster_latency_numbers", "format_cluster_latency_numbers", "format_cluster_report",
+        "infer_cluster_storage", "infer_cluster_topology", "parse_cluster_training_log",
+        "parse_flight_recorder", "parse_nccl_trace", "parse_serving_latency_log",
+        "prove_cluster_training_z3", "recommend_cluster_training", "reconcile_cluster_evidence",
+    ),
+    "custom_ops": (
+        "CustomModuleSpec", "CustomOpCost", "CustomOpSpec", "DynamicTracePolicy",
+        "dynamic_trace_context", "intercept_custom_ops", "list_custom_ops",
+        "register_custom_module", "register_custom_op", "unregister_custom_module",
+        "unregister_custom_op",
+    ),
+    "devices": ("GPU", "GPU_PRESETS", "Cost", "DeviceSpec", "bound_by", "dtype_bytes", "parse_device_spec", "score"),
+    "ecosystem": (
+        "analyze_inductor_gap", "analyze_onnx_file", "emit_launch_configs",
+        "format_profile_submission", "get_validation_scorecard", "inspect_onnx_file",
+        "lint_triton_kernel", "parse_inductor_code",
+    ),
+    "distributed": (
+        "INTERCONNECT_PRESETS", "InterconnectSpec", "ParallelStrategy", "analyze_collective",
+        "analyze_distributed_llm", "analyze_distributed_module", "emit_distributed_lean4_certificate",
+        "infer_interconnect", "prove_distributed_step_z3", "recommend_optimal_parallelism",
+    ),
+    "fusion_blueprint": ("KernelContract", "plan_fusion_blueprint"),
+    "graph_rewrites": ("RewriteGroup", "RewriteVariant", "enumerate_rewrite_candidates"),
+    "hw_evidence": (
+        "format_reconciliation_report", "inspect_inductor_cache", "parse_ncu_csv",
+        "parse_sass_dump", "reconcile_hardware_evidence",
+    ),
+    "bench": ("attach_bench_to_plan", "benchmark_pair", "format_bench_report", "validate_bench_report"),
+    "autoloop": (
+        "OnlineResidualCalibrator", "OptimizationSession", "calibrate_for_autoloop",
+        "diagnose_optimization_gap", "format_autoloop_report", "prune_and_rank_candidates",
+    ),
+    "error_locator": ("format_error_localization_report", "locate_operator_error"),
+    "kernel_forge": ("forge_iterate", "format_forge_report", "plan_launch_strategy", "synthesize_kernel_scaffold"),
+    "latency_bounds": ("phase_report", "print_phase_report", "trace_stages"),
+    "layout_analyzer": (
+        "analyze_dag_layouts", "analyze_smem_bank_conflicts", "analyze_warp_coalescing",
+        "classify_tensor_layout", "max_legal_vector_width",
+    ),
+    "llm_moe": (
+        "LLMConfig", "LLMQuantSpec", "MoELayerConfig", "analyze_gguf_generation",
+        "analyze_llm_generation", "analyze_moe_offload_placement", "analyze_moe_routing_bounds",
+        "analyze_serving_slo", "compare_serving_economics", "deepseek_v3_config",
+        "emit_llm_trajectory_lean4_certificate", "inspect_gguf_header",
+        "inspect_safetensors_header", "llm_config_from_module", "llm_quantization_sweep",
+        "load_hf_config", "prove_hybrid_moe_offload_bound_z3", "prove_llm_trajectory_z3",
+        "prove_moe_routing_bounds_z3", "qwen3_5_122b_a10b_config", "qwen3_8_flash_next_config",
+        "scan_gguf_file", "trace_dynamic_module_bounds",
+    ),
+    "megakernel": ("analyze_inter_kernel_boundaries",),
+    "meter": ("analyze", "compare_models", "print_compare"),
+    "microarch": (
+        "compare_hardware", "evaluate_microarch_dag", "fuse_stage_dag",
+        "microarch_report", "print_hardware_compare",
+    ),
+    "non_gemm_solvers": (
+        "solve_attention_schedule", "solve_fused_reduction_schedule", "solve_moe_grouped_gemm_schedule",
+    ),
+    "optimizer": ("format_optimization_plan", "optimize_module"),
+    "precision": ("PrecisionSpec", "precision_sweep", "print_precision_sweep"),
+    "ptx_perf": ("audit_ptx_performance", "inspect_inductor_kernels", "parse_ptxas_log"),
+    "_fp_bounds": ("infer_fp_error_bound",),
+    "ptx_verify": (
+        "emit_tensorlean_spec", "parse_ptx_kernels",
+        "run_tensorlean_bridge", "verify_ptx_kernel", "verify_triton_kernel",
+    ),
+    "recurrent_and_gap": (
+        "analyze_recurrent_rollout", "attribute_from_profiler_trace",
+        "profile_live_gap", "sweep_2d_phase_surface",
+    ),
+    "reporting": (
+        "diff_reports", "format_diff_markdown", "render_blueprint_html_report",
+        "render_cluster_html_report", "render_html_report", "render_optimize_html_report",
+    ),
+    "schedule_solver": ("prove_schedule_z3", "solve_2d_tile_pareto", "solve_gemm_schedule"),
+    "training_and_concurrency": (
+        "ConcurrentWorkloadSpec", "analyze_concurrent_workloads", "analyze_diffusion_generation",
+        "analyze_grpo_step", "analyze_lora_training", "analyze_training_saturation",
+        "emit_concurrent_lean4_certificate", "prove_concurrent_makespan_z3",
+        "residual_gpu_envelope", "sweep_optimal_job_packing", "workload_from_llm",
+        "workload_from_module",
+    ),
+    "formal_prover": (
+        "derive_symbolic_bounds", "emit_canonical_lean4_certificate", "emit_lean4_certificate",
+        "emit_rewrite_lean4_certificate", "prove_canonical_bound_z3", "prove_lower_bound_z3",
+        "prove_microarch_bound_z3", "prove_rewrite_family_z3",
+    ),
+}
 
-__all__ = [
-    "__version__",
-    "GPU",
-    "DeviceSpec",
-    "GPU_PRESETS",
-    "parse_device_spec",
-    "Cost",
-    "emit_launch_configs",
-    "inspect_onnx_file",
-    "analyze_onnx_file",
-    "parse_inductor_code",
-    "analyze_inductor_gap",
-    "lint_triton_kernel",
-    "get_validation_scorecard",
-    "format_profile_submission",
-    "render_html_report",
-    "render_optimize_html_report",
-    "render_blueprint_html_report",
-    "render_cluster_html_report",
-    "ClusterTopologySpec",
-    "CLUSTER_TOPOLOGY_PRESETS",
-    "ClusterStorageSpec",
-    "CLUSTER_STORAGE_PRESETS",
-    "ClusterReliabilitySpec",
-    "infer_cluster_topology",
-    "infer_cluster_storage",
-    "cluster_latency_numbers",
-    "format_cluster_latency_numbers",
-    "analyze_cluster_collective",
-    "analyze_cluster_training",
-    "recommend_cluster_training",
-    "prove_cluster_training_z3",
-    "analyze_adaptive_depth_batching",
-    "analyze_cluster_inference",
-    "parse_nccl_trace",
-    "parse_flight_recorder",
-    "parse_cluster_training_log",
-    "parse_serving_latency_log",
-    "reconcile_cluster_evidence",
-    "format_cluster_report",
-    "diff_reports",
-    "format_diff_markdown",
-    "parse_ncu_csv",
-    "parse_sass_dump",
-    "inspect_inductor_cache",
-    "reconcile_hardware_evidence",
-    "format_reconciliation_report",
-    "benchmark_pair",
-    "validate_bench_report",
-    "attach_bench_to_plan",
-    "format_bench_report",
-    "OnlineResidualCalibrator",
-    "OptimizationSession",
-    "calibrate_for_autoloop",
-    "diagnose_optimization_gap",
-    "format_autoloop_report",
-    "prune_and_rank_candidates",
-    "locate_operator_error",
-    "format_error_localization_report",
-    "plan_launch_strategy",
-    "synthesize_kernel_scaffold",
-    "forge_iterate",
-    "format_forge_report",
-    "EGRAPH_PRESETS",
-    "SEMIRING_KINDS",
-    "ONLINE_MONOID_OPS",
-    "TensorEGraph",
-    "check_algebraic_stability",
-    "discover_egraph_rewrites",
-    "discover_egraph_from_expr",
-    "solve_hbl_io_bound",
-    "solve_einsum_and_hbl_io",
-    "synthesize_einsum_kernel",
-    "analyze_semiring_and_recurrence",
-    "discover_fx_rewrites",
-    "detect_recurrence_semiring_in_module",
-    "format_discover_report",
-    "AUTOOPT_MODES",
-    "OperatorOptSession",
-    "auto_optimize_operator",
-    "mutate_kernel_from_evidence",
-    "emit_operator_bench_harness",
-    "format_autoopt_report",
-    "solve_attention_schedule",
-    "solve_moe_grouped_gemm_schedule",
-    "solve_fused_reduction_schedule",
-    "analyze_inter_kernel_boundaries",
-    "KernelContract",
-    "plan_fusion_blueprint",
-    "deepseek_v3_config",
-    "load_hf_config",
-    "inspect_safetensors_header",
-    "analyze_serving_slo",
-    "compare_serving_economics",
-    "analyze_lora_training",
-    "analyze_grpo_step",
-    "analyze_diffusion_generation",
-    "InterconnectSpec",
-    "INTERCONNECT_PRESETS",
-    "ParallelStrategy",
-    "infer_interconnect",
-    "analyze_collective",
-    "analyze_distributed_module",
-    "analyze_distributed_llm",
-    "recommend_optimal_parallelism",
-    "prove_distributed_step_z3",
-    "emit_distributed_lean4_certificate",
-    "GraphPrescription",
-    "advise_torch_graph",
-    "advise_gguf_graph",
-    "diagnose",
-    "print_graph_advice",
-    "ArchCapability",
-    "allocated_regs_per_warp",
-    "get_arch_capability",
-    "quantize_regs_per_thread",
-    "compute_sm_occupancy",
-    "compute_littles_law_hiding",
-    "recommend_async_pipeline_note",
-    "classify_tensor_layout",
-    "max_legal_vector_width",
-    "analyze_warp_coalescing",
-    "analyze_smem_bank_conflicts",
-    "analyze_dag_layouts",
-    "solve_gemm_schedule",
-    "solve_2d_tile_pareto",
-    "prove_schedule_z3",
-    "audit_ptx_performance",
-    "parse_ptxas_log",
-    "inspect_inductor_kernels",
-    "optimize_module",
-    "format_optimization_plan",
-    "analyze_recurrent_rollout",
-    "sweep_2d_phase_surface",
-    "attribute_from_profiler_trace",
-    "profile_live_gap",
-    "ConcurrentWorkloadSpec",
-    "workload_from_module",
-    "workload_from_llm",
-    "residual_gpu_envelope",
-    "analyze_concurrent_workloads",
-    "sweep_optimal_job_packing",
-    "analyze_training_saturation",
-    "prove_concurrent_makespan_z3",
-    "emit_concurrent_lean4_certificate",
-    "trace_canonical_dag",
-    "canonicalize_dag",
-    "evaluate_canonical_bounds",
-    "canonical_report",
-    "optimize_fx_module",
-    "CustomOpCost",
-    "CustomOpSpec",
-    "CustomModuleSpec",
-    "DynamicTracePolicy",
-    "dynamic_trace_context",
-    "register_custom_op",
-    "unregister_custom_op",
-    "list_custom_ops",
-    "register_custom_module",
-    "unregister_custom_module",
-    "intercept_custom_ops",
-    "LLMConfig",
-    "LLMQuantSpec",
-    "MoELayerConfig",
-    "inspect_gguf_header",
-    "scan_gguf_file",
-    "analyze_gguf_generation",
-    "analyze_moe_offload_placement",
-    "prove_hybrid_moe_offload_bound_z3",
-    "qwen3_8_flash_next_config",
-    "qwen3_5_122b_a10b_config",
-    "llm_config_from_module",
-    "analyze_llm_generation",
-    "llm_quantization_sweep",
-    "analyze_moe_routing_bounds",
-    "trace_dynamic_module_bounds",
-    "prove_llm_trajectory_z3",
-    "prove_moe_routing_bounds_z3",
-    "emit_llm_trajectory_lean4_certificate",
-    "score",
-    "bound_by",
-    "dtype_bytes",
-    "PrecisionSpec",
-    "precision_sweep",
-    "print_precision_sweep",
-    "parse_ptx_kernels",
-    "verify_ptx_kernel",
-    "verify_triton_kernel",
-    "infer_fp_error_bound",
-    "emit_tensorlean_spec",
-    "run_tensorlean_bridge",
-    "RewriteGroup",
-    "RewriteVariant",
-    "enumerate_rewrite_candidates",
-    "analyze",
-    "compare_models",
-    "print_compare",
-    "fuse_stage_dag",
-    "evaluate_microarch_dag",
-    "microarch_report",
-    "compare_hardware",
-    "print_hardware_compare",
-    "phase_report",
-    "print_phase_report",
-    "trace_stages",
-    "ComputeDAG",
-    "OpNode",
-    "dag_from_op",
-    "dag_from_torch_module",
-    "evaluate_dag_bounds",
-]
+_LAZY_MAP: dict[str, str] = {sym: mod for mod, syms in _EXPORTS_BY_MOD.items() for sym in syms}
+_OPTIONAL_MODS: frozenset[str] = frozenset({"formal_prover"})
 
-try:
-    from .formal_prover import (
-        derive_symbolic_bounds,
-        emit_canonical_lean4_certificate,
-        emit_lean4_certificate,
-        emit_rewrite_lean4_certificate,
-        prove_canonical_bound_z3,
-        prove_lower_bound_z3,
-        prove_microarch_bound_z3,
-        prove_rewrite_family_z3,
-    )
+__all__ = ["__version__", *_LAZY_MAP]
 
-    __all__.extend(
-        [
-            "prove_lower_bound_z3",
-            "prove_canonical_bound_z3",
-            "prove_microarch_bound_z3",
-            "prove_rewrite_family_z3",
-            "derive_symbolic_bounds",
-            "emit_lean4_certificate",
-            "emit_canonical_lean4_certificate",
-            "emit_rewrite_lean4_certificate",
-        ]
-    )
-except ImportError:
-    pass
+
+def __getattr__(name: str) -> Any:
+    mod_name = _LAZY_MAP.get(name)
+    if mod_name is not None:
+        try:
+            mod = importlib.import_module(f".{mod_name}", __name__)
+        except ImportError as exc:
+            if mod_name in _OPTIONAL_MODS:
+                raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+            raise
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    if name in _EXPORTS_BY_MOD:
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_MAP))

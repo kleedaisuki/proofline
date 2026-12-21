@@ -40,66 +40,17 @@ _REDUCTION_KINDS = ("rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm
 # Strict validators & JSON hygiene
 # ---------------------------------------------------------------------------
 
-def _strict_int(val: Any, name: str, *, min_val: int | None = None, max_val: int | None = None) -> int:
-    if isinstance(val, bool) or not isinstance(val, numbers.Integral):
-        raise ValueError(f"{name} must be an integer, got {type(val).__name__}")
-    out = int(val)
-    if min_val is not None and out < min_val:
-        raise ValueError(f"{name} must be >= {min_val}, got {out}")
-    if max_val is not None and out > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {out}")
-    return out
-
-
-def _strict_float(
-    val: Any,
-    name: str,
-    *,
-    min_val: float | None = None,
-    exclusive_min: float | None = None,
-    max_val: float | None = None,
-) -> float:
-    if isinstance(val, bool) or not isinstance(val, numbers.Real):
-        raise ValueError(f"{name} must be a finite number, got {type(val).__name__}")
-    out = float(val)
-    if not math.isfinite(out):
-        raise ValueError(f"{name} must be finite, got {val!r}")
-    if min_val is not None and out < min_val:
-        raise ValueError(f"{name} must be >= {min_val}, got {out}")
-    if exclusive_min is not None and out <= exclusive_min:
-        raise ValueError(f"{name} must be > {exclusive_min}, got {out}")
-    if max_val is not None and out > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {out}")
-    return out
-
-
-def _strict_bool(val: Any, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{name} must be a boolean, got {type(val).__name__}")
-    return val
-
-
-def _sanitize_json(obj: Any) -> Any:
-    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, Mapping):
-        return {str(k): _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    return str(obj)
+from ._utils import (
+    resolve_gpu as _resolve_gpu_shared,
+    sanitize_json as _sanitize_json,
+    strict_bool as _strict_bool,
+    strict_float as _strict_float,
+    strict_int as _strict_int,
+)
 
 
 def _resolve_gpu(gpu: GPU | str | None) -> GPU:
-    if gpu is None:
-        return GPU_PRESETS["rtx5090_measured"]
-    if isinstance(gpu, GPU):
-        return gpu
-    g, n = parse_device_spec(gpu)
-    if n != 1:
-        raise ValueError(f"kernel_forge targets a single GPU kernel; got multi-GPU spec {gpu!r} (n={n})")
-    return g
+    return _resolve_gpu_shared(gpu, default="rtx5090_measured", single_only=True, caller="kernel_forge")
 
 
 def _next_pow2(n: int) -> int:
@@ -953,13 +904,6 @@ def synthesize_kernel_scaffold(
     dev = _resolve_gpu(gpu)
     cap = get_arch_capability(dev)
 
-    from .non_gemm_solvers import (
-        solve_attention_schedule,
-        solve_fused_reduction_schedule,
-        solve_moe_grouped_gemm_schedule,
-    )
-    from .schedule_solver import solve_gemm_schedule
-
     n_chain = 1
     homog_batch = False
     can_mega = False
@@ -969,6 +913,7 @@ def synthesize_kernel_scaffold(
     fn_label = "ProoflineKernel"
 
     if family in ("gemm", "fused_mlp"):
+        from .schedule_solver import solve_gemm_schedule
         m_i = _strict_int(m, "m", min_val=1)
         n_i = _strict_int(n, "n", min_val=1)
         k_i = _strict_int(k, "k", min_val=1)
@@ -991,6 +936,7 @@ def synthesize_kernel_scaffold(
             else _render_cuda_cute_scaffold(family, cap.arch, bs)
         )
     elif family == "attention":
+        from .non_gemm_solvers import solve_attention_schedule
         sched = solve_attention_schedule(
             batch=_strict_int(batch, "batch", min_val=1),
             num_q_heads=_strict_int(num_q_heads, "num_q_heads", min_val=1),
@@ -1016,6 +962,7 @@ def synthesize_kernel_scaffold(
             else _render_cuda_cute_scaffold(family, cap.arch, bs)
         )
     elif family == "reduction":
+        from .non_gemm_solvers import solve_fused_reduction_schedule
         if op_kind not in _REDUCTION_KINDS:
             raise ValueError(f"op_kind must be one of {_REDUCTION_KINDS}, got {op_kind!r}")
         nr = _strict_int(num_rows, "num_rows", min_val=1)
@@ -1037,6 +984,7 @@ def synthesize_kernel_scaffold(
             else _render_cuda_cute_scaffold(family, cap.arch, bs)
         )
     elif family == "moe":
+        from .non_gemm_solvers import solve_moe_grouped_gemm_schedule
         sched = solve_moe_grouped_gemm_schedule(
             num_experts=_strict_int(num_experts, "num_experts", min_val=1),
             total_tokens=_strict_int(total_tokens, "total_tokens", min_val=1),

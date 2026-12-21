@@ -25,14 +25,13 @@ import os
 import re
 import textwrap
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-import torch
-import torch.nn as nn
-
-from .autodiff_bounds import ComputeDAG, OpNode, evaluate_dag_bounds
 from .devices import GPU, GPU_PRESETS, dtype_bytes, parse_device_spec
-from .microarch import evaluate_microarch_dag
+
+if TYPE_CHECKING:
+    import torch.nn as nn
+    from .autodiff_bounds import ComputeDAG, OpNode
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +453,9 @@ def analyze_onnx_file(
     phase: str = "forward",
 ) -> dict[str, Any]:
     """Trace an `.onnx` model into a `ComputeDAG` and compute Roofline + 5-wall microarch bounds (zero GPU)."""
+    from .autodiff_bounds import ComputeDAG, OpNode, evaluate_dag_bounds
+    from .microarch import evaluate_microarch_dag
+
     if isinstance(gpu, str):
         device, _ = parse_device_spec(gpu)
     else:

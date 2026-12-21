@@ -10,16 +10,14 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-from torch import nn
-
-from .autodiff_bounds import dag_from_torch_module, evaluate_dag_bounds
 from .devices import GPU, GPU_PRESETS, dtype_bytes
 from .llm_moe import LLMConfig, LLMQuantSpec, _coerce_quant_spec, _layer_param_breakdown
-from .recurrent_and_gap import _scale_batch_spec
-from .training_and_concurrency import _dag_saved_act_bytes, _opt_bytes_and_traffic_per_param
+from .training_and_concurrency import _opt_bytes_and_traffic_per_param
+
+if TYPE_CHECKING:
+    from torch import nn
 
 
 _STANDARD = "standard_ring_tree"
@@ -303,7 +301,7 @@ def _is_pos_int(v: Any) -> bool:
 
 def _shape_of(value: Any) -> tuple[int, ...]:
     """Recover the leading tensor shape from a supported input specification."""
-    if torch.is_tensor(value):
+    if hasattr(value, "shape") and hasattr(value, "dtype") and hasattr(value, "numel"):
         return tuple(int(d) for d in value.shape)
     if isinstance(value, dict):
         children = value.values()
@@ -336,6 +334,10 @@ class _ModuleProfile:
 
 
 def _module_profile(model: nn.Module, example_input: Any, gpu: GPU, dtype: Any, train: bool) -> _ModuleProfile:
+    from torch import nn
+    from .autodiff_bounds import dag_from_torch_module, evaluate_dag_bounds
+    from .training_and_concurrency import _dag_saved_act_bytes
+
     dag = dag_from_torch_module(model, example_input, gpu=gpu, dtype=dtype, input_requires_grad=train)
     if dag.notes.get("trace_error"):
         raise RuntimeError(f"distributed meta trace failed: {dag.notes['trace_error']}")
@@ -833,6 +835,8 @@ def recommend_optimal_parallelism(
     profiles: dict[int, _ModuleProfile] = {}
     train = model is not None and phase != "forward"
     if model is not None:
+        from .recurrent_and_gap import _scale_batch_spec
+
         if phase not in ("train", "forward", "both"):
             raise ValueError("module phase must be train, forward, or both (training step)")
         # A one-sample probe determines graph depth and whether sequence partitioning has an attention ring.
@@ -847,6 +851,8 @@ def recommend_optimal_parallelism(
 
     def evaluate(s: ParallelStrategy) -> dict[str, Any]:
         if model is not None:
+            from .recurrent_and_gap import _scale_batch_spec
+
             b_dp = math.ceil(global_batch_size / s.dp)
             b = max(1, math.ceil(b_dp / s.num_microbatches))
             if b not in profiles:

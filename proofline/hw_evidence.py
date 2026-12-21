@@ -2676,10 +2676,6 @@ _SASS_ZERO_OP_ALLOWED_MODS: dict[str, frozenset[str]] = {
 }
 
 
-def _has_valid_bracket_addr(op_tok: str) -> bool:
-    return _has_valid_mem_bracket_addr(op_tok) or _has_valid_const_addr(op_tok)
-
-
 def _is_valid_generic_sass_op(tok: str) -> bool:
     t = tok.strip()
     if not t:

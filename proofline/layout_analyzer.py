@@ -18,14 +18,18 @@ Bridges logical tensor shapes/bytes to physical memory access behavior on GPU:
 
 from __future__ import annotations
 
+import copy
+from functools import lru_cache
 import math
 import operator
 from collections import deque
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from .arch_specs import get_arch_capability
-from .autodiff_bounds import ComputeDAG, OpNode
 from .devices import GPU, GPU_PRESETS
+
+if TYPE_CHECKING:
+    from .autodiff_bounds import ComputeDAG, OpNode
 
 
 def _int_or_none(val: Any) -> int | None:
@@ -61,10 +65,7 @@ def _at(xs: Any, i: int = 0) -> Any:
         return None
 
 
-def _require_pos_int(val: Any, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {val!r}")
-    return int(val)
+from ._utils import require_pos_int as _require_pos_int
 
 
 def _dense_in_order(sh: tuple[int, ...], st: tuple[int, ...], order: Sequence[int]) -> bool:
@@ -535,6 +536,7 @@ def _apply_cute_swizzle(addr: int, swizzle: tuple[int, int, int] | None) -> int:
     return addr ^ ((addr >> s_shift) & mask)
 
 
+@lru_cache(maxsize=2048)
 def _validate_cute_swizzle_for_tile(
     *,
     rows: int,
@@ -544,15 +546,7 @@ def _validate_cute_swizzle_for_tile(
     vec_bytes: int,
     swizzle: tuple[int, int, int],
 ) -> tuple[bool, str | None, int]:
-    """Verify mathematical legality of CuTe `Swizzle<B, M, S>` over the ENTIRE `rows x cols` tile.
-
-    Enforces:
-      1. `B >= 0, M >= 0, S >= B` (disjoint bitfields -> true involution `f(f(x)) == x`).
-      2. `2**M >= vec_bytes` (preserves contiguous aligned `vec_bytes` vectors without byte permutation).
-      3. Allocation closure: every `(r, c)` in the tile maps strictly within `[0, alloc_bytes)`
-         so zero-SMEM-overhead claims can NEVER write/read out-of-bounds!
-      4. Vector contiguity & natural alignment for every legal vector start in the tile.
-    """
+    """Verify mathematical legality of CuTe `Swizzle<B, M, S>` over the ENTIRE `rows x cols` tile (exact O(1) on aligned blocks)."""
     b_bits, m_base, s_shift = swizzle
     if b_bits < 0 or m_base < 0 or s_shift < b_bits:
         return False, f"invalid_cute_swizzle_overlap(B={b_bits}, M={m_base}, S={s_shift})", 0
@@ -560,31 +554,75 @@ def _validate_cute_swizzle_for_tile(
         return False, f"swizzle_breaks_vector_contiguity(2**M={1 << m_base} < vec_bytes={vec_bytes})", 0
 
     alloc_bytes = rows * row_stride_elems * elem_bytes
-    max_end = 0
+    if rows <= 0 or cols <= 0:
+        return True, None, 0
     v_elems = max(1, vec_bytes // elem_bytes)
-    for r in range(rows):
-        row_base = r * row_stride_elems * elem_bytes
-        for c in range(cols):
-            raw = row_base + c * elem_bytes
-            mapped = _apply_cute_swizzle(raw, swizzle)
+    if vec_bytes > elem_bytes and cols >= v_elems and rows > 1 and ((row_stride_elems * elem_bytes) % vec_bytes) != 0:
+        for r in range(rows):
+            raw = r * row_stride_elems * elem_bytes
+            if (raw % vec_bytes) != 0:
+                return False, f"unaligned_vector_access(raw={raw}, vec_bytes={vec_bytes})", alloc_bytes
+    if b_bits == 0:
+        return True, None, ((rows - 1) * row_stride_elems + (cols - 1)) * elem_bytes + elem_bytes
+
+    # S >= B >= 0 guarantees exact involution & bit [0, M-1] preservation within each aligned 2**(M+B)-byte block.
+    blk = 1 << (m_base + b_bits)
+    mask = ((1 << b_bits) - 1) << m_base
+    row_bytes = row_stride_elems * elem_bytes
+    if (1 << m_base) < elem_bytes:
+        # Element spans across 2**M sub-blocks; check all tile elements directly.
+        max_end = 0
+        for r in range(rows):
+            rb = r * row_bytes
+            for c in range(cols):
+                raw = rb + c * elem_bytes
+                mapped = raw ^ ((raw >> s_shift) & mask)
+                if mapped < 0 or mapped + elem_bytes > alloc_bytes:
+                    return False, f"swizzle_out_of_bounds(raw={raw}, mapped={mapped}, alloc={alloc_bytes})", max(max_end, mapped + elem_bytes)
+                if mapped + elem_bytes > max_end:
+                    max_end = mapped + elem_bytes
+        return True, None, max_end
+
+    max_raw = (rows - 1) * row_bytes + (cols - 1) * elem_bytes
+    if (alloc_bytes % blk) == 0:
+        if cols == row_stride_elems:
+            return True, None, alloc_bytes
+        r_start = max(0, ((max_raw // blk) * blk) // row_bytes)
+        max_end = 0
+        for r in range(r_start, rows):
+            rb = r * row_bytes
+            for c in range(cols):
+                raw = rb + c * elem_bytes
+                mapped = raw ^ ((raw >> s_shift) & mask)
+                if mapped + elem_bytes > max_end:
+                    max_end = mapped + elem_bytes
+        return True, None, max_end
+
+    last_blk_start = (alloc_bytes // blk) * blk
+    r_start = max(0, last_blk_start // row_bytes)
+    max_end = 0
+    hit_last_blk = False
+    for r in range(r_start, rows):
+        rb = r * row_bytes
+        c_start = 0 if rb >= last_blk_start else max(0, (last_blk_start - rb) // elem_bytes)
+        for c in range(c_start, cols):
+            raw = rb + c * elem_bytes
+            mapped = raw ^ ((raw >> s_shift) & mask)
             if mapped < 0 or mapped + elem_bytes > alloc_bytes:
-                max_end = max(max_end, mapped + elem_bytes)
-                return False, f"swizzle_out_of_bounds(raw={raw}, mapped={mapped}, alloc={alloc_bytes})", max_end
-            if _apply_cute_swizzle(mapped, swizzle) != raw:
-                return False, f"swizzle_not_involution(raw={raw})", alloc_bytes
-            max_end = max(max_end, mapped + elem_bytes)
-        if vec_bytes > elem_bytes:
-            for c in range(0, cols - v_elems + 1, v_elems):
-                raw = row_base + c * elem_bytes
-                # Reject unaligned vector starts strictly — NEVER silently skip! (Fixes R2 P1-2!)
-                if (raw % vec_bytes) != 0:
-                    return False, f"unaligned_vector_access(raw={raw}, vec_bytes={vec_bytes})", alloc_bytes
-                m0 = _apply_cute_swizzle(raw, swizzle)
-                if (m0 % vec_bytes) != 0:
-                    return False, f"swizzle_breaks_vec_alignment(raw={raw}, mapped={m0})", alloc_bytes
-                for j in range(1, vec_bytes):
-                    if _apply_cute_swizzle(raw + j, swizzle) != m0 + j:
-                        return False, f"swizzle_permutes_inside_vector(raw={raw})", alloc_bytes
+                return False, f"swizzle_out_of_bounds(raw={raw}, mapped={mapped}, alloc={alloc_bytes})", max(max_end, mapped + elem_bytes)
+            hit_last_blk = True
+            if mapped + elem_bytes > max_end:
+                max_end = mapped + elem_bytes
+    if not hit_last_blk:
+        hi_blk_start = (max_raw // blk) * blk
+        r_p = max(0, hi_blk_start // row_bytes)
+        for r in range(r_p, rows):
+            rb = r * row_bytes
+            for c in range(cols):
+                raw = rb + c * elem_bytes
+                mapped = raw ^ ((raw >> s_shift) & mask)
+                if mapped + elem_bytes > max_end:
+                    max_end = mapped + elem_bytes
     return True, None, max_end
 
 
@@ -601,26 +639,121 @@ def _check_access_alignment(
     if vec_bytes <= elem_bytes:
         return True
     v_elems = vec_bytes // elem_bytes
-    if access_mode == "col":
-        for r in range(rows):
-            rb = r * row_stride_elems * elem_bytes
-            for c0 in range(0, cols - v_elems + 1, v_elems):
-                if ((rb + c0 * elem_bytes) % vec_bytes) != 0:
-                    return False
-        return True
-    if access_mode == "row":
-        for r in range(rows):
-            rb = r * row_stride_elems * elem_bytes
-            for c0 in range(0, cols - v_elems + 1, v_elems):
-                if ((rb + c0 * elem_bytes) % vec_bytes) != 0:
-                    return False
-        return True
+    if access_mode in ("col", "row"):
+        if cols < v_elems or rows <= 1:
+            return True
+        return ((row_stride_elems * elem_bytes) % vec_bytes) == 0
     # diag
     n_diag = min(rows, cols - v_elems + 1)
-    for i in range(max(0, n_diag)):
-        if (((i * row_stride_elems + i) * elem_bytes) % vec_bytes) != 0:
-            return False
-    return True
+    if n_diag <= 1:
+        return True
+    return (((row_stride_elems + 1) * elem_bytes) % vec_bytes) == 0
+
+
+@lru_cache(maxsize=4096)
+def _simulate_smem_bank_conflict_way_cached(
+    rows: int,
+    cols: int,
+    eb: int,
+    row_stride_elems: int,
+    access_mode: str,
+    vb: int,
+    nb: int,
+    bw: int,
+    ws: int,
+    swizzle: tuple[int, int, int] | None,
+) -> tuple[int, tuple[int, ...]]:
+    v_elems = vb // eb
+    phase_lanes = max(1, ws // 4) if vb >= 16 else (max(1, ws // 2) if vb >= 8 else ws)
+    row_bytes = row_stride_elems * eb
+    has_sw = swizzle is not None and swizzle[0] != 0
+    sw_mask = (((1 << swizzle[0]) - 1) << swizzle[1]) if has_sw else 0
+    sw_shift = swizzle[2] if has_sw else 0
+    sw_contiguous = (not has_sw) or ((1 << swizzle[1]) >= vb)  # type: ignore[index]
+    check_align = vb > eb
+
+    def _sim_phase_addrs(addrs: list[int], record_preview: bool, preview_out: list[int]) -> int:
+        n_active = len(addrs)
+        if n_active == 0:
+            return 1
+        worst = 1
+        for p_start in range(0, n_active, phase_lanes):
+            p_end = n_active if (p_start + phase_lanes > n_active) else (p_start + phase_lanes)
+            bank_to_words: dict[int, set[int]] = {}
+            for lane in range(p_start, p_end):
+                raw_addr = addrs[lane]
+                if check_align and (raw_addr % vb) != 0:
+                    r_e, c_e = divmod(raw_addr // eb, row_stride_elems)
+                    raise ValueError(f"unaligned {vb}B vector access at (r={r_e}, c={c_e}, addr={raw_addr}B)")
+                eff0 = (raw_addr ^ ((raw_addr >> sw_shift) & sw_mask)) if has_sw else raw_addr
+                if record_preview and len(preview_out) < ws:
+                    preview_out.append((eff0 // bw) % nb)
+                if sw_contiguous:
+                    w0 = eff0 // bw
+                    w1 = (eff0 + vb - 1) // bw
+                    for w_idx in range(w0, w1 + 1):
+                        b_idx = w_idx % nb
+                        s = bank_to_words.get(b_idx)
+                        if s is None:
+                            bank_to_words[b_idx] = {w_idx}
+                        else:
+                            s.add(w_idx)
+                else:
+                    for b_off in range(0, vb, eb):
+                        ra = raw_addr + b_off
+                        ea = ra ^ ((ra >> sw_shift) & sw_mask)
+                        w0 = ea // bw
+                        w1 = (ea + eb - 1) // bw
+                        for w_idx in range(w0, w1 + 1):
+                            b_idx = w_idx % nb
+                            s = bank_to_words.get(b_idx)
+                            if s is None:
+                                bank_to_words[b_idx] = {w_idx}
+                            else:
+                                s.add(w_idx)
+            for words in bank_to_words.values():
+                lw = len(words)
+                if lw > worst:
+                    worst = lw
+        return worst
+
+    worst_way = 1
+    first_preview: list[int] = []
+    if access_mode == "col":
+        col_bytes_list = [c0 * eb for c0 in range(0, cols - v_elems + 1, v_elems)]
+        for r_base in range(0, rows, ws):
+            r_end = rows if (r_base + ws > rows) else (r_base + ws)
+            row_offs = [r * row_bytes for r in range(r_base, r_end)]
+            for idx_c, c_b in enumerate(col_bytes_list):
+                addrs = [rb + c_b for rb in row_offs]
+                rec = (r_base == 0 and idx_c == 0)
+                w_c = _sim_phase_addrs(addrs, rec, first_preview)
+                if w_c > worst_way:
+                    worst_way = w_c
+    elif access_mode == "row":
+        n_vecs_row = cols // v_elems
+        v_step = v_elems * eb
+        for r0 in range(rows):
+            rb = r0 * row_bytes
+            for v_base in range(0, n_vecs_row, ws):
+                v_end = n_vecs_row if (v_base + ws > n_vecs_row) else (v_base + ws)
+                addrs = [rb + vi * v_step for vi in range(v_base, v_end)]
+                rec = (r0 == 0 and v_base == 0)
+                w_r = _sim_phase_addrs(addrs, rec, first_preview)
+                if w_r > worst_way:
+                    worst_way = w_r
+    else:  # diag
+        n_diag = max(0, min(rows, cols - v_elems + 1))
+        d_step = row_bytes + eb
+        for d_base in range(0, n_diag, ws):
+            d_end = n_diag if (d_base + ws > n_diag) else (d_base + ws)
+            addrs = [i * d_step for i in range(d_base, d_end)]
+            rec = (d_base == 0)
+            w_d = _sim_phase_addrs(addrs, rec, first_preview)
+            if w_d > worst_way:
+                worst_way = w_d
+
+    return worst_way, tuple(first_preview[:ws])
 
 
 def _simulate_smem_bank_conflict_way(
@@ -636,14 +769,7 @@ def _simulate_smem_bank_conflict_way(
     warp_size: int,
     swizzle: tuple[int, int, int] | None = None,
 ) -> tuple[int, list[int]]:
-    """Exact modular bank-conflict degree simulator across ALL warps & ALL valid columns/rows for ordinary shared load/store.
-
-    Fixes R2 P1-1 & P1-2:
-      - Covers EVERY warp across the full tile (`r_base = 0, ws, 2*ws, ...` in col mode, ALL rows &
-        horizontal warps in row mode, ALL diagonal warps in diag mode) so multi-warp swizzle collisions
-        (like 64x4 stride=130 Swizzle<5,2,7>) are always caught!
-      - Verifies every simulated vector start satisfies `(raw_addr % vec_bytes) == 0`!
-    """
+    """Exact modular bank-conflict degree simulator across ALL warps & ALL valid columns/rows (cached)."""
     bw = _require_pos_int(bank_width_bytes, "bank_width_bytes")
     nb = _require_pos_int(banks, "banks")
     eb = _require_pos_int(elem_bytes, "elem_bytes")
@@ -655,92 +781,12 @@ def _simulate_smem_bank_conflict_way(
         raise ValueError(f"row_stride_elems ({row_stride_elems}) must be >= cols ({cols}) to avoid overlapping rows")
     if access_mode not in ("col", "row", "diag"):
         raise ValueError(f"access_mode must be 'col', 'row', or 'diag', got {access_mode!r}")
-
-    v_elems = vb // eb
-    if v_elems > cols:
-        raise ValueError(f"vector width ({v_elems} elems = {vb} B) exceeds row cols ({cols})")
-
-    # Ordinary shared load/store phase split on 32x4B banks (16 lanes/phase for 64-bit, 8 lanes/phase for 128-bit)
-    if vb >= 16:
-        phase_lanes = max(1, ws // 4)
-    elif vb >= 8:
-        phase_lanes = max(1, ws // 2)
-    else:
-        phase_lanes = ws
-
-    def _sim_one_mapping(coords: list[tuple[int, int]]) -> tuple[int, list[int]]:
-        n_active = len(coords)
-        if n_active == 0:
-            return 1, []
-        worst = 1
-        preview: list[int] = []
-        for p_start in range(0, n_active, phase_lanes):
-            p_end = min(n_active, p_start + phase_lanes)
-            bank_to_words: dict[int, set[int]] = {}
-            for lane in range(p_start, p_end):
-                r, c = coords[lane]
-                raw_addr = (r * row_stride_elems + c) * eb
-                if vb > eb and (raw_addr % vb) != 0:
-                    raise ValueError(f"unaligned {vb}B vector access at (r={r}, c={c}, addr={raw_addr}B)")
-                eff_addr0 = _apply_cute_swizzle(raw_addr, swizzle)
-                if len(preview) < ws:
-                    preview.append((eff_addr0 // bw) % nb)
-                if swizzle is None or (1 << swizzle[1]) >= vb:
-                    w0 = eff_addr0 // bw
-                    w1 = (eff_addr0 + vb - 1) // bw
-                    for w_idx in range(w0, w1 + 1):
-                        bank_to_words.setdefault(w_idx % nb, set()).add(w_idx)
-                else:
-                    for b_off in range(0, vb, eb):
-                        ea = _apply_cute_swizzle(raw_addr + b_off, swizzle)
-                        w0 = ea // bw
-                        w1 = (ea + eb - 1) // bw
-                        for w_idx in range(w0, w1 + 1):
-                            bank_to_words.setdefault(w_idx % nb, set()).add(w_idx)
-            for words in bank_to_words.values():
-                if len(words) > worst:
-                    worst = len(words)
-        return worst, preview
-
-    worst_way = 1
-    first_preview: list[int] = []
-
-    if access_mode == "col":
-        # Check EVERY warp across ALL rows AND EVERY legal column start (Fixes R2 P1-1!)
-        col_starts = list(range(0, cols - v_elems + 1, v_elems))
-        for r_base in range(0, rows, ws):
-            r_end = min(rows, r_base + ws)
-            for c0 in col_starts:
-                coords = [(r, c0) for r in range(r_base, r_end)]
-                w_c, prev = _sim_one_mapping(coords)
-                if not first_preview and r_base == 0 and c0 == col_starts[0]:
-                    first_preview = prev
-                if w_c > worst_way:
-                    worst_way = w_c
-    elif access_mode == "row":
-        # Check EVERY row AND EVERY horizontal warp chunk across the row!
-        n_vecs_row = cols // v_elems
-        for r0 in range(rows):
-            for v_base in range(0, n_vecs_row, ws):
-                v_end = min(n_vecs_row, v_base + ws)
-                coords = [(r0, vi * v_elems) for vi in range(v_base, v_end)]
-                w_r, prev = _sim_one_mapping(coords)
-                if not first_preview and r0 == 0 and v_base == 0:
-                    first_preview = prev
-                if w_r > worst_way:
-                    worst_way = w_r
-    else:  # diag
-        n_diag = max(0, min(rows, cols - v_elems + 1))
-        for d_base in range(0, n_diag, ws):
-            d_end = min(n_diag, d_base + ws)
-            coords = [(i, i) for i in range(d_base, d_end)]
-            w_d, prev = _sim_one_mapping(coords)
-            if not first_preview and d_base == 0:
-                first_preview = prev
-            if w_d > worst_way:
-                worst_way = w_d
-
-    return worst_way, first_preview[:ws]
+    if (vb // eb) > cols:
+        raise ValueError(f"vector width ({vb // eb} elems = {vb} B) exceeds row cols ({cols})")
+    way, prev = _simulate_smem_bank_conflict_way_cached(
+        int(rows), int(cols), eb, int(row_stride_elems), access_mode, vb, nb, bw, ws, swizzle
+    )
+    return way, list(prev)
 
 
 def analyze_smem_bank_conflicts(
@@ -775,7 +821,25 @@ def analyze_smem_bank_conflicts(
 
     dev = device or GPU_PRESETS["rtx5090_measured"]
     cap = get_arch_capability(dev)
+    return copy.deepcopy(
+        _analyze_smem_bank_conflicts_cached(
+            r_n, c_n, eb, stride_el, access_mode, vb, cap.smem_banks, cap.smem_bank_width_bytes, cap.warp_size
+        )
+    )
 
+
+@lru_cache(maxsize=2048)
+def _analyze_smem_bank_conflicts_cached(
+    r_n: int,
+    c_n: int,
+    eb: int,
+    stride_el: int,
+    access_mode: str,
+    vb: int,
+    smem_banks: int,
+    smem_bank_width_bytes: int,
+    warp_size: int,
+) -> dict[str, Any]:
     aligned_ok = _check_access_alignment(
         rows=r_n, cols=c_n, elem_bytes=eb, row_stride_elems=stride_el, access_mode=access_mode, vec_bytes=vb
     )
@@ -788,19 +852,19 @@ def analyze_smem_bank_conflicts(
             row_stride_elems=stride_el,
             access_mode=access_mode,
             vec_bytes=vb,
-            banks=cap.smem_banks,
-            bank_width_bytes=cap.smem_bank_width_bytes,
-            warp_size=cap.warp_size,
+            banks=smem_banks,
+            bank_width_bytes=smem_bank_width_bytes,
+            warp_size=warp_size,
             swizzle=None,
         )
     else:
         way = None
         lane_banks = []
 
-    # 1. Complete-period optimal row-padding search over ALL integer pads 1..period_elems (Fixes R2 P1-3!)
+    # 1. Complete-period optimal row-padding search (early-breaks at after_w==1 since delta_b strictly increases with pad)
     padding_fix: dict[str, Any] | None = None
     if (not aligned_ok) or (way is not None and way > 1):
-        bank_cycle_bytes = cap.smem_banks * cap.smem_bank_width_bytes
+        bank_cycle_bytes = smem_banks * smem_bank_width_bytes
         period_elems = bank_cycle_bytes // math.gcd(eb, bank_cycle_bytes)
         best_pad_tuple: tuple[int, int, int] | None = None
         for pad in range(1, period_elems + 1):
@@ -816,9 +880,9 @@ def analyze_smem_bank_conflicts(
                 row_stride_elems=new_stride,
                 access_mode=access_mode,
                 vec_bytes=vb,
-                banks=cap.smem_banks,
-                bank_width_bytes=cap.smem_bank_width_bytes,
-                warp_size=cap.warp_size,
+                banks=smem_banks,
+                bank_width_bytes=smem_bank_width_bytes,
+                warp_size=warp_size,
                 swizzle=None,
             )
             if (not aligned_ok) or (way is not None and after_w < way):
@@ -826,6 +890,8 @@ def analyze_smem_bank_conflicts(
                 score = (after_w, delta_b, pad)
                 if best_pad_tuple is None or score < best_pad_tuple:
                     best_pad_tuple = score
+                if after_w == 1:
+                    break
         if best_pad_tuple is not None:
             after_w, delta_b, pad = best_pad_tuple
             padding_fix = {
@@ -844,7 +910,6 @@ def analyze_smem_bank_conflicts(
     # 2. Zero-SMEM-overhead CuTe Swizzle<B, M, S> synthesis (only on naturally aligned input layouts!)
     xor_swizzle_fix: dict[str, Any] | None = None
     if aligned_ok and way is not None and way > 1:
-        # Only legal CuTe involutions with S >= B (NO illegal (5,2,4)!)
         swizzle_catalog: list[tuple[str, tuple[int, int, int]]] = [
             ("SWIZZLE_128B (CuTe Swizzle<3,4,3>)", (3, 4, 3)),
             ("SWIZZLE_64B (CuTe Swizzle<2,4,3>)", (2, 4, 3)),
@@ -860,40 +925,20 @@ def analyze_smem_bank_conflicts(
         best_sw: tuple[int, str, tuple[int, int, int]] | None = None
         for label, sw_params in swizzle_catalog:
             ok_sw, _reason, _max_end = _validate_cute_swizzle_for_tile(
-                rows=r_n,
-                cols=c_n,
-                elem_bytes=eb,
-                row_stride_elems=stride_el,
-                vec_bytes=vb,
-                swizzle=sw_params,
+                rows=r_n, cols=c_n, elem_bytes=eb, row_stride_elems=stride_el, vec_bytes=vb, swizzle=sw_params,
             )
             if not ok_sw:
                 continue
             after_w, _ = _simulate_smem_bank_conflict_way(
-                rows=r_n,
-                cols=c_n,
-                elem_bytes=eb,
-                row_stride_elems=stride_el,
-                access_mode=access_mode,
-                vec_bytes=vb,
-                banks=cap.smem_banks,
-                bank_width_bytes=cap.smem_bank_width_bytes,
-                warp_size=cap.warp_size,
-                swizzle=sw_params,
+                rows=r_n, cols=c_n, elem_bytes=eb, row_stride_elems=stride_el,
+                access_mode=access_mode, vec_bytes=vb, banks=smem_banks,
+                bank_width_bytes=smem_bank_width_bytes, warp_size=warp_size, swizzle=sw_params,
             )
-            # Also check row-access remains conflict-free across ALL warps & rows if repairing a column access
             if access_mode == "col" and after_w < way:
                 row_w, _ = _simulate_smem_bank_conflict_way(
-                    rows=r_n,
-                    cols=c_n,
-                    elem_bytes=eb,
-                    row_stride_elems=stride_el,
-                    access_mode="row",
-                    vec_bytes=vb,
-                    banks=cap.smem_banks,
-                    bank_width_bytes=cap.smem_bank_width_bytes,
-                    warp_size=cap.warp_size,
-                    swizzle=sw_params,
+                    rows=r_n, cols=c_n, elem_bytes=eb, row_stride_elems=stride_el,
+                    access_mode="row", vec_bytes=vb, banks=smem_banks,
+                    bank_width_bytes=smem_bank_width_bytes, warp_size=warp_size, swizzle=sw_params,
                 )
                 joint_w = max(after_w, row_w)
             else:
@@ -924,8 +969,8 @@ def analyze_smem_bank_conflicts(
         "row_stride_elems": stride_el,
         "access_mode": access_mode,
         "vec_bytes": vb,
-        "smem_banks": cap.smem_banks,
-        "bank_width_bytes": cap.smem_bank_width_bytes,
+        "smem_banks": smem_banks,
+        "bank_width_bytes": smem_bank_width_bytes,
         "vector_alignment_valid": bool(aligned_ok),
         "conflict_way": way,
         "conflict_free": bool(aligned_ok and way == 1),
@@ -935,23 +980,11 @@ def analyze_smem_bank_conflicts(
         "xor_swizzle_fix": xor_swizzle_fix,
         "evidence": "DERIVED",
         "assumption": (
-            f"ordinary shared load/store phase model ({cap.warp_size}-lane warp, active-lane mask, "
-            f"{access_mode} access {vb}B/lane across ALL warps & tile columns/rows, {cap.smem_banks} banks x {cap.smem_bank_width_bytes}B; "
+            f"ordinary shared load/store phase model ({warp_size}-lane warp, active-lane mask, "
+            f"{access_mode} access {vb}B/lane across ALL warps & tile columns/rows, {smem_banks} banks x {smem_bank_width_bytes}B; "
             "does not model ldmatrix/stmatrix custom lane mappings)"
         ),
     }
-
-
-def _collect_reachable_nodes(starts: Sequence[int], adj: dict[int, list[int]]) -> set[int]:
-    vis: set[int] = set(starts)
-    q = deque(starts)
-    while q:
-        u = q.popleft()
-        for v in adj.get(u, ()):
-            if v not in vis:
-                vis.add(v)
-                q.append(v)
-    return vis
 
 
 def analyze_dag_layouts(

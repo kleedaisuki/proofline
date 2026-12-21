@@ -24,11 +24,14 @@ hardware-grounded discrete schedule search across:
 
 from __future__ import annotations
 
+import copy
+from functools import lru_cache
 import math
 from typing import Any, Sequence
 
 from .arch_specs import (
     ArchCapability,
+    _compute_sm_occupancy_ro,
     compute_littles_law_hiding,
     compute_sm_occupancy,
     get_arch_capability,
@@ -38,13 +41,11 @@ from .devices import GPU, GPU_PRESETS, _dtype_key, dtype_bytes
 from .layout_analyzer import _simulate_smem_bank_conflict_way
 
 
-def _require_pos_int(val: Any, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {val!r}")
-    return int(val)
+from ._utils import require_pos_int as _require_pos_int
 
 
-def _pick_and_verify_smem_swizzle(bk: int, elem_bytes: int, cap: ArchCapability) -> tuple[str, int, dict[str, Any]]:
+@lru_cache(maxsize=512)
+def _pick_and_verify_smem_swizzle_cached(bk: int, elem_bytes: int, cap: ArchCapability) -> tuple[str, int, dict[str, Any]]:
     """Select and directly simulate a CuTe SMEM swizzle mode (or row padding) for K-tile `32 x bk`.
 
     Returns `(mode_label, pad_elems_per_row, verification_dict)`.
@@ -104,6 +105,13 @@ def _pick_and_verify_smem_swizzle(bk: int, elem_bytes: int, cap: ArchCapability)
     }
 
 
+def _pick_and_verify_smem_swizzle(bk: int, elem_bytes: int, cap: ArchCapability) -> tuple[str, int, dict[str, Any]]:
+    """Select and directly simulate a CuTe SMEM swizzle mode (or row padding) for K-tile `32 x bk`."""
+    mode, pad_elems, info = _pick_and_verify_smem_swizzle_cached(bk, elem_bytes, cap)
+    return mode, pad_elems, dict(info)
+
+
+@lru_cache(maxsize=2048)
 def _simulate_l2_swizzle_reuse(
     tiles_m: int,
     tiles_n: int,
@@ -114,12 +122,7 @@ def _simulate_l2_swizzle_reuse(
     n_sm: int,
     l2_bytes: float,
 ) -> tuple[int, float]:
-    """Select `GROUP_SIZE_M` by simulating actual Triton/CUTLASS `pid -> (pid_m, pid_n)` wave sets.
-
-    Returns `(best_group_m, l2_reuse_fraction_of_naive_reads)` where `l2_reuse_fraction_of_naive_reads`
-    is strictly `0.0` when `l2_bytes <= 0` or `tiles_m * tiles_n <= 1`, and satisfies:
-      `Q_dram_ab = max(Q_comp_ab, Q_naive_ab * (1.0 - reuse_frac))`.
-    """
+    """Select `GROUP_SIZE_M` via exact O(1)-per-wave closed-form counting of Triton/CUTLASS `pid -> (pid_m, pid_n)` sets."""
     total_tiles = tiles_m * tiles_n
     if total_tiles <= 1:
         return 1, 0.0
@@ -130,44 +133,71 @@ def _simulate_l2_swizzle_reuse(
     best_gm = 1
     best_reuse = 0.0
     best_score = -1.0
+    kb_elem = float(k) * b_elem
+    bm_kb = float(bm) * kb_elem
+    bn_kb = float(bn) * kb_elem
+    ab_kb = bm_kb + bn_kb
+    l2_cap = 0.75 * l2_bytes
+    total_waves = (total_tiles + wave_sz - 1) // wave_sz
+    n_waves_sim = min(64, total_waves)
 
     for gm in (1, 2, 4, 8, 16):
         gm_eff = min(gm, tiles_m)
         if gm_eff <= 0:
             continue
-        # Simulate actual pid -> (pid_m, pid_n) mapping across ALL waves up to 64 waves (exact full-wave model
-        # for <=64 waves; for extreme >64-wave grids, sample first 64 waves cleanly without misstating full-wave)
-        total_waves = (total_tiles + wave_sz - 1) // wave_sz
-        n_waves_sim = min(64, total_waves)
         tot_naive = 0.0
         tot_saved = 0.0
         num_pid_in_group = gm_eff * tiles_n
         for w_idx in range(n_waves_sim):
             p0 = w_idx * wave_sz
-            p1 = min(total_tiles, p0 + wave_sz)
+            p1 = total_tiles if (p0 + wave_sz > total_tiles) else (p0 + wave_sz)
             if p0 >= p1:
                 break
-            m_set: set[int] = set()
-            n_set: set[int] = set()
-            for pid in range(p0, p1):
-                group_id = pid // num_pid_in_group
-                first_m = group_id * gm_eff
-                g_size_m = min(tiles_m - first_m, gm_eff)
-                rem = pid % num_pid_in_group
-                pid_m = first_m + (rem % g_size_m)
-                pid_n = rem // g_size_m
-                m_set.add(pid_m)
-                n_set.add(pid_n)
-            cnt = p1 - p0
-            wave_naive = float(cnt) * float(bm + bn) * float(k) * b_elem
-            wave_unique = float(len(m_set) * bm + len(n_set) * bn) * float(k) * b_elem
-            raw_saved = max(0.0, wave_naive - wave_unique)
-            cap_fit = min(1.0, (0.75 * l2_bytes) / max(wave_unique, 1.0))
+            g0 = p0 // num_pid_in_group
+            g1 = (p1 - 1) // num_pid_in_group
+            if g0 == g1:
+                first_m = g0 * gm_eff
+                gsm = tiles_m - first_m
+                if gsm > gm_eff:
+                    gsm = gm_eff
+                r0 = p0 - g0 * num_pid_in_group
+                r1 = (p1 - 1) - g0 * num_pid_in_group
+                span = r1 - r0 + 1
+                m_cnt = gsm if span > gsm else span
+                n_cnt = (r1 // gsm) - (r0 // gsm) + 1
+            else:
+                first_m0 = g0 * gm_eff
+                gsm0 = tiles_m - first_m0
+                if gsm0 > gm_eff:
+                    gsm0 = gm_eff
+                r0 = p0 - g0 * num_pid_in_group
+                span0 = gsm0 * tiles_n - r0
+                m_cnt = gsm0 if span0 > gsm0 else span0
+
+                first_m1 = g1 * gm_eff
+                gsm1 = tiles_m - first_m1
+                if gsm1 > gm_eff:
+                    gsm1 = gm_eff
+                r1 = (p1 - 1) - g1 * num_pid_in_group
+                m_cnt += gsm1 if (r1 + 1) > gsm1 else (r1 + 1)
+
+                if g1 - g0 >= 2:
+                    m_cnt += (g1 - g0 - 1) * gm_eff
+                    n_cnt = tiles_n
+                else:
+                    lo1 = r0 // gsm0
+                    hi2 = r1 // gsm1
+                    n_cnt = tiles_n if (hi2 + 1 >= lo1) else (hi2 + 1) + (tiles_n - lo1)
+
+            wave_naive = float(p1 - p0) * ab_kb
+            wave_unique = float(m_cnt) * bm_kb + float(n_cnt) * bn_kb
+            raw_saved = wave_naive - wave_unique
+            if raw_saved > 0.0:
+                cap_fit = l2_cap / wave_unique if wave_unique > l2_cap else 1.0
+                tot_saved += raw_saved * cap_fit
             tot_naive += wave_naive
-            tot_saved += raw_saved * cap_fit
 
         eff_reuse = min(0.95, tot_saved / max(tot_naive, 1.0)) if tot_naive > 0.0 else 0.0
-        # Keep tie-break strictly separate from physical `best_reuse`! (Fixes P1-06!)
         tie_score = eff_reuse + (1e-6 * min(gm_eff, 8) if total_tiles > wave_sz else 0.0)
         if tie_score > best_score:
             best_score = tie_score
@@ -323,6 +353,7 @@ def _enumerate_gemm_candidates(
             rejected_samples.append({"schedule_kind": tag, "tile": cfg, "bucket": bucket, "reason": reason})
 
     swizzle_cache: dict[int, tuple[str, int, dict[str, Any]]] = {}
+    req_inflight_b_per_sm = (bw / float(n_sm)) * (float(cap.est_dram_latency_ns) * 1e-9)
 
     for bm, bn in mn_pairs:
         tiles_m = int(math.ceil(m_i / float(bm)))
@@ -391,7 +422,7 @@ def _enumerate_gemm_candidates(
                             continue
 
                         raw_regs = _estimate_gemm_regs(bm, bn, bk, threads, b_elem, cap, warp_specialized=is_ws)
-                        occ = compute_sm_occupancy(raw_regs, threads, smem_b, dev)
+                        occ = _compute_sm_occupancy_ro(raw_regs, threads, smem_b, dev)
                         if occ["infeasible"] or occ["quantized_regs_per_thread"] > int(max_regs_per_thread):
                             reason = occ["infeasible_reason"] or (
                                 f"est regs/thread ({occ['quantized_regs_per_thread']}) > cap ({max_regs_per_thread})"
@@ -432,10 +463,14 @@ def _enumerate_gemm_candidates(
                         ) * b_elem
                         dram_ab_bytes = max(a_bytes + b_bytes, naive_ab_reads * (1.0 - est_l2_reuse))
 
-                        # Little's Law in-flight latency hiding per SM
+                        # Little's Law in-flight latency hiding per SM (hoisted exact formula)
                         inflight_b_per_sm = float(resident_ctas) * float(bm * bk + bk * bn) * b_elem * float(max(1, stages - 1))
-                        hiding = compute_littles_law_hiding(inflight_b_per_sm, dev, memory_tier="hbm")
-                        bw_eff = bw * max(0.35, float(hiding["hiding_ratio"]))
+                        raw_hiding_ratio = inflight_b_per_sm / req_inflight_b_per_sm
+                        hiding_ratio_r = round(min(1.0, raw_hiding_ratio), 3)
+                        hiding_meets = bool(
+                            raw_hiding_ratio >= 1.0 or math.isclose(inflight_b_per_sm, req_inflight_b_per_sm, rel_tol=1e-12, abs_tol=0.0)
+                        )
+                        bw_eff = bw * max(0.35, hiding_ratio_r)
 
                         # Prior microarch efficiency factors strictly <= 1.0 (NEVER > 1.0 peak! Fixes P1-08!)
                         mma_issue_eff = 1.0
@@ -583,9 +618,9 @@ def _enumerate_gemm_candidates(
                                 "occupancy_pct": round(eff_occ_pct, 1),
                                 "occupancy_limiter": occ_limiter,
                                 "next_reg_cliff_down": occ["next_reg_cliff_down"] if occ_limiter == "registers" else None,
-                                "littles_law_hiding_ratio": hiding["hiding_ratio"],
-                                "meets_estimated_inflight_requirement": hiding["meets_estimated_inflight_requirement"],
-                                "latency_hidden": hiding["latency_hidden"],
+                                "littles_law_hiding_ratio": hiding_ratio_r,
+                                "meets_estimated_inflight_requirement": hiding_meets,
+                                "latency_hidden": None,
                                 "est_l2_reuse_ratio": round(est_l2_reuse, 3),
                                 "split_k_workspace_mib": round(ws_alloc_b / (1024.0**2), 3),
                                 "workspace_io_mib": round(ws_io_b / (1024.0**2), 3),
@@ -628,8 +663,61 @@ def solve_gemm_schedule(
     b_i = _require_pos_int(batch, "batch")
     top_k_i = _require_pos_int(top_k, "top_k")
     max_regs_i = _require_pos_int(max_regs_per_thread, "max_regs_per_thread")
-
     dev = device or GPU_PRESETS["rtx5090_measured"]
+    ep_tuple = tuple(str(op) for op in epilogue_ops if str(op).strip())
+    dtype_key = None if dtype is None else str(dtype)
+    try:
+        cached = _solve_gemm_schedule_cached(
+            m_i, n_i, k_i, b_i, dtype_key, dev, ep_tuple, top_k_i,
+            bool(allow_split_k), bool(allow_stream_k), bool(allow_warp_spec),
+            str(target_name), max_regs_i,
+        )
+        return copy.deepcopy(cached)
+    except TypeError:
+        return _solve_gemm_schedule_impl(
+            m_i, n_i, k_i, b_i, dtype, dev, ep_tuple, top_k_i,
+            bool(allow_split_k), bool(allow_stream_k), bool(allow_warp_spec),
+            str(target_name), max_regs_i,
+        )
+
+
+@lru_cache(maxsize=256)
+def _solve_gemm_schedule_cached(
+    m_i: int,
+    n_i: int,
+    k_i: int,
+    b_i: int,
+    dtype_str: str | None,
+    dev: GPU,
+    ep_tuple: tuple[str, ...],
+    top_k_i: int,
+    allow_split_k: bool,
+    allow_stream_k: bool,
+    allow_warp_spec: bool,
+    target_name: str,
+    max_regs_i: int,
+) -> dict[str, Any]:
+    return _solve_gemm_schedule_impl(
+        m_i, n_i, k_i, b_i, dtype_str, dev, ep_tuple, top_k_i,
+        allow_split_k, allow_stream_k, allow_warp_spec, target_name, max_regs_i,
+    )
+
+
+def _solve_gemm_schedule_impl(
+    m_i: int,
+    n_i: int,
+    k_i: int,
+    b_i: int,
+    dtype: Any,
+    dev: GPU,
+    ep_list: Sequence[str],
+    top_k_i: int,
+    allow_split_k: bool,
+    allow_stream_k: bool,
+    allow_warp_spec: bool,
+    target_name: str,
+    max_regs_i: int,
+) -> dict[str, Any]:
     cap = get_arch_capability(dev)
     dk = _dtype_key(dtype)
     b_elem = float(dtype_bytes(dk))
@@ -654,7 +742,6 @@ def solve_gemm_schedule(
     ref_n_tail = float(n_i) / float(ref_tiles_n * base_bn_ref)
 
     # Local epilogue candidate opportunity (counted assuming 1 fused downstream pointwise kernel eliminated)
-    ep_list = [str(op) for op in epilogue_ops if str(op).strip()]
     ep_extra_hbm_saved_bytes = (2.0 * c_bytes) if ep_list else 0.0
     ep_extra_launches_saved = 1 if ep_list else 0
     ep_saved_us = (ep_extra_hbm_saved_bytes / bw + float(ep_extra_launches_saved) * tau_g_s) * 1e6
@@ -725,7 +812,7 @@ def solve_gemm_schedule(
             )
 
     # Strict Numerical & Accumulation Precision Contract (Fixes P0-09 & P1-12!)
-    from .ptx_verify import infer_fp_error_bound
+    from ._fp_bounds import infer_fp_error_bound
 
     fp_dt = dk if dk in ("fp32", "bf16", "fp16", "fp8") else "bf16"
     fp32_accum_bound = infer_fp_error_bound("gemm", dtype=fp_dt, accum_dtype="fp32", reduction_len=k_i)

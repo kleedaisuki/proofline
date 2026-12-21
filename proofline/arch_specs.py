@@ -26,17 +26,13 @@ hardware-derived formulas (`DERIVED`) from estimates (`ESTIMATED`) and unsupport
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from .devices import GPU, _dtype_key
-
-
-def _require_pos_int(val: Any, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {val!r}")
-    return int(val)
+from ._utils import require_pos_int as _require_pos_int
 
 
 def _require_nonneg_finite(val: Any, name: str) -> float:
@@ -124,7 +120,7 @@ class ArchCapability:
     est_dram_latency_ns: float
     est_l2_latency_ns: float
     fp16_accum_peak_mult: float
-    mma_atoms: Mapping[str, tuple[str, int, int, int]]
+    mma_atoms: Mapping[str, tuple[str, int, int, int]] = field(hash=False)
 
     @property
     def has_l2_persistent_pinning(self) -> bool:
@@ -314,261 +310,196 @@ _MMA_APPLE: Mapping[str, tuple[str, int, int, int]] = MappingProxyType(
 _MMA_EMPTY: Mapping[str, tuple[str, int, int, int]] = MappingProxyType({})
 
 
-def _effective_smem_kb(device: GPU, physical_default_kb: float) -> float:
-    """Resolve effective per-SM SMEM cap: ONLY missing (`None`) uses arch default; invalid values raise."""
-    raw = getattr(device, "smem_per_sm_kb", None)
+def _effective_smem_kb_raw(raw: Any, physical_default_kb: float) -> float:
     if raw is None:
         return physical_default_kb
     val = _require_pos_finite(raw, "smem_per_sm_kb")
     return min(val, physical_default_kb)
 
 
-def get_arch_capability(device: GPU) -> ArchCapability:
-    """Resolve explicit microarchitectural and ISA capability table for `device`."""
-    arch = str(getattr(device, "arch", "generic")).lower().strip()
-    vendor = str(getattr(device, "vendor", "unknown")).lower().strip()
-    cluster_ok = int(getattr(device, "cluster_max_sms", 1) or 1) > 1
+def _effective_smem_kb(device: GPU, physical_default_kb: float) -> float:
+    """Resolve effective per-SM SMEM cap: ONLY missing (`None`) uses arch default; invalid values raise."""
+    return _effective_smem_kb_raw(getattr(device, "smem_per_sm_kb", None), physical_default_kb)
 
+
+_CAP_DEFAULTS: dict[str, Any] = dict(
+    warp_size=32, max_warps_per_sm=32, max_ctas_per_sm=16, max_threads_per_cta=1024,
+    smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=0,
+    smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
+    max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
+    reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
+    sm_subpartitions=4, has_cp_async=False, has_async_copy=False, has_tma=False,
+    has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
+    has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=False,
+    requires_arch_suffix=None, occupancy_model_supported=False,
+    est_dram_latency_ns=300.0, est_l2_latency_ns=90.0, fp16_accum_peak_mult=1.0,
+    mma_atoms=_MMA_EMPTY,
+)
+_NV_AMP_BASE: dict[str, Any] = dict(
+    smem_reserved_per_cta_bytes=1024, has_cp_async=True, has_async_copy=True,
+    has_l2_persisting_policy=True, occupancy_model_supported=True,
+)
+_MMA_DAVINCI: Mapping[str, tuple[str, int, int, int]] = MappingProxyType({
+    "bf16": ("davinci_cube_16x16x16 (bf16)", 16, 16, 16),
+    "fp16": ("davinci_cube_16x16x16 (fp16)", 16, 16, 16),
+    "int8": ("davinci_cube_16x16x32 (int8)", 16, 16, 32),
+})
+
+
+def _make_cap(
+    arch: str,
+    vendor: str,
+    phys_smem_kb: float,
+    raw_smem: Any,
+    cta_smem_cap_kb: float | None = None,
+    **overrides: Any,
+) -> ArchCapability:
+    smem_sm = _effective_smem_kb_raw(raw_smem, phys_smem_kb)
+    cfg = {
+        **_CAP_DEFAULTS,
+        **overrides,
+        "arch": arch,
+        "vendor": vendor,
+        "physical_smem_per_sm_kb": phys_smem_kb,
+        "max_smem_per_cta_kb": min(smem_sm, cta_smem_cap_kb) if cta_smem_cap_kb is not None else smem_sm,
+    }
+    return ArchCapability(**cfg)
+
+
+@lru_cache(maxsize=256)
+def _get_arch_capability_cached(
+    arch: str,
+    vendor: str,
+    cluster_ok: bool,
+    raw_smem: Any,
+    tmem_val: Any,
+    mxu: int,
+) -> ArchCapability:
     # Guard against ALL explicit vendor/arch conflicts (Fixes R2/R3 P1-07: never silently overwrite explicit vendor!)
     nv_arches = ("sm75", "sm80", "sm86", "sm89", "sm90", "sm90a", "sm100", "sm100a", "sm103", "sm120", "sm120a", "sm120f")
     amd_arches = ("cdna3", "cdna4")
-    neutral_vendors = ("", "unknown", "generic")
-    if arch in nv_arches and vendor not in (*neutral_vendors, "nvidia"):
+    neutral = ("", "unknown", "generic")
+    if arch in nv_arches and vendor not in (*neutral, "nvidia"):
         raise ValueError(f"Conflicting device vendor={vendor!r} and NVIDIA arch={arch!r}")
-    if arch in amd_arches and vendor not in (*neutral_vendors, "amd"):
+    if arch in amd_arches and vendor not in (*neutral, "amd"):
         raise ValueError(f"Conflicting device vendor={vendor!r} and AMD arch={arch!r}")
-    if arch.startswith("apple_") and vendor not in (*neutral_vendors, "apple"):
+    if arch.startswith("apple_") and vendor not in (*neutral, "apple"):
         raise ValueError(f"Conflicting device vendor={vendor!r} and Apple arch={arch!r}")
-    if ("ascend" in arch or "davinci" in arch) and vendor not in (*neutral_vendors, "huawei", "ascend"):
+    if ("ascend" in arch or "davinci" in arch) and vendor not in (*neutral, "huawei", "ascend"):
         raise ValueError(f"Conflicting device vendor={vendor!r} and Huawei/Ascend arch={arch!r}")
-    if (arch.startswith("tpu") or int(getattr(device, "mxu_dim", 0) or 0) > 0) and vendor not in (*neutral_vendors, "google", "tpu"):
+    if (arch.startswith("tpu") or mxu > 0) and vendor not in (*neutral, "google", "tpu"):
         raise ValueError(f"Conflicting device vendor={vendor!r} and TPU arch/mxu={arch!r}")
-    if (arch.startswith("x86") or arch.startswith("cpu")) and vendor not in (*neutral_vendors, "amd_cpu", "intel", "cpu", "x86"):
+    if (arch.startswith("x86") or arch.startswith("cpu")) and vendor not in (*neutral, "amd_cpu", "intel", "cpu", "x86"):
         raise ValueError(f"Conflicting device vendor={vendor!r} and CPU arch={arch!r}")
 
     if arch == "sm75":
-        smem_sm = _effective_smem_kb(device, 64.0)
-        return ArchCapability(
-            arch="sm75", vendor="nvidia", warp_size=32, max_warps_per_sm=32, max_ctas_per_sm=16,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=64.0, max_smem_per_cta_kb=min(smem_sm, 64.0),
-            smem_alloc_granularity_bytes=256, smem_reserved_per_cta_bytes=0,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
-            max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
-            reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
-            sm_subpartitions=4, has_cp_async=False, has_async_copy=False, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=False,
-            requires_arch_suffix=None, occupancy_model_supported=True,
+        return _make_cap(
+            "sm75", "nvidia", 64.0, raw_smem, 64.0,
+            smem_alloc_granularity_bytes=256, occupancy_model_supported=True,
             est_dram_latency_ns=340.0, est_l2_latency_ns=110.0, fp16_accum_peak_mult=2.0, mma_atoms=_MMA_SM75,
         )
     if arch == "sm80":
-        smem_sm = _effective_smem_kb(device, 164.0)
-        return ArchCapability(
-            arch="sm80", vendor="nvidia", warp_size=32, max_warps_per_sm=64, max_ctas_per_sm=32,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=164.0, max_smem_per_cta_kb=min(smem_sm, 163.0),
-            smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=1024,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
-            max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
-            reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
-            sm_subpartitions=4, has_cp_async=True, has_async_copy=True, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=True,
-            requires_arch_suffix=None, occupancy_model_supported=True,
-            est_dram_latency_ns=310.0, est_l2_latency_ns=95.0, fp16_accum_peak_mult=1.0, mma_atoms=_MMA_SM80,
+        return _make_cap(
+            "sm80", "nvidia", 164.0, raw_smem, 163.0, **_NV_AMP_BASE,
+            max_warps_per_sm=64, max_ctas_per_sm=32,
+            est_dram_latency_ns=310.0, est_l2_latency_ns=95.0, mma_atoms=_MMA_SM80,
         )
     if arch == "sm86":
-        smem_sm = _effective_smem_kb(device, 100.0)
-        return ArchCapability(
-            arch="sm86", vendor="nvidia", warp_size=32, max_warps_per_sm=48, max_ctas_per_sm=16,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=100.0, max_smem_per_cta_kb=min(smem_sm, 99.0),
-            smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=1024,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
-            max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
-            reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
-            sm_subpartitions=4, has_cp_async=True, has_async_copy=True, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=True,
-            requires_arch_suffix=None, occupancy_model_supported=True,
-            est_dram_latency_ns=285.0, est_l2_latency_ns=90.0, fp16_accum_peak_mult=2.0, mma_atoms=_MMA_SM86,
+        return _make_cap(
+            "sm86", "nvidia", 100.0, raw_smem, 99.0, **_NV_AMP_BASE,
+            max_warps_per_sm=48, est_dram_latency_ns=285.0, est_l2_latency_ns=90.0,
+            fp16_accum_peak_mult=2.0, mma_atoms=_MMA_SM86,
         )
     if arch == "sm89":
-        # CC 8.9 (Ada Lovelace: RTX 4090 / L4 / L40S): 48 warps/SM, 24 CTAs/SM, 100 KiB/SM (99 KiB opt-in/CTA)
-        smem_sm = _effective_smem_kb(device, 100.0)
-        return ArchCapability(
-            arch="sm89", vendor="nvidia", warp_size=32, max_warps_per_sm=48, max_ctas_per_sm=24,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=100.0, max_smem_per_cta_kb=min(smem_sm, 99.0),
-            smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=1024,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
-            max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
-            reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
-            sm_subpartitions=4, has_cp_async=True, has_async_copy=True, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=True,
-            requires_arch_suffix=None, occupancy_model_supported=True,
-            est_dram_latency_ns=280.0, est_l2_latency_ns=90.0, fp16_accum_peak_mult=2.0, mma_atoms=_MMA_SM89,
+        return _make_cap(
+            "sm89", "nvidia", 100.0, raw_smem, 99.0, **_NV_AMP_BASE,
+            max_warps_per_sm=48, max_ctas_per_sm=24, est_dram_latency_ns=280.0, est_l2_latency_ns=90.0,
+            fp16_accum_peak_mult=2.0, mma_atoms=_MMA_SM89,
         )
     if arch in ("sm90", "sm90a"):
-        smem_sm = _effective_smem_kb(device, 228.0)
-        return ArchCapability(
-            arch="sm90", vendor="nvidia", warp_size=32, max_warps_per_sm=64, max_ctas_per_sm=32,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=228.0, max_smem_per_cta_kb=min(smem_sm, 227.0),
-            smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=1024,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
-            max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
-            reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
-            sm_subpartitions=4, has_cp_async=True, has_async_copy=True, has_tma=True,
-            has_wgmma=True, has_tcgen05=False, has_tmem=False, has_setmaxnreg=True,
-            has_cluster_dsm=cluster_ok, has_cluster_dsm_isa=True, has_l2_persisting_policy=True,
-            requires_arch_suffix="sm_90a", occupancy_model_supported=True,
-            est_dram_latency_ns=260.0, est_l2_latency_ns=85.0, fp16_accum_peak_mult=1.0, mma_atoms=_MMA_SM90,
+        return _make_cap(
+            "sm90", "nvidia", 228.0, raw_smem, 227.0, **_NV_AMP_BASE,
+            max_warps_per_sm=64, max_ctas_per_sm=32, has_tma=True, has_wgmma=True, has_setmaxnreg=True,
+            has_cluster_dsm=cluster_ok, has_cluster_dsm_isa=True, requires_arch_suffix="sm_90a",
+            est_dram_latency_ns=260.0, est_l2_latency_ns=85.0, mma_atoms=_MMA_SM90,
         )
     if arch in ("sm100", "sm100a", "sm103"):
-        smem_sm = _effective_smem_kb(device, 228.0)
-        tmem_val = getattr(device, "tmem_per_sm_kb", None)
         has_tmem_hw = True if tmem_val is None else (float(tmem_val) > 0.0)
-        return ArchCapability(
-            arch="sm100", vendor="nvidia", warp_size=32, max_warps_per_sm=64, max_ctas_per_sm=32,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=228.0, max_smem_per_cta_kb=min(smem_sm, 227.0),
-            smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=1024,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
-            max_vec_load_bytes=16, max_extended_vec_load_bytes=32,
-            reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
-            sm_subpartitions=4, has_cp_async=True, has_async_copy=True, has_tma=True,
-            has_wgmma=False, has_tcgen05=True, has_tmem=has_tmem_hw, has_setmaxnreg=True,
-            has_cluster_dsm=cluster_ok, has_cluster_dsm_isa=True, has_l2_persisting_policy=True,
-            requires_arch_suffix="sm_100a", occupancy_model_supported=True,
-            est_dram_latency_ns=245.0, est_l2_latency_ns=80.0, fp16_accum_peak_mult=1.0, mma_atoms=_MMA_SM100,
+        return _make_cap(
+            "sm100", "nvidia", 228.0, raw_smem, 227.0, **_NV_AMP_BASE,
+            max_warps_per_sm=64, max_ctas_per_sm=32, max_extended_vec_load_bytes=32,
+            has_tma=True, has_tcgen05=True, has_tmem=has_tmem_hw, has_setmaxnreg=True,
+            has_cluster_dsm=cluster_ok, has_cluster_dsm_isa=True, requires_arch_suffix="sm_100a",
+            est_dram_latency_ns=245.0, est_l2_latency_ns=80.0, mma_atoms=_MMA_SM100,
         )
     if arch in ("sm120", "sm120a", "sm120f"):
-        # GeForce / Workstation Blackwell (CC 12.0, NVIDIA Compute Capabilities Table):
-        # 100 KiB SMEM/SM (99 KiB opt-in/CTA), 48 warps/SM, 24 CTAs/SM, TMA + Cluster DSM + mma.sync
-        # (including block-scaled FP8/NVFP4), NO wgmma, NO tcgen05, NO TMEM.
-        # PTX ISA exposes `setmaxnreg` on arch-accelerated `sm_120a`/`sm_120f` only.
-        smem_sm = _effective_smem_kb(device, 100.0)
-        return ArchCapability(
-            arch="sm120", vendor="nvidia", warp_size=32, max_warps_per_sm=48, max_ctas_per_sm=24,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=100.0, max_smem_per_cta_kb=min(smem_sm, 99.0),
-            smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=1024,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
-            max_vec_load_bytes=16, max_extended_vec_load_bytes=32,
-            reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
-            sm_subpartitions=4, has_cp_async=True, has_async_copy=True, has_tma=True,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False,
-            has_setmaxnreg=(arch in ("sm120a", "sm120f")),
-            has_cluster_dsm=cluster_ok, has_cluster_dsm_isa=True, has_l2_persisting_policy=True,
-            requires_arch_suffix="sm_120a" if arch in ("sm120a", "sm120f") else None,
-            occupancy_model_supported=True,
+        is_ext = arch in ("sm120a", "sm120f")
+        return _make_cap(
+            "sm120", "nvidia", 100.0, raw_smem, 99.0, **_NV_AMP_BASE,
+            max_warps_per_sm=48, max_ctas_per_sm=24, max_extended_vec_load_bytes=32,
+            has_tma=True, has_setmaxnreg=is_ext, has_cluster_dsm=cluster_ok, has_cluster_dsm_isa=True,
+            requires_arch_suffix="sm_120a" if is_ext else None,
             est_dram_latency_ns=240.0, est_l2_latency_ns=75.0, fp16_accum_peak_mult=2.0, mma_atoms=_MMA_SM120,
         )
     if arch in ("cdna3", "cdna4"):
         phys_lds = 64.0 if arch == "cdna3" else 160.0
-        smem_sm = _effective_smem_kb(device, phys_lds)
-        return ArchCapability(
-            arch=arch, vendor="amd", warp_size=64, max_warps_per_sm=32, max_ctas_per_sm=16,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=phys_lds, max_smem_per_cta_kb=min(smem_sm, phys_lds),
-            smem_alloc_granularity_bytes=256, smem_reserved_per_cta_bytes=0,
-            smem_banks=64 if arch == "cdna4" else 32, smem_bank_width_bytes=4,
-            sector_bytes=64, cacheline_bytes=128, max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
-            reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=256, max_regs_per_cta_hw=65536,
-            sm_subpartitions=4, has_cp_async=False, has_async_copy=True, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=False,
-            requires_arch_suffix=None, occupancy_model_supported=True,
-            est_dram_latency_ns=280.0, est_l2_latency_ns=95.0, fp16_accum_peak_mult=1.0,
+        return _make_cap(
+            arch, "amd", phys_lds, raw_smem, phys_lds,
+            warp_size=64, smem_alloc_granularity_bytes=256, smem_banks=64 if arch == "cdna4" else 32,
+            sector_bytes=64, max_regs_per_thread_hw=256, has_async_copy=True, occupancy_model_supported=True,
+            est_dram_latency_ns=280.0, est_l2_latency_ns=95.0,
             mma_atoms=_MMA_CDNA4 if arch == "cdna4" else _MMA_CDNA3,
         )
     if vendor == "apple" or arch.startswith("apple_"):
-        smem_sm = _effective_smem_kb(device, 32.0)
-        return ArchCapability(
-            arch=arch, vendor="apple", warp_size=32, max_warps_per_sm=32, max_ctas_per_sm=16,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=32.0, max_smem_per_cta_kb=min(smem_sm, 32.0),
-            smem_alloc_granularity_bytes=16, smem_reserved_per_cta_bytes=0,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=64, cacheline_bytes=128,
-            max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
+        return _make_cap(
+            arch, "apple", 32.0, raw_smem, 32.0,
+            smem_alloc_granularity_bytes=16, sector_bytes=64,
             reg_alloc_granularity_per_warp=128, max_regs_per_thread_hw=128, max_regs_per_cta_hw=32768,
-            sm_subpartitions=4, has_cp_async=False, has_async_copy=False, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=False,
-            requires_arch_suffix=None, occupancy_model_supported=False,
-            est_dram_latency_ns=160.0, est_l2_latency_ns=45.0, fp16_accum_peak_mult=1.0, mma_atoms=_MMA_APPLE,
+            est_dram_latency_ns=160.0, est_l2_latency_ns=45.0, mma_atoms=_MMA_APPLE,
         )
-    mxu = int(getattr(device, "mxu_dim", 0) or 0)
     if mxu > 0 or vendor in ("google", "tpu"):
         mxu_eff = max(128, mxu) if mxu > 0 else 128
-        smem_sm = _effective_smem_kb(device, 16384.0)
-        return ArchCapability(
-            arch=arch, vendor="google", warp_size=32, max_warps_per_sm=32, max_ctas_per_sm=8,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=16384.0, max_smem_per_cta_kb=smem_sm,
-            smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=0,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=128, cacheline_bytes=128,
-            max_vec_load_bytes=32, max_extended_vec_load_bytes=32,
-            reg_alloc_granularity_per_warp=128, max_regs_per_thread_hw=256, max_regs_per_cta_hw=65536,
-            sm_subpartitions=2, has_cp_async=False, has_async_copy=True, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=False,
-            requires_arch_suffix=None, occupancy_model_supported=False,
-            est_dram_latency_ns=220.0, est_l2_latency_ns=50.0, fp16_accum_peak_mult=1.0,
-            mma_atoms=MappingProxyType(
-                {
-                    "bf16": (f"tpu_mxu_{mxu_eff}x{mxu_eff} (systolic array)", mxu_eff, mxu_eff, mxu_eff),
-                    "fp8": (f"tpu_mxu_{mxu_eff}x{mxu_eff}_fp8 (systolic array)", mxu_eff, mxu_eff, mxu_eff),
-                }
-            ),
+        return _make_cap(
+            arch, "google", 16384.0, raw_smem,
+            max_ctas_per_sm=8, sector_bytes=128, max_vec_load_bytes=32, max_extended_vec_load_bytes=32,
+            reg_alloc_granularity_per_warp=128, max_regs_per_thread_hw=256, sm_subpartitions=2,
+            has_async_copy=True, est_dram_latency_ns=220.0, est_l2_latency_ns=50.0,
+            mma_atoms=MappingProxyType({
+                "bf16": (f"tpu_mxu_{mxu_eff}x{mxu_eff} (systolic array)", mxu_eff, mxu_eff, mxu_eff),
+                "fp8": (f"tpu_mxu_{mxu_eff}x{mxu_eff}_fp8 (systolic array)", mxu_eff, mxu_eff, mxu_eff),
+            }),
         )
     if vendor in ("huawei", "ascend") or "ascend" in arch or "davinci" in arch:
-        smem_sm = _effective_smem_kb(device, 256.0)
-        return ArchCapability(
-            arch=arch, vendor="huawei", warp_size=32, max_warps_per_sm=32, max_ctas_per_sm=8,
-            max_threads_per_cta=1024, physical_smem_per_sm_kb=256.0, max_smem_per_cta_kb=smem_sm,
-            smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=0,
-            smem_banks=32, smem_bank_width_bytes=4, sector_bytes=64, cacheline_bytes=128,
-            max_vec_load_bytes=32, max_extended_vec_load_bytes=32,
-            reg_alloc_granularity_per_warp=128, max_regs_per_thread_hw=256, max_regs_per_cta_hw=65536,
-            sm_subpartitions=1, has_cp_async=False, has_async_copy=True, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=False,
-            requires_arch_suffix=None, occupancy_model_supported=False,
-            est_dram_latency_ns=260.0, est_l2_latency_ns=70.0, fp16_accum_peak_mult=1.0,
-            mma_atoms=MappingProxyType(
-                {
-                    "bf16": ("davinci_cube_16x16x16 (bf16)", 16, 16, 16),
-                    "fp16": ("davinci_cube_16x16x16 (fp16)", 16, 16, 16),
-                    "int8": ("davinci_cube_16x16x32 (int8)", 16, 16, 32),
-                }
-            ),
+        return _make_cap(
+            arch, "huawei", 256.0, raw_smem,
+            max_ctas_per_sm=8, sector_bytes=64, max_vec_load_bytes=32, max_extended_vec_load_bytes=32,
+            reg_alloc_granularity_per_warp=128, max_regs_per_thread_hw=256, sm_subpartitions=1,
+            has_async_copy=True, est_dram_latency_ns=260.0, est_l2_latency_ns=70.0, mma_atoms=_MMA_DAVINCI,
         )
     if vendor in ("amd_cpu", "intel", "cpu", "x86") or arch.startswith("x86") or arch.startswith("cpu"):
-        smem_sm = _effective_smem_kb(device, 1024.0)
-        return ArchCapability(
-            arch=arch, vendor="cpu", warp_size=16, max_warps_per_sm=2, max_ctas_per_sm=2,
-            max_threads_per_cta=64, physical_smem_per_sm_kb=1024.0, max_smem_per_cta_kb=smem_sm,
-            smem_alloc_granularity_bytes=64, smem_reserved_per_cta_bytes=0,
-            smem_banks=1, smem_bank_width_bytes=64, sector_bytes=64, cacheline_bytes=64,
-            max_vec_load_bytes=64, max_extended_vec_load_bytes=64,
+        return _make_cap(
+            arch, "cpu", 1024.0, raw_smem,
+            warp_size=16, max_warps_per_sm=2, max_ctas_per_sm=2, max_threads_per_cta=64,
+            smem_alloc_granularity_bytes=64, smem_banks=1, smem_bank_width_bytes=64,
+            sector_bytes=64, cacheline_bytes=64, max_vec_load_bytes=64, max_extended_vec_load_bytes=64,
             reg_alloc_granularity_per_warp=32, max_regs_per_thread_hw=32, max_regs_per_cta_hw=64,
-            sm_subpartitions=1, has_cp_async=False, has_async_copy=False, has_tma=False,
-            has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-            has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=False,
-            requires_arch_suffix=None, occupancy_model_supported=False,
-            est_dram_latency_ns=90.0, est_l2_latency_ns=12.0, fp16_accum_peak_mult=1.0,
-            mma_atoms=_MMA_EMPTY,
+            sm_subpartitions=1, est_dram_latency_ns=90.0, est_l2_latency_ns=12.0,
         )
-    # Unknown / generic device: NEVER fabricate NVIDIA Ampere Tensor Cores or CUDA occupancy!
-    smem_sm = _effective_smem_kb(device, 64.0)
-    return ArchCapability(
-        arch=arch, vendor=vendor, warp_size=32, max_warps_per_sm=32, max_ctas_per_sm=8,
-        max_threads_per_cta=1024, physical_smem_per_sm_kb=64.0, max_smem_per_cta_kb=smem_sm,
-        smem_alloc_granularity_bytes=128, smem_reserved_per_cta_bytes=0,
-        smem_banks=32, smem_bank_width_bytes=4, sector_bytes=32, cacheline_bytes=128,
-        max_vec_load_bytes=16, max_extended_vec_load_bytes=16,
-        reg_alloc_granularity_per_warp=256, max_regs_per_thread_hw=255, max_regs_per_cta_hw=65536,
-        sm_subpartitions=1, has_cp_async=False, has_async_copy=False, has_tma=False,
-        has_wgmma=False, has_tcgen05=False, has_tmem=False, has_setmaxnreg=False,
-        has_cluster_dsm=False, has_cluster_dsm_isa=False, has_l2_persisting_policy=False,
-        requires_arch_suffix=None, occupancy_model_supported=False,
-        est_dram_latency_ns=300.0, est_l2_latency_ns=90.0, fp16_accum_peak_mult=1.0,
-        mma_atoms=_MMA_EMPTY,
-    )
+    return _make_cap(arch, vendor, 64.0, raw_smem, max_ctas_per_sm=8, sm_subpartitions=1)
+
+
+def get_arch_capability(device: GPU) -> ArchCapability:
+    """Resolve explicit microarchitectural and ISA capability table for `device` (cached)."""
+    arch = str(getattr(device, "arch", "generic")).lower().strip()
+    vendor = str(getattr(device, "vendor", "unknown")).lower().strip()
+    cluster_ok = int(getattr(device, "cluster_max_sms", 1) or 1) > 1
+    raw_smem = getattr(device, "smem_per_sm_kb", None)
+    if raw_smem is not None:
+        raw_smem = _require_pos_finite(raw_smem, "smem_per_sm_kb")
+    tmem_val = getattr(device, "tmem_per_sm_kb", None)
+    tmem_key = None if tmem_val is None else float(tmem_val)
+    mxu = int(getattr(device, "mxu_dim", 0) or 0)
+    return _get_arch_capability_cached(arch, vendor, cluster_ok, raw_smem, tmem_key, mxu)
 
 
 def allocated_regs_per_warp(raw_regs: int, cap: ArchCapability) -> int:
@@ -594,59 +525,19 @@ def quantize_regs_per_thread(raw_regs: int, cap: ArchCapability) -> int:
     return min(cap.max_regs_per_thread_hw, equiv_per_thread)
 
 
-def _ctas_by_regs_for_logical(
-    logical_regs: int,
-    warps_per_cta: int,
-    reg_file_words: int,
+@lru_cache(maxsize=8192)
+def _compute_sm_occupancy_cached(
+    r_in: int,
+    t_in: int,
+    user_smem_b: float,
     cap: ArchCapability,
-) -> int:
-    """Independent per-SM CTA limit from register file ONLY (without mixing in max_warps_per_sm)."""
-    if logical_regs <= 0 or logical_regs > cap.max_regs_per_thread_hw:
-        return 0
-    regs_per_warp = allocated_regs_per_warp(logical_regs, cap)
-    if regs_per_warp * warps_per_cta > cap.max_regs_per_cta_hw:
-        return 0
-    if cap.vendor in ("nvidia", "amd") and cap.sm_subpartitions > 1:
-        regs_per_subp = reg_file_words // cap.sm_subpartitions
-        max_warps_per_subp = regs_per_subp // max(1, regs_per_warp)
-        max_warps_by_regs = max_warps_per_subp * cap.sm_subpartitions
-        return max_warps_by_regs // warps_per_cta
-    return reg_file_words // max(1, regs_per_warp * warps_per_cta)
-
-
-def compute_sm_occupancy(
-    regs_per_thread: int,
-    threads_per_cta: int,
-    smem_bytes_per_cta: float,
-    device: GPU,
+    smem_sm_limit_kb: float,
+    reg_file_words: int,
 ) -> dict[str, Any]:
-    """Compute hardware-granularity SM occupancy and exact register-cliff headroom.
-
-    Enforces:
-      - Strict input validation (positive ints for regs/threads; finite non-negative SMEM bytes).
-      - Per-CTA thread ceiling (`max_threads_per_cta = 1024` on NVIDIA/AMD).
-      - Exact warp register allocation (`256 regs/warp` on NVIDIA, `255 -> 8192 regs/warp`)
-        and per-CTA register ceiling (`65536` regs/CTA).
-      - Per-CTA opt-in SMEM ceiling (`user_smem <= max_smem_per_cta_kb * 1024`) AND physical
-        SM allocation (`round_up(user_smem + reserved_per_cta, gran)`) against SM capacity.
-      - Independent resource caps + complete list of tied limiting resources.
-      - Exact register-cliff inversion verified against all other active limits.
-    """
-    r_in = _require_pos_int(regs_per_thread, "regs_per_thread")
-    t_in = _require_pos_int(threads_per_cta, "threads_per_cta")
-    user_smem_b = _require_nonneg_finite(smem_bytes_per_cta, "smem_bytes_per_cta")
-
-    cap = get_arch_capability(device)
-    warps_per_cta = int(math.ceil(t_in / float(cap.warp_size)))
+    warps_per_cta = (t_in + cap.warp_size - 1) // cap.warp_size
     smem_cta_limit_b = float(cap.max_smem_per_cta_kb) * 1024.0
-    smem_sm_limit_kb = _effective_smem_kb(device, cap.physical_smem_per_sm_kb)
     smem_sm_limit_b = smem_sm_limit_kb * 1024.0
-    regfile_kb = _require_pos_finite(getattr(device, "regfile_per_sm_kb", 256.0), "regfile_per_sm_kb")
-    if cap.vendor == "nvidia" and regfile_kb > 256.0:
-        raise ValueError(f"regfile_per_sm_kb ({regfile_kb}) exceeds NVIDIA {cap.arch} physical limit (256.0 KiB/SM)")
-    reg_file_words = int(regfile_kb * 1024.0 / 4.0)
 
-    # Physical SMEM allocation per CTA (user SMEM + architecture reserved SMEM, rounded to allocation granularity)
     gran_b = max(1, int(cap.smem_alloc_granularity_bytes))
     res_b = max(0, int(cap.smem_reserved_per_cta_bytes))
     user_smem_int = int(math.ceil(user_smem_b))
@@ -656,7 +547,6 @@ def compute_sm_occupancy(
         raw_alloc = user_smem_int + res_b
         allocated_smem_b = ((raw_alloc + gran_b - 1) // gran_b) * gran_b
 
-    # Non-CUDA / unsupported occupancy backends: never fabricate CUDA occupancy numbers!
     if not cap.occupancy_model_supported:
         smem_infeasible = bool(user_smem_b > smem_cta_limit_b or allocated_smem_b > smem_sm_limit_b)
         thread_infeasible = bool(t_in > cap.max_threads_per_cta)
@@ -694,7 +584,6 @@ def compute_sm_occupancy(
             "assumptions": [f"CUDA/CDNA SM occupancy model does not apply to vendor={cap.vendor!r}, arch={cap.arch!r}."],
         }
 
-    # Compute every resource dimension independently first
     thread_over = t_in > cap.max_threads_per_cta
     reg_hw_over = r_in > cap.max_regs_per_thread_hw
     smem_cta_over = user_smem_b > smem_cta_limit_b
@@ -714,11 +603,16 @@ def compute_sm_occupancy(
         alloc_regs_w: int | None = None
         max_ctas_by_regs = 0
     else:
-        alloc_regs_w = allocated_regs_per_warp(r_in, cap)
+        g_reg = cap.reg_alloc_granularity_per_warp
+        alloc_regs_w = ((r_in * cap.warp_size + g_reg - 1) // g_reg) * g_reg
         q_regs = min(cap.max_regs_per_thread_hw, alloc_regs_w // max(1, cap.warp_size))
-        max_ctas_by_regs = _ctas_by_regs_for_logical(r_in, warps_per_cta, reg_file_words, cap)
+        if alloc_regs_w * warps_per_cta > cap.max_regs_per_cta_hw:
+            max_ctas_by_regs = 0
+        elif cap.vendor in ("nvidia", "amd") and cap.sm_subpartitions > 1:
+            max_ctas_by_regs = ((reg_file_words // cap.sm_subpartitions) // max(1, alloc_regs_w)) * cap.sm_subpartitions // warps_per_cta
+        else:
+            max_ctas_by_regs = reg_file_words // max(1, alloc_regs_w * warps_per_cta)
 
-    # Assemble active finite resource caps (never falsely blaming SMEM when user_smem == 0!)
     active_caps: dict[str, int] = {
         "warps": max_ctas_by_warps,
         "registers": max_ctas_by_regs,
@@ -731,7 +625,6 @@ def compute_sm_occupancy(
     if thread_over or reg_hw_over or smem_cta_over:
         resident_ctas = 0
 
-    # Determine primary and tied limiting resources cleanly
     hard_limiters: list[str] = []
     if thread_over:
         hard_limiters.append("thread_hw_limit")
@@ -750,20 +643,29 @@ def compute_sm_occupancy(
     active_warps = resident_ctas * warps_per_cta
     occ_pct = min(100.0, 100.0 * float(active_warps) / float(max(1, cap.max_warps_per_sm)))
 
-    # Exact next_reg_cliff_down: highest logical r in [1, min(r_in - 1, max_regs_hw)] unlocking >= resident_ctas + 1
-    # ONLY if ALL non-register limits allow resident_ctas + 1!
+    # Exact O(1) closed-form next_reg_cliff_down (verified identical to descending scan)
     next_reg_cliff: int | None = None
-    non_reg_caps = [max_ctas_by_warps, max_ctas_by_hw]
-    if max_ctas_by_smem is not None:
-        non_reg_caps.append(max_ctas_by_smem)
-    other_cap = 0 if (thread_over or smem_cta_over) else min(non_reg_caps)
+    other_cap = 0 if (thread_over or smem_cta_over) else (
+        min(max_ctas_by_warps, max_ctas_by_hw) if max_ctas_by_smem is None else min(max_ctas_by_warps, max_ctas_by_hw, max_ctas_by_smem)
+    )
     target_ctas = resident_ctas + 1
     if other_cap >= target_ctas and max_ctas_by_regs == resident_ctas:
         upper_r = min(r_in - 1, cap.max_regs_per_thread_hw)
-        for cand_r in range(upper_r, 0, -1):
-            if _ctas_by_regs_for_logical(cand_r, warps_per_cta, reg_file_words, cap) >= target_ctas:
-                next_reg_cliff = cand_r
-                break
+        if upper_r >= 1 and target_ctas > 0:
+            max_w_cta = cap.max_regs_per_cta_hw // warps_per_cta
+            if cap.vendor in ("nvidia", "amd") and cap.sm_subpartitions > 1:
+                need_warps = target_ctas * warps_per_cta
+                need_per_subp = (need_warps + cap.sm_subpartitions - 1) // cap.sm_subpartitions
+                max_w_sm = (reg_file_words // cap.sm_subpartitions) // need_per_subp
+            else:
+                max_w_sm = reg_file_words // (target_ctas * warps_per_cta)
+            max_w = min(max_w_cta, max_w_sm)
+            g_reg = cap.reg_alloc_granularity_per_warp
+            best_alloc_w = (max_w // g_reg) * g_reg
+            if best_alloc_w > 0:
+                cand_r = min(upper_r, best_alloc_w // cap.warp_size)
+                if cand_r >= 1:
+                    next_reg_cliff = cand_r
 
     infeasible = resident_ctas <= 0
     infeasible_reason: str | None = None
@@ -822,6 +724,39 @@ def compute_sm_occupancy(
         "evidence": evidence,
         "assumptions": assumptions,
     }
+
+
+def _compute_sm_occupancy_ro(
+    regs_per_thread: int,
+    threads_per_cta: int,
+    smem_bytes_per_cta: float,
+    device: GPU,
+) -> dict[str, Any]:
+    """Read-only cached SM occupancy lookup for internal solver hot loops (do not mutate returned dict)."""
+    r_in = _require_pos_int(regs_per_thread, "regs_per_thread")
+    t_in = _require_pos_int(threads_per_cta, "threads_per_cta")
+    user_smem_b = _require_nonneg_finite(smem_bytes_per_cta, "smem_bytes_per_cta")
+    cap = get_arch_capability(device)
+    smem_sm_limit_kb = _effective_smem_kb(device, cap.physical_smem_per_sm_kb)
+    regfile_kb = _require_pos_finite(getattr(device, "regfile_per_sm_kb", 256.0), "regfile_per_sm_kb")
+    if cap.vendor == "nvidia" and regfile_kb > 256.0:
+        raise ValueError(f"regfile_per_sm_kb ({regfile_kb}) exceeds NVIDIA {cap.arch} physical limit (256.0 KiB/SM)")
+    reg_file_words = int(regfile_kb * 1024.0 / 4.0)
+    return _compute_sm_occupancy_cached(r_in, t_in, user_smem_b, cap, smem_sm_limit_kb, reg_file_words)
+
+
+def compute_sm_occupancy(
+    regs_per_thread: int,
+    threads_per_cta: int,
+    smem_bytes_per_cta: float,
+    device: GPU,
+) -> dict[str, Any]:
+    """Compute hardware-granularity SM occupancy and exact register-cliff headroom."""
+    res = _compute_sm_occupancy_ro(regs_per_thread, threads_per_cta, smem_bytes_per_cta, device)
+    out = dict(res)
+    out["limiting_resources"] = list(res["limiting_resources"])
+    out["assumptions"] = list(res["assumptions"])
+    return out
 
 
 def compute_littles_law_hiding(

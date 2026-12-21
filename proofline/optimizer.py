@@ -76,16 +76,7 @@ def _require_finite_nonneg(val: Any, name: str) -> float:
     return f
 
 
-def _opt_finite_nonneg(val: Any) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    try:
-        f = float(val)
-    except OverflowError:
-        return None
-    if not math.isfinite(f) or f < 0.0:
-        return None
-    return f
+from ._utils import opt_finite_nonneg as _opt_finite_nonneg
 
 
 def _sanitize_json_tree(obj: Any) -> Any:

@@ -76,13 +76,6 @@ def _req_finite_nonneg(val: Any, name: str) -> float:
     return f
 
 
-def _req_finite_pos(val: Any, name: str) -> float:
-    f = _req_finite_nonneg(val, name)
-    if f <= 0.0:
-        raise ValueError(f"{name} must be > 0, got {val!r}")
-    return f
-
-
 def _req_exact_nonneg(val: Any, name: str) -> Fraction:
     """Validate finiteness/range via float64 while preserving exact `int`/`Fraction` precision and exact sign (kills R14 P1-01/P1-02 & R15 P2-02!)."""
     if isinstance(val, bool) or not isinstance(val, (int, float, Fraction)):
@@ -133,16 +126,7 @@ def _ceil_frac_int(fr: Fraction) -> int:
     return -((-fr.numerator) // fr.denominator) if fr > 0 else 0
 
 
-def _opt_finite_nonneg(val: Any) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    try:
-        f = float(val)
-    except OverflowError:
-        return None
-    if not math.isfinite(f) or f < 0.0:
-        return None
-    return f
+from ._utils import opt_finite_nonneg as _opt_finite_nonneg
 
 
 def _assert_all_finite_tree(obj: Any, path: str = "root") -> None:

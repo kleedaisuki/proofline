@@ -91,16 +91,7 @@ _VALID_FP32_STATUSES = frozenset(
 )
 
 
-def _sanitize_json(obj: Any) -> Any:
-    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {str(k): _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    return str(obj)
+from ._utils import sanitize_json as _sanitize_json
 
 
 def _require_bool(val: Any, name: str) -> bool:
@@ -5039,19 +5030,6 @@ def _extract_orig_snaps_for_history(
     return orig_snaps, seen_orig_ids, orig_mut_snaps, orig_t_objs
 
 
-def _estimate_live_storage_bytes(obj: Any) -> int:
-    """Estimate live unique storage + non-tensor payload bytes currently held by `obj` (kills R10 P1-06!)."""
-    st_bytes: dict[tuple[Any, ...], int] = {}
-    for t in _collect_all_reachable_tensors(obj):
-        st_k = _storage_identity_key(t)
-        if st_k is not None and st_k not in st_bytes:
-            try:
-                st_bytes[st_k] = int(t.untyped_storage().nbytes())
-            except Exception:
-                st_bytes[st_k] = int(t.numel()) * max(1, int(t.element_size()))
-    return sum(st_bytes.values()) + _estimate_non_tensor_bytes(obj)
-
-
 def _finalize_history_audit_entry(
     orig_snaps: list[tuple[int, dict[str, Any], Any]],
     seen_orig_ids: set[int],
@@ -5547,52 +5525,26 @@ def _input_mutated(
         ):
             return _ret_memo(True)
         return _ret_memo(not _tensors_bit_identical(before_snap["data"], after_obj.detach()))
+    def _rec_mut(bs: Any, av: Any, cri: bool = check_real_identity) -> bool:
+        return _input_mutated(
+            bs, av, seen_obj, seen_st, check_real_identity=cri, _is_root=False,
+            _seen_b_aid=seen_b_aid, _seen_b_st_aid=seen_b_st_aid, _seen_base=seen_base,
+            _seen_b_base=seen_b_base, _checked_st_hashes=checked_st_hashes,
+            _verified_clean_subtrees=verified_clean, _subtree_result_memo=sub_memo,
+        )
+
     if kind == "tuple":
         if type(after_obj) is not before_snap["cls"] or _static_namedtuple_fields(type(after_obj)) != before_snap["fields"]:
             return _ret_memo(True)
         if _static_len(after_obj) != len(before_snap["items"]):
             return _ret_memo(True)
-        if any(
-            _input_mutated(
-                bs,
-                av,
-                seen_obj,
-                seen_st,
-                check_real_identity=check_real_identity,
-                _is_root=False,
-                _seen_b_aid=seen_b_aid,
-                _seen_b_st_aid=seen_b_st_aid,
-                _seen_base=seen_base,
-                _seen_b_base=seen_b_base,
-                _checked_st_hashes=checked_st_hashes,
-                _verified_clean_subtrees=verified_clean,
-                _subtree_result_memo=sub_memo,
-            )
-            for bs, av in zip(before_snap["items"], _static_seq_iter(after_obj))
-        ):
+        if any(_rec_mut(bs, av) for bs, av in zip(before_snap["items"], _static_seq_iter(after_obj))):
             return _ret_memo(True)
         return _ret_memo(_check_sub_cattrs())
     if kind == "list":
         if type(after_obj) is not before_snap["cls"] or _static_len(after_obj) != len(before_snap["items"]):
             return _ret_memo(True)
-        if any(
-            _input_mutated(
-                bs,
-                av,
-                seen_obj,
-                seen_st,
-                check_real_identity=check_real_identity,
-                _is_root=False,
-                _seen_b_aid=seen_b_aid,
-                _seen_b_st_aid=seen_b_st_aid,
-                _seen_base=seen_base,
-                _seen_b_base=seen_b_base,
-                _checked_st_hashes=checked_st_hashes,
-                _verified_clean_subtrees=verified_clean,
-                _subtree_result_memo=sub_memo,
-            )
-            for bs, av in zip(before_snap["items"], _static_seq_iter(after_obj))
-        ):
+        if any(_rec_mut(bs, av) for bs, av in zip(before_snap["items"], _static_seq_iter(after_obj))):
             return _ret_memo(True)
         return _ret_memo(_check_sub_cattrs())
     if kind == "deque":
@@ -5602,24 +5554,7 @@ def _input_mutated(
             or _static_len(after_obj) != len(before_snap["items"])
         ):
             return _ret_memo(True)
-        if any(
-            _input_mutated(
-                bs,
-                av,
-                seen_obj,
-                seen_st,
-                check_real_identity=check_real_identity,
-                _is_root=False,
-                _seen_b_aid=seen_b_aid,
-                _seen_b_st_aid=seen_b_st_aid,
-                _seen_base=seen_base,
-                _seen_b_base=seen_b_base,
-                _checked_st_hashes=checked_st_hashes,
-                _verified_clean_subtrees=verified_clean,
-                _subtree_result_memo=sub_memo,
-            )
-            for bs, av in zip(before_snap["items"], _static_seq_iter(after_obj))
-        ):
+        if any(_rec_mut(bs, av) for bs, av in zip(before_snap["items"], _static_seq_iter(after_obj))):
             return _ret_memo(True)
         return _ret_memo(_check_sub_cattrs())
     if kind in ("set", "frozenset"):
@@ -5627,24 +5562,7 @@ def _input_mutated(
             return _ret_memo(True)
         after_elems = list(_static_seq_iter(after_obj))
         if check_real_identity:
-            if any(
-                _input_mutated(
-                    bs,
-                    av,
-                    seen_obj,
-                    seen_st,
-                    check_real_identity=True,
-                    _is_root=False,
-                    _seen_b_aid=seen_b_aid,
-                    _seen_b_st_aid=seen_b_st_aid,
-                    _seen_base=seen_base,
-                    _seen_b_base=seen_b_base,
-                    _checked_st_hashes=checked_st_hashes,
-                    _verified_clean_subtrees=verified_clean,
-                    _subtree_result_memo=sub_memo,
-                )
-                for bs, av in zip(before_snap["items"], after_elems)
-            ):
+            if any(_rec_mut(bs, av, True) for bs, av in zip(before_snap["items"], after_elems)):
                 return _ret_memo(True)
         else:
             b_tks = before_snap.get("typed_keys")
@@ -5652,24 +5570,7 @@ def _input_mutated(
                 if b_tks is None or set(b_tks) != {_typed_key(av) for av in after_elems}:
                     return _ret_memo(True)
             except Exception:
-                if any(
-                    _input_mutated(
-                        bs,
-                        av,
-                        seen_obj,
-                        seen_st,
-                        check_real_identity=False,
-                        _is_root=False,
-                        _seen_b_aid=seen_b_aid,
-                        _seen_b_st_aid=seen_b_st_aid,
-                        _seen_base=seen_base,
-                        _seen_b_base=seen_b_base,
-                        _checked_st_hashes=checked_st_hashes,
-                        _verified_clean_subtrees=verified_clean,
-                        _subtree_result_memo=sub_memo,
-                    )
-                    for bs, av in zip(before_snap["items"], after_elems)
-                ):
+                if any(_rec_mut(bs, av, False) for bs, av in zip(before_snap["items"], after_elems)):
                     return _ret_memo(True)
         return _ret_memo(_check_sub_cattrs())
     if kind == "dict":
@@ -5678,39 +5579,7 @@ def _input_mutated(
         if isinstance(after_obj, collections.defaultdict) and after_obj.default_factory != before_snap.get("default_factory"):
             return _ret_memo(True)
         after_items = list(_static_dict_items(after_obj))
-        if any(
-            _input_mutated(
-                bks,
-                ak,
-                seen_obj,
-                seen_st,
-                check_real_identity=check_real_identity,
-                _is_root=False,
-                _seen_b_aid=seen_b_aid,
-                _seen_b_st_aid=seen_b_st_aid,
-                _seen_base=seen_base,
-                _seen_b_base=seen_b_base,
-                _checked_st_hashes=checked_st_hashes,
-                _verified_clean_subtrees=verified_clean,
-                _subtree_result_memo=sub_memo,
-            )
-            or _input_mutated(
-                bvs,
-                av,
-                seen_obj,
-                seen_st,
-                check_real_identity=check_real_identity,
-                _is_root=False,
-                _seen_b_aid=seen_b_aid,
-                _seen_b_st_aid=seen_b_st_aid,
-                _seen_base=seen_base,
-                _seen_b_base=seen_b_base,
-                _checked_st_hashes=checked_st_hashes,
-                _verified_clean_subtrees=verified_clean,
-                _subtree_result_memo=sub_memo,
-            )
-            for (bks, bvs), (ak, av) in zip(before_snap["items"], after_items)
-        ):
+        if any(_rec_mut(bks, ak) or _rec_mut(bvs, av) for (bks, bvs), (ak, av) in zip(before_snap["items"], after_items)):
             return _ret_memo(True)
         return _ret_memo(_check_sub_cattrs())
     if type(after_obj) is not before_snap["cls"]:

@@ -101,29 +101,11 @@ def _finite_nonneg(val: Any, name: str) -> float:
     return fv
 
 
-def _opt_finite_nonneg(val: Any) -> float | None:
-    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    fv = float(val)
-    if not math.isfinite(fv) or fv < 0.0:
-        return None
-    return fv
+from ._utils import opt_finite_nonneg as _opt_finite_nonneg, strict_bool as _strict_bool, strict_int as _strict_int_shared
 
 
 def _strict_int(val: Any, name: str, *, min_val: int | None = None, max_val: int | None = None) -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"{name} must be an integer, got {val!r}")
-    if min_val is not None and val < min_val:
-        raise ValueError(f"{name} must be >= {min_val}, got {val}")
-    if max_val is not None and val > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {val}")
-    return val
-
-
-def _strict_bool(val: Any, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{name} must be a boolean, got {val!r}")
-    return val
+    return _strict_int_shared(val, name, min_val=min_val, max_val=max_val, allow_integral=False)
 
 
 def _sanitize_json(obj: Any) -> Any:
@@ -846,30 +828,6 @@ def _hash_graph_iterative(
             stack.append(op)
 
 
-def _hash_user_class_recursive(
-    h: Any,
-    cls_obj: type,
-    seen_vals: set[int],
-    seen_codes: set[int],
-    depth: int = 0,
-) -> None:
-    _hash_graph_iterative(h, "CLS", cls_obj, seen_codes)
-
-
-def _hash_function_recursive(
-    h: Any,
-    fn: types.FunctionType,
-    seen_vals: set[int],
-    seen_codes: set[int],
-    depth: int = 0,
-) -> None:
-    _hash_graph_iterative(h, "FN", fn, seen_codes)
-
-
-def _hash_value_recursive(h: Any, val: Any, seen_vals: set[int], seen_codes: set[int], depth: int = 0) -> None:
-    _hash_graph_iterative(h, "VAL", val, seen_codes)
-
-
 _NN_INTERNAL_DICT_KEYS = frozenset(
     {
         "training",
@@ -916,6 +874,13 @@ def _compute_module_code_digest(model: nn.Module) -> str:
     mod_idx_map: dict[int, int] = {id(model): 0}
     param_alias_ids: dict[int, int] = {}
     buf_alias_ids: dict[int, int] = {}
+
+    def _hash_item(kind: str, obj: Any) -> None:
+        _hash_graph_iterative(
+            h, kind, obj, seen_codes, cls_ref_ids=cls_ref_ids, fn_ref_ids=fn_ref_ids,
+            val_ref_ids=val_ref_ids, mod_queue=mod_queue, mod_idx_map=mod_idx_map,
+            keepalive_refs=keepalive_refs,
+        )
 
     mq_idx = 0
     while mq_idx < len(mod_queue):
@@ -966,18 +931,7 @@ def _compute_module_code_digest(model: nn.Module) -> str:
                     h.update(f"SUB:{sub_k}:M{mod_idx_map[smid]}\n".encode("utf-8", errors="replace"))
                 else:
                     h.update(f"SUBV:{sub_k}:".encode("utf-8", errors="replace"))
-                    _hash_graph_iterative(
-                        h,
-                        "VAL",
-                        sub_m,
-                        seen_codes,
-                        cls_ref_ids=cls_ref_ids,
-                        fn_ref_ids=fn_ref_ids,
-                        val_ref_ids=val_ref_ids,
-                        mod_queue=mod_queue,
-                        mod_idx_map=mod_idx_map,
-                        keepalive_refs=keepalive_refs,
-                    )
+                    _hash_item("VAL", sub_m)
         mod_dict = getattr(mod, "__dict__", None)
         if isinstance(mod_dict, dict):
             # Authenticate runtime forward/backward hooks (order + callable digests, ignoring ephemeral handle IDs)
@@ -986,35 +940,13 @@ def _compute_module_code_digest(model: nn.Module) -> str:
                 if isinstance(hk_reg, dict) and hk_reg:
                     h.update(f"HK:{hk_name}:{len(hk_reg)}:".encode("utf-8"))
                     for hk_v in hk_reg.values():
-                        _hash_graph_iterative(
-                            h,
-                            "VAL",
-                            hk_v,
-                            seen_codes,
-                            cls_ref_ids=cls_ref_ids,
-                            fn_ref_ids=fn_ref_ids,
-                            val_ref_ids=val_ref_ids,
-                            mod_queue=mod_queue,
-                            mod_idx_map=mod_idx_map,
-                            keepalive_refs=keepalive_refs,
-                        )
+                        _hash_item("VAL", hk_v)
             for ak in sorted(mod_dict.keys()):
                 if ak in _NN_INTERNAL_DICT_KEYS:
                     continue
                 av = mod_dict[ak]
                 h.update(f"IA:{ak}:".encode("utf-8", errors="replace"))
-                _hash_graph_iterative(
-                    h,
-                    "VAL",
-                    av,
-                    seen_codes,
-                    cls_ref_ids=cls_ref_ids,
-                    fn_ref_ids=fn_ref_ids,
-                    val_ref_ids=val_ref_ids,
-                    mod_queue=mod_queue,
-                    mod_idx_map=mod_idx_map,
-                    keepalive_refs=keepalive_refs,
-                )
+                _hash_item("VAL", av)
         for base_s in cls.__mro__:
             if base_s is object or base_s is nn.Module:
                 continue
@@ -1034,18 +966,7 @@ def _compute_module_code_digest(model: nn.Module) -> str:
                         h.update(f"IS:{base_s.__qualname__}.{sname_m}:UNSET\x02".encode("utf-8", errors="replace"))
                         continue
                     h.update(f"IS:{base_s.__qualname__}.{sname_m}:".encode("utf-8", errors="replace"))
-                    _hash_graph_iterative(
-                        h,
-                        "VAL",
-                        sv_m,
-                        seen_codes,
-                        cls_ref_ids=cls_ref_ids,
-                        fn_ref_ids=fn_ref_ids,
-                        val_ref_ids=val_ref_ids,
-                        mod_queue=mod_queue,
-                        mod_idx_map=mod_idx_map,
-                        keepalive_refs=keepalive_refs,
-                    )
+                    _hash_item("VAL", sv_m)
         for base in cls.__mro__:
             if base is object or base is nn.Module:
                 continue
@@ -1063,32 +984,10 @@ def _compute_module_code_digest(model: nn.Module) -> str:
                 raw = v.__func__ if isinstance(v, (classmethod, staticmethod)) else v
                 if isinstance(raw, types.FunctionType):
                     h.update(f"F:{desc_k2}:{k}:".encode("utf-8"))
-                    _hash_graph_iterative(
-                        h,
-                        "FN",
-                        raw,
-                        seen_codes,
-                        cls_ref_ids=cls_ref_ids,
-                        fn_ref_ids=fn_ref_ids,
-                        val_ref_ids=val_ref_ids,
-                        mod_queue=mod_queue,
-                        mod_idx_map=mod_idx_map,
-                        keepalive_refs=keepalive_refs,
-                    )
+                    _hash_item("FN", raw)
                 else:
                     h.update(f"A:{k}:".encode("utf-8", errors="replace"))
-                    _hash_graph_iterative(
-                        h,
-                        "VAL",
-                        v,
-                        seen_codes,
-                        cls_ref_ids=cls_ref_ids,
-                        fn_ref_ids=fn_ref_ids,
-                        val_ref_ids=val_ref_ids,
-                        mod_queue=mod_queue,
-                        mod_idx_map=mod_idx_map,
-                        keepalive_refs=keepalive_refs,
-                    )
+                    _hash_item("VAL", v)
     return h.hexdigest()[:24]
 
 
@@ -3109,22 +3008,35 @@ def prune_and_rank_candidates(
                 if b_tags.issubset(norm_tags) and (b_dt is None or b_dt == norm_prune_dt):
                     bl_reason = f"{r_s} (tag={','.join(sorted(b_tags))})"
                     break
+        def _add_pruned(
+            reason: str,
+            detail: str,
+            *,
+            kind: str | None = None,
+            feasible: bool = False,
+            est_us: float | None = None,
+            cal_us: float | None = None,
+            sp_x: float | None = None,
+            mem_mb: float | None = None,
+            binding: str | None = None,
+        ) -> None:
+            rec: dict[str, Any] = {"id": cid}
+            if kind is not None:
+                rec["kind"] = kind
+            rec.update({
+                "pattern_sig": pat_sig, "tags": tags, "notes": notes, "feasible": feasible,
+                "prune_reason": reason, "prune_detail": detail,
+                "est_latency_us": round(est_us, 4) if est_us is not None else None,
+                "calibrated_latency_us": round(cal_us, 4) if cal_us is not None else None,
+                "est_speedup_vs_baseline_x": round(sp_x, 4) if sp_x is not None else None,
+                "est_mem_mb": round(mem_mb, 4) if mem_mb is not None else None,
+            })
+            if binding is not None:
+                rec["binding"] = binding
+            pruned_records.append(rec)
+
         if bl_reason is not None:
-            pruned_records.append(
-                {
-                    "id": cid,
-                    "pattern_sig": pat_sig,
-                    "tags": tags,
-                    "notes": notes,
-                    "feasible": False,
-                    "prune_reason": "PRUNED_BLACKLISTED_PATTERN",
-                    "prune_detail": f"Matches blacklisted failure pattern ({bl_reason})",
-                    "est_latency_us": None,
-                    "calibrated_latency_us": None,
-                    "est_speedup_vs_baseline_x": None,
-                    "est_mem_mb": None,
-                }
-            )
+            _add_pruned("PRUNED_BLACKLISTED_PATTERN", f"Matches blacklisted failure pattern ({bl_reason})")
             continue
 
         raw_cand_mem = raw_cand.get("memory_budget_mb")
@@ -3199,60 +3111,19 @@ def prune_and_rank_candidates(
                 except Exception as exc:
                     wl_mismatch_detail = f"Workload identity verification failed: {type(exc).__name__}: {exc}"
                 if wl_mismatch_detail is not None:
-                    pruned_records.append(
-                        {
-                            "id": cid,
-                            "pattern_sig": pat_sig,
-                            "tags": tags,
-                            "notes": notes,
-                            "feasible": False,
-                            "prune_reason": "PRUNED_WORKLOAD_MISMATCH",
-                            "prune_detail": wl_mismatch_detail,
-                            "est_latency_us": None,
-                            "calibrated_latency_us": None,
-                            "est_speedup_vs_baseline_x": None,
-                            "est_mem_mb": None,
-                        }
-                    )
+                    _add_pruned("PRUNED_WORKLOAD_MISMATCH", wl_mismatch_detail)
                     continue
             if is_unbound_mapping_baseline and (base_w is None or base_w == 0.0) and base_q is None:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_WORKLOAD_MISMATCH",
-                        "prune_detail": (
-                            "Baseline mapping lacks workload_identity (input_shape_digest) and positive W_GFLOP or Q_MB "
-                            "workload metrics; supply baseline workload_identity/W_GFLOP/Q_MB or set standalone_kernel=True"
-                        ),
-                        "est_latency_us": None,
-                        "calibrated_latency_us": None,
-                        "est_speedup_vs_baseline_x": None,
-                        "est_mem_mb": None,
-                    }
+                _add_pruned(
+                    "PRUNED_WORKLOAD_MISMATCH",
+                    "Baseline mapping lacks workload_identity (input_shape_digest) and positive W_GFLOP or Q_MB "
+                    "workload metrics; supply baseline workload_identity/W_GFLOP/Q_MB or set standalone_kernel=True",
                 )
                 continue
             try:
                 c_an = analyze(mod, c_inp, gpu_obj, dtype=dtype, eval_mode=eval_mode)
             except Exception as exc:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_TRACE_ERROR",
-                        "prune_detail": f"{type(exc).__name__}: {exc}",
-                        "est_latency_us": None,
-                        "calibrated_latency_us": None,
-                        "est_speedup_vs_baseline_x": None,
-                        "est_mem_mb": None,
-                    }
-                )
+                _add_pruned("PRUNED_TRACE_ERROR", f"{type(exc).__name__}: {exc}")
                 continue
             est_us = _extract_primary_est_us(c_an, eval_mode=eval_mode)
             est_mem = _extract_peak_mem_mb(c_an)
@@ -3305,78 +3176,30 @@ def prune_and_rank_candidates(
                             "supply baseline workload_identity or set standalone_kernel=True"
                         )
                 if mod_wl_err is not None:
-                    pruned_records.append(
-                        {
-                            "id": cid,
-                            "pattern_sig": pat_sig,
-                            "tags": tags,
-                            "notes": notes,
-                            "feasible": False,
-                            "prune_reason": "PRUNED_WORKLOAD_MISMATCH",
-                            "prune_detail": mod_wl_err,
-                            "est_latency_us": None,
-                            "calibrated_latency_us": None,
-                            "est_speedup_vs_baseline_x": None,
-                            "est_mem_mb": round(est_mem, 4) if est_mem is not None else None,
-                            "binding": c_bound,
-                        }
-                    )
+                    _add_pruned("PRUNED_WORKLOAD_MISMATCH", mod_wl_err, mem_mb=est_mem, binding=c_bound)
                     continue
             if est_us is None or est_us <= 0.0:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_UNKNOWN_LATENCY",
-                        "prune_detail": "Zero-GPU analysis did not produce a finite positive latency estimate",
-                        "est_latency_us": None,
-                        "calibrated_latency_us": None,
-                        "est_speedup_vs_baseline_x": None,
-                        "est_mem_mb": round(est_mem, 4) if est_mem is not None else None,
-                        "binding": c_bound,
-                    }
+                _add_pruned(
+                    "PRUNED_UNKNOWN_LATENCY",
+                    "Zero-GPU analysis did not produce a finite positive latency estimate",
+                    mem_mb=est_mem, binding=c_bound,
                 )
                 continue
             cal_us = online_calibrator.predict_us(est_us) if online_calibrator else est_us
             sp_x_raw = (base_cal_us / cal_us) if (base_cal_us is not None and base_cal_us > 0.0 and cal_us > 0.0) else None
             sp_x = sp_x_raw if (sp_x_raw is not None and math.isfinite(sp_x_raw)) else None
             if cand_mem_budget is not None and est_mem is None:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_UNKNOWN_MEMORY",
-                        "prune_detail": f"Unknown candidate memory footprint cannot verify budget={cand_mem_budget:.2f} MB",
-                        "est_latency_us": round(est_us, 4),
-                        "calibrated_latency_us": round(cal_us, 4),
-                        "est_speedup_vs_baseline_x": round(sp_x, 4) if sp_x is not None else None,
-                        "est_mem_mb": None,
-                        "binding": c_bound,
-                    }
+                _add_pruned(
+                    "PRUNED_UNKNOWN_MEMORY",
+                    f"Unknown candidate memory footprint cannot verify budget={cand_mem_budget:.2f} MB",
+                    est_us=est_us, cal_us=cal_us, sp_x=sp_x, binding=c_bound,
                 )
                 continue
             if cand_mem_budget is not None and est_mem is not None and est_mem > cand_mem_budget:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_EXCEEDS_MEMORY_BUDGET",
-                        "prune_detail": f"est_mem={est_mem:.2f} MB > budget={cand_mem_budget:.2f} MB",
-                        "est_latency_us": round(est_us, 4),
-                        "calibrated_latency_us": round(cal_us, 4),
-                        "est_speedup_vs_baseline_x": round(sp_x, 4) if sp_x is not None else None,
-                        "est_mem_mb": round(est_mem, 4),
-                        "binding": c_bound,
-                    }
+                _add_pruned(
+                    "PRUNED_EXCEEDS_MEMORY_BUDGET",
+                    f"est_mem={est_mem:.2f} MB > budget={cand_mem_budget:.2f} MB",
+                    est_us=est_us, cal_us=cal_us, sp_x=sp_x, mem_mb=est_mem, binding=c_bound,
                 )
                 continue
 
@@ -3409,43 +3232,19 @@ def prune_and_rank_candidates(
 
             if is_non_bottleneck_noop:
                 trimmed_desc = " and ".join(trimmed_parts) if trimmed_parts else "non-bottleneck work"
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": True,
-                        "prune_reason": "PRUNED_NON_BOTTLENECK_NO_GAIN",
-                        "prune_detail": (
-                            f"Baseline is {base_bound}-bound; candidate reduced {trimmed_desc} "
-                            f"without alleviating the active bottleneck (est speedup {sp_x:.3f}x)"
-                        ),
-                        "est_latency_us": round(est_us, 4),
-                        "calibrated_latency_us": round(cal_us, 4),
-                        "est_speedup_vs_baseline_x": round(sp_x, 4),
-                        "est_mem_mb": round(est_mem, 4) if est_mem is not None else None,
-                        "binding": c_bound,
-                    }
+                _add_pruned(
+                    "PRUNED_NON_BOTTLENECK_NO_GAIN",
+                    f"Baseline is {base_bound}-bound; candidate reduced {trimmed_desc} "
+                    f"without alleviating the active bottleneck (est speedup {sp_x:.3f}x)",
+                    feasible=True, est_us=est_us, cal_us=cal_us, sp_x=sp_x, mem_mb=est_mem, binding=c_bound,
                 )
                 continue
 
             if sp_x is not None and sp_x < min_sp:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": True,
-                        "prune_reason": "PRUNED_BELOW_MIN_SPEEDUP",
-                        "prune_detail": f"est speedup {sp_x:.3f}x < min_expected_speedup_x={min_sp:.3f}x",
-                        "est_latency_us": round(est_us, 4),
-                        "calibrated_latency_us": round(cal_us, 4),
-                        "est_speedup_vs_baseline_x": round(sp_x, 4),
-                        "est_mem_mb": round(est_mem, 4) if est_mem is not None else None,
-                        "binding": c_bound,
-                    }
+                _add_pruned(
+                    "PRUNED_BELOW_MIN_SPEEDUP",
+                    f"est speedup {sp_x:.3f}x < min_expected_speedup_x={min_sp:.3f}x",
+                    feasible=True, est_us=est_us, cal_us=cal_us, sp_x=sp_x, mem_mb=est_mem, binding=c_bound,
                 )
                 continue
 
@@ -3477,124 +3276,42 @@ def prune_and_rank_candidates(
             )
         else:
             # Low-level schedule / Triton config candidate
+            s_kind = str(raw_cand.get("kind") or "schedule")
             if not eval_mode:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "kind": str(raw_cand.get("kind") or "schedule"),
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_WORKLOAD_MISMATCH",
-                        "prune_detail": (
-                            "Forward-only schedule solvers (triton_config/gemm/attention/reduction/moe) do not model "
-                            "backward training latency and cannot be ranked against a training baseline (eval_mode=False); "
-                            "use eval_mode=True or a module candidate."
-                        ),
-                        "est_latency_us": None,
-                        "calibrated_latency_us": None,
-                        "est_speedup_vs_baseline_x": None,
-                        "est_mem_mb": None,
-                        "binding": "training_schedule_unsupported",
-                    }
+                _add_pruned(
+                    "PRUNED_WORKLOAD_MISMATCH",
+                    "Forward-only schedule solvers (triton_config/gemm/attention/reduction/moe) do not model "
+                    "backward training latency and cannot be ranked against a training baseline (eval_mode=False); "
+                    "use eval_mode=True or a module candidate.",
+                    kind=s_kind, binding="training_schedule_unsupported",
                 )
                 continue
             try:
                 sched_wl_err = _schedule_workload_signature_check(
-                    baseline,
-                    raw_cand,
-                    base_w_gflop=base_w,
-                    base_q_mb=base_q,
-                    base_ops=base_ops,
-                    dtype=dtype,
+                    baseline, raw_cand, base_w_gflop=base_w, base_q_mb=base_q, base_ops=base_ops, dtype=dtype,
                 )
             except (ValueError, TypeError) as exc:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "kind": str(raw_cand.get("kind") or "schedule"),
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_INVALID_SCHEDULE_SPEC",
-                        "prune_detail": str(exc),
-                        "est_latency_us": None,
-                        "calibrated_latency_us": None,
-                        "est_speedup_vs_baseline_x": None,
-                        "est_mem_mb": None,
-                        "binding": "invalid_schedule",
-                    }
-                )
+                _add_pruned("PRUNED_INVALID_SCHEDULE_SPEC", str(exc), kind=s_kind, binding="invalid_schedule")
                 continue
             if sched_wl_err is not None:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "kind": str(raw_cand.get("kind") or "schedule"),
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_WORKLOAD_MISMATCH",
-                        "prune_detail": sched_wl_err,
-                        "est_latency_us": None,
-                        "calibrated_latency_us": None,
-                        "est_speedup_vs_baseline_x": None,
-                        "est_mem_mb": None,
-                        "binding": "workload_mismatch",
-                    }
-                )
+                _add_pruned("PRUNED_WORKLOAD_MISMATCH", sched_wl_err, kind=s_kind, binding="workload_mismatch")
                 continue
             try:
                 s_eval = _evaluate_schedule_candidate(
-                    raw_cand,
-                    gpu_obj,
-                    dtype,
-                    max_regs_per_thread=max_regs_per_thread,
-                    memory_budget_mb=cand_mem_budget,
+                    raw_cand, gpu_obj, dtype, max_regs_per_thread=max_regs_per_thread, memory_budget_mb=cand_mem_budget,
                 )
             except (ValueError, TypeError) as exc:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "kind": str(raw_cand.get("kind") or "schedule"),
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": "PRUNED_INVALID_SCHEDULE_SPEC",
-                        "prune_detail": str(exc),
-                        "est_latency_us": None,
-                        "calibrated_latency_us": None,
-                        "est_speedup_vs_baseline_x": None,
-                        "est_mem_mb": None,
-                        "binding": "invalid_schedule",
-                    }
-                )
+                _add_pruned("PRUNED_INVALID_SCHEDULE_SPEC", str(exc), kind=s_kind, binding="invalid_schedule")
                 continue
             if not s_eval["feasible"]:
                 s_raw_est = _opt_finite_nonneg(s_eval.get("est_latency_us"))
                 s_cal = online_calibrator.predict_us(s_raw_est) if (online_calibrator and s_raw_est is not None and s_raw_est > 0.0) else s_raw_est
                 s_sp_raw = (base_cal_us / s_cal) if (base_cal_us is not None and base_cal_us > 0.0 and s_cal is not None and s_cal > 0.0) else None
                 s_sp = s_sp_raw if (s_sp_raw is not None and math.isfinite(s_sp_raw)) else None
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "kind": str(raw_cand.get("kind") or "schedule"),
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": False,
-                        "prune_reason": s_eval["prune_reason"],
-                        "prune_detail": s_eval["prune_detail"],
-                        "est_latency_us": round(s_raw_est, 4) if s_raw_est is not None else None,
-                        "calibrated_latency_us": round(s_cal, 4) if s_cal is not None else None,
-                        "est_speedup_vs_baseline_x": round(s_sp, 4) if s_sp is not None else None,
-                        "est_mem_mb": round(float(s_eval["est_mem_mb"]), 4) if s_eval.get("est_mem_mb") is not None else None,
-                        "binding": s_eval["binding"],
-                    }
+                s_eval_mem = float(s_eval["est_mem_mb"]) if s_eval.get("est_mem_mb") is not None else None
+                _add_pruned(
+                    s_eval["prune_reason"], s_eval["prune_detail"], kind=s_kind,
+                    est_us=s_raw_est, cal_us=s_cal, sp_x=s_sp, mem_mb=s_eval_mem, binding=s_eval["binding"],
                 )
                 continue
             est_us = float(s_eval["est_latency_us"])
@@ -3603,22 +3320,10 @@ def prune_and_rank_candidates(
             sp_x = sp_x_raw if (sp_x_raw is not None and math.isfinite(sp_x_raw)) else None
             s_mem = _opt_finite_nonneg(s_eval.get("est_mem_mb"))
             if sp_x is not None and sp_x < min_sp:
-                pruned_records.append(
-                    {
-                        "id": cid,
-                        "kind": str(raw_cand.get("kind") or "schedule"),
-                        "pattern_sig": pat_sig,
-                        "tags": tags,
-                        "notes": notes,
-                        "feasible": True,
-                        "prune_reason": "PRUNED_BELOW_MIN_SPEEDUP",
-                        "prune_detail": f"est speedup {sp_x:.3f}x < min_expected_speedup_x={min_sp:.3f}x",
-                        "est_latency_us": round(est_us, 4),
-                        "calibrated_latency_us": round(cal_us, 4),
-                        "est_speedup_vs_baseline_x": round(sp_x, 4),
-                        "est_mem_mb": round(s_mem, 4) if s_mem is not None else None,
-                        "binding": s_eval["binding"],
-                    }
+                _add_pruned(
+                    "PRUNED_BELOW_MIN_SPEEDUP",
+                    f"est speedup {sp_x:.3f}x < min_expected_speedup_x={min_sp:.3f}x",
+                    kind=s_kind, feasible=True, est_us=est_us, cal_us=cal_us, sp_x=sp_x, mem_mb=s_mem, binding=s_eval["binding"],
                 )
                 continue
             feasible_records.append(

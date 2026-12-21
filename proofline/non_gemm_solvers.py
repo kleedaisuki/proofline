@@ -32,13 +32,15 @@ Every returned report preserves strict per-claim provenance (`STATIC`, `DERIVED`
 
 from __future__ import annotations
 
+import copy
 import decimal
+from functools import lru_cache
 import json
 import math
 from typing import Any, Sequence
 
 from .arch_specs import (
-    compute_sm_occupancy,
+    _compute_sm_occupancy_ro as compute_sm_occupancy,
     get_arch_capability,
     recommend_async_pipeline_note,
 )
@@ -46,14 +48,7 @@ from .devices import GPU, GPU_PRESETS, _dtype_key, dtype_bytes, parse_device_spe
 from .layout_analyzer import analyze_smem_bank_conflicts, max_legal_vector_width
 
 
-def _ceil_div(n: int, d: int) -> int:
-    return (n + d - 1) // d
-
-
-def _require_pos_int(val: Any, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-        raise ValueError(f"{name} must be a positive integer, got {val!r}")
-    return int(val)
+from ._utils import ceil_div as _ceil_div, require_pos_int as _require_pos_int, resolve_gpu as _resolve_gpu_shared
 
 
 def _require_bool(val: Any, name: str) -> bool:
@@ -113,16 +108,7 @@ def _assert_finite_json(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resolve_gpu(device: GPU | str | None) -> GPU:
-    if device is None:
-        return GPU_PRESETS["rtx5090_measured"]
-    if isinstance(device, bool):
-        raise ValueError(f"device must be a GPU instance, preset string, or None, got {device!r}")
-    if isinstance(device, str):
-        dev, _ = parse_device_spec(device)
-        return dev
-    if isinstance(device, GPU):
-        return device
-    raise TypeError(f"device must be a GPU instance, preset string, or None, got {type(device).__name__}")
+    return _resolve_gpu_shared(device, default="rtx5090_measured", caller="device", type_error_on_other=True)
 
 
 def _validate_device_numbers(dev: GPU, dk: str) -> tuple[int, float, float, float, float, float, float]:
@@ -792,6 +778,43 @@ def solve_attention_schedule(
     b_kv = _safe_float(dtype_bytes(kv_dk), "b_kv")
     if b_q < 1.0 or b_kv < 1.0:
         raise ValueError(f"Sub-byte packed attention dtype ({dk}/{kv_dk}) requires explicit dequant kernel modeling.")
+    _validate_device_numbers(dev, dk)
+    try:
+        return copy.deepcopy(
+            _solve_attention_schedule_cached(
+                b_i, hq_i, ql_i, kvl_i, d_qk, d_v, hkv_i, mla_rank_i, mla_rope_i,
+                mla_contract, page_blk_i, causal_b, dk, kv_dk, dev, top_k_i, max_regs_i, tgt_str,
+            )
+        )
+    except TypeError:
+        return _solve_attention_schedule_impl(
+            b_i, hq_i, ql_i, kvl_i, d_qk, d_v, hkv_i, mla_rank_i, mla_rope_i,
+            mla_contract, page_blk_i, causal_b, dk, kv_dk, dev, top_k_i, max_regs_i, tgt_str,
+        )
+
+
+@lru_cache(maxsize=256)
+def _solve_attention_schedule_cached(
+    b_i: int, hq_i: int, ql_i: int, kvl_i: int, d_qk: int, d_v: int,
+    hkv_i: int, mla_rank_i: int | None, mla_rope_i: int, mla_contract: str | None,
+    page_blk_i: int | None, causal_b: bool, dk: str, kv_dk: str, dev: GPU,
+    top_k_i: int, max_regs_i: int, tgt_str: str,
+) -> dict[str, Any]:
+    return _solve_attention_schedule_impl(
+        b_i, hq_i, ql_i, kvl_i, d_qk, d_v, hkv_i, mla_rank_i, mla_rope_i,
+        mla_contract, page_blk_i, causal_b, dk, kv_dk, dev, top_k_i, max_regs_i, tgt_str,
+    )
+
+
+def _solve_attention_schedule_impl(
+    b_i: int, hq_i: int, ql_i: int, kvl_i: int, d_qk: int, d_v: int,
+    hkv_i: int, mla_rank_i: int | None, mla_rope_i: int, mla_contract: str | None,
+    page_blk_i: int | None, causal_b: bool, dk: str, kv_dk: str, dev: GPU,
+    top_k_i: int, max_regs_i: int, tgt_str: str,
+) -> dict[str, Any]:
+    cap = get_arch_capability(dev)
+    b_q = _safe_float(dtype_bytes(dk), "b_q")
+    b_kv = _safe_float(dtype_bytes(kv_dk), "b_kv")
     n_sm, f_tc, f_fp32, f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
 
     gqa_group = hq_i // hkv_i
@@ -1568,6 +1591,46 @@ def solve_moe_grouped_gemm_schedule(
     n_sm, f_tc, _f_fp32, _f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
 
     counts, routing_source = _build_routing_counts(e_num, t_tok, tk_e, routing_counts, skew_factor)
+    counts_t = tuple(counts)
+    skew_out = skew_factor if routing_counts is None else None
+    try:
+        return copy.deepcopy(
+            _solve_moe_grouped_gemm_schedule_cached(
+                e_num, t_tok, tk_e, h_dim, f_dim, counts_t, routing_source, skew_out,
+                gated_b, dk, w_dk, dev, top_k_i, max_regs_i, tgt_str,
+            )
+        )
+    except TypeError:
+        return _solve_moe_grouped_gemm_schedule_impl(
+            e_num, t_tok, tk_e, h_dim, f_dim, counts_t, routing_source, skew_out,
+            gated_b, dk, w_dk, dev, top_k_i, max_regs_i, tgt_str,
+        )
+
+
+@lru_cache(maxsize=256, typed=True)
+def _solve_moe_grouped_gemm_schedule_cached(
+    e_num: int, t_tok: int, tk_e: int, h_dim: int, f_dim: int,
+    counts_t: tuple[int, ...], routing_source: str, skew_out: float | int | None,
+    gated_b: bool, dk: str, w_dk: str, dev: GPU,
+    top_k_i: int, max_regs_i: int, tgt_str: str,
+) -> dict[str, Any]:
+    return _solve_moe_grouped_gemm_schedule_impl(
+        e_num, t_tok, tk_e, h_dim, f_dim, counts_t, routing_source, skew_out,
+        gated_b, dk, w_dk, dev, top_k_i, max_regs_i, tgt_str,
+    )
+
+
+def _solve_moe_grouped_gemm_schedule_impl(
+    e_num: int, t_tok: int, tk_e: int, h_dim: int, f_dim: int,
+    counts_t: tuple[int, ...], routing_source: str, skew_out: float | int | None,
+    gated_b: bool, dk: str, w_dk: str, dev: GPU,
+    top_k_i: int, max_regs_i: int, tgt_str: str,
+) -> dict[str, Any]:
+    cap = get_arch_capability(dev)
+    b_act = _safe_float(dtype_bytes(dk), "b_act")
+    b_w = _safe_float(dtype_bytes(w_dk), "b_w")
+    n_sm, f_tc, _f_fp32, _f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
+    counts = list(counts_t)
     active_counts = [c for c in counts if c > 0]
     e_active = len(active_counts)
     n_assign = sum(active_counts)
@@ -1855,7 +1918,7 @@ def solve_moe_grouped_gemm_schedule(
             "dtype": dk,
             "weight_dtype": w_dk,
             "routing_source": routing_source,
-            "skew_factor": skew_factor if routing_counts is None else None,
+            "skew_factor": skew_out,
         },
         "routing_stats": {
             "min_tokens_per_active_expert": min_m,
@@ -2026,6 +2089,35 @@ def solve_fused_reduction_schedule(
     b_elem = _safe_float(dtype_bytes(dk), "b_elem")
     if b_elem < 1.0:
         raise ValueError(f"Sub-byte packed reduction dtype ({dk}) is not supported directly.")
+    _validate_device_numbers(dev, dk)
+    try:
+        return copy.deepcopy(
+            _solve_fused_reduction_schedule_cached(
+                n_rows, h_dim, kind, dk, dev, top_k_i, max_regs_i, tgt_str,
+            )
+        )
+    except TypeError:
+        return _solve_fused_reduction_schedule_impl(
+            n_rows, h_dim, kind, dk, dev, top_k_i, max_regs_i, tgt_str,
+        )
+
+
+@lru_cache(maxsize=256)
+def _solve_fused_reduction_schedule_cached(
+    n_rows: int, h_dim: int, kind: str, dk: str, dev: GPU,
+    top_k_i: int, max_regs_i: int, tgt_str: str,
+) -> dict[str, Any]:
+    return _solve_fused_reduction_schedule_impl(
+        n_rows, h_dim, kind, dk, dev, top_k_i, max_regs_i, tgt_str,
+    )
+
+
+def _solve_fused_reduction_schedule_impl(
+    n_rows: int, h_dim: int, kind: str, dk: str, dev: GPU,
+    top_k_i: int, max_regs_i: int, tgt_str: str,
+) -> dict[str, Any]:
+    cap = get_arch_capability(dev)
+    b_elem = _safe_float(dtype_bytes(dk), "b_elem")
     b_elem_i = int(round(b_elem))
     n_sm, _f_tc, f_fp32, f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
 

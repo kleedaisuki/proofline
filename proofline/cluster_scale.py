@@ -44,55 +44,13 @@ _DEPTH_BATCHING_MODES = ("compare", "synchronous", "continuous_depth")
 # Strict input validation & JSON hygiene
 # ---------------------------------------------------------------------------
 
-def _strict_int(val: Any, name: str, *, min_val: int | None = None, max_val: int | None = None) -> int:
-    if isinstance(val, bool) or not isinstance(val, numbers.Integral):
-        raise ValueError(f"{name} must be an integer, got {type(val).__name__}")
-    out = int(val)
-    if min_val is not None and out < min_val:
-        raise ValueError(f"{name} must be >= {min_val}, got {out}")
-    if max_val is not None and out > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {out}")
-    return out
-
-
-def _strict_float(
-    val: Any,
-    name: str,
-    *,
-    min_val: float | None = None,
-    exclusive_min: float | None = None,
-    max_val: float | None = None,
-) -> float:
-    if isinstance(val, bool) or not isinstance(val, numbers.Real):
-        raise ValueError(f"{name} must be a finite number, got {type(val).__name__}")
-    out = float(val)
-    if not math.isfinite(out):
-        raise ValueError(f"{name} must be finite, got {val!r}")
-    if min_val is not None and out < min_val:
-        raise ValueError(f"{name} must be >= {min_val}, got {out}")
-    if exclusive_min is not None and out <= exclusive_min:
-        raise ValueError(f"{name} must be > {exclusive_min}, got {out}")
-    if max_val is not None and out > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {out}")
-    return out
-
-
-def _strict_bool(val: Any, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{name} must be a boolean, got {type(val).__name__}")
-    return val
-
-
-def _sanitize_json(obj: Any) -> Any:
-    if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
-        return obj
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, Mapping):
-        return {str(k): _sanitize_json(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_json(v) for v in obj]
-    return str(obj)
+from ._utils import (
+    resolve_gpu as _resolve_gpu_shared,
+    sanitize_json as _sanitize_json,
+    strict_bool as _strict_bool,
+    strict_float as _strict_float,
+    strict_int as _strict_int,
+)
 
 
 def _fmt_ns(ns: float) -> str:
@@ -112,12 +70,7 @@ def _fmt_ns(ns: float) -> str:
 
 
 def _resolve_gpu(gpu: GPU | str | None) -> GPU:
-    if gpu is None:
-        return GPU_PRESETS["gb200"]
-    if isinstance(gpu, GPU):
-        return gpu
-    g, _ = parse_device_spec(gpu)
-    return g
+    return _resolve_gpu_shared(gpu, default="gb200", caller="cluster_scale")
 
 
 # ---------------------------------------------------------------------------

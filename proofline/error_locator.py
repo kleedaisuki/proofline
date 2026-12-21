@@ -481,6 +481,33 @@ def _safe_cls_dict(cls_obj: type) -> dict[str, Any]:
         return {}
 
 
+
+def _iter_slot_descriptors(obj: Any, *, skip: Any = ()) -> list[tuple[str, types.MemberDescriptorType]]:
+    out: list[tuple[str, types.MemberDescriptorType]] = []
+    for cls_mro in _safe_mro(obj):
+        mro_d = _safe_cls_dict(cls_mro)
+        slots = mro_d.get("__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for sname in slots:
+            if sname in ("__dict__", "__weakref__") or (skip and sname in skip):
+                continue
+            desc = mro_d.get(sname)
+            if isinstance(desc, types.MemberDescriptorType):
+                out.append((sname, desc))
+    return out
+
+
+def _iter_slot_values(obj: Any, *, skip: Any = ()) -> list[tuple[str, Any]]:
+    t_obj = type(obj)
+    out: list[tuple[str, Any]] = []
+    for sname, desc in _iter_slot_descriptors(obj, skip=skip):
+        try:
+            out.append((sname, desc.__get__(obj, t_obj)))
+        except AttributeError:
+            pass
+    return out
+
 def _safe_type_name(obj_or_cls: Any) -> str:
     t_obj = type(obj_or_cls)
     c = obj_or_cls if issubclass(t_obj, type) else t_obj
@@ -767,20 +794,7 @@ def _clone_callable_isolated(
                     cur_dict = None
                 if isinstance(cur_dict, dict):
                     q.extend(v_d for _, v_d in _static_dict_items(cur_dict))
-                for cls_mro in _safe_mro(cur):
-                    mro_d = _safe_cls_dict(cls_mro)
-                    slots = mro_d.get("__slots__", ())
-                    if isinstance(slots, str):
-                        slots = (slots,)
-                    for sname in slots:
-                        if sname in ("__dict__", "__weakref__"):
-                            continue
-                        desc = mro_d.get(sname)
-                        if isinstance(desc, types.MemberDescriptorType):
-                            try:
-                                q.append(desc.__get__(cur, type(cur)))
-                            except AttributeError:
-                                pass
+                q.extend(v for _, v in _iter_slot_values(cur))
                 continue
             if (
                 isinstance(cur, (types.ModuleType, type, types.FunctionType))
@@ -826,20 +840,7 @@ def _clone_callable_isolated(
                 cur_dict = None
             if isinstance(cur_dict, dict):
                 q.extend(v_d for _, v_d in _static_dict_items(cur_dict))
-            for cls_mro in _safe_mro(cur):
-                mro_d = _safe_cls_dict(cls_mro)
-                slots = mro_d.get("__slots__", ())
-                if isinstance(slots, str):
-                    slots = (slots,)
-                for sname in slots:
-                    if sname in ("__dict__", "__weakref__"):
-                        continue
-                    desc = mro_d.get(sname)
-                    if isinstance(desc, types.MemberDescriptorType):
-                        try:
-                            q.append(desc.__get__(cur, type(cur)))
-                        except AttributeError:
-                            pass
+            q.extend(v for _, v in _iter_slot_values(cur))
         return out_ids, has_custom_ga
 
     active_immutable: set[int] = set()
@@ -956,21 +957,8 @@ def _clone_callable_isolated(
                 ):
                     ek_s = ek if type(ek) is str else f"<key:{_safe_type_name(ek)}>"
                     parts_s.append((ek_s, _safe_elem_sig(ev, depth + 1, ss)))
-            for cls_mro in _safe_mro(el):
-                mro_d = _safe_cls_dict(cls_mro)
-                slots = mro_d.get("__slots__", ())
-                if isinstance(slots, str):
-                    slots = (slots,)
-                for sname in slots:
-                    if sname in ("__dict__", "__weakref__"):
-                        continue
-                    desc = mro_d.get(sname)
-                    if isinstance(desc, types.MemberDescriptorType):
-                        try:
-                            sv = desc.__get__(el, type(el))
-                        except AttributeError:
-                            continue
-                        parts_s.append((str(sname), _safe_elem_sig(sv, depth + 1, ss)))
+            for sname, sv in _iter_slot_values(el):
+                parts_s.append((str(sname), _safe_elem_sig(sv, depth + 1, ss)))
             return (_safe_type_name(el), tuple(parts_s))
 
         def _bind_object_pair(o_obj: Any, p_obj: Any) -> None:
@@ -1208,20 +1196,7 @@ def _clone_callable_isolated(
                     ad_a = None
                 if isinstance(ad_a, dict):
                     amb_q.extend(v_a for _, v_a in _static_dict_items(ad_a))
-                for cls_mro in _safe_mro(cur_a):
-                    mro_d = _safe_cls_dict(cls_mro)
-                    slots = mro_d.get("__slots__", ())
-                    if isinstance(slots, str):
-                        slots = (slots,)
-                    for sname in slots:
-                        if sname in ("__dict__", "__weakref__"):
-                            continue
-                        desc = mro_d.get(sname)
-                        if isinstance(desc, types.MemberDescriptorType):
-                            try:
-                                amb_q.append(desc.__get__(cur_a, type(cur_a)))
-                            except AttributeError:
-                                pass
+                amb_q.extend(v for _, v in _iter_slot_values(cur_a))
 
         _bind_module_tree(orig_mod, prep_mod)
         pending_sets: list[tuple[Any, Any]] = list(deferred_set_pairs)
@@ -1344,20 +1319,7 @@ def _clone_callable_isolated(
                     p_d = None
                 if isinstance(p_d, dict) and p_d:
                     q.extend(v_p for _, v_p in _static_dict_items(p_d))
-                for cls_mro in _safe_mro(cur):
-                    mro_d = _safe_cls_dict(cls_mro)
-                    slots = mro_d.get("__slots__", ())
-                    if isinstance(slots, str):
-                        slots = (slots,)
-                    for sname in slots:
-                        if sname in ("__dict__", "__weakref__"):
-                            continue
-                        desc = mro_d.get(sname)
-                        if isinstance(desc, types.MemberDescriptorType):
-                            try:
-                                q.append(desc.__get__(cur, type(cur)))
-                            except AttributeError:
-                                pass
+                q.extend(v for _, v in _iter_slot_values(cur))
                 continue
             if isinstance(cur, (tuple, list, set, frozenset, collections.deque)):
                 q.extend(_static_seq_iter(cur))
@@ -1382,20 +1344,7 @@ def _clone_callable_isolated(
                 cd = None
             if isinstance(cd, dict):
                 q.extend(v_cd for _, v_cd in _static_dict_items(cd))
-            for cls_mro in _safe_mro(cur):
-                mro_d = _safe_cls_dict(cls_mro)
-                slots = mro_d.get("__slots__", ())
-                if isinstance(slots, str):
-                    slots = (slots,)
-                for sname in slots:
-                    if sname in ("__dict__", "__weakref__"):
-                        continue
-                    desc = mro_d.get(sname)
-                    if isinstance(desc, types.MemberDescriptorType):
-                        try:
-                            q.append(desc.__get__(cur, type(cur)))
-                        except AttributeError:
-                            pass
+            q.extend(v for _, v in _iter_slot_values(cur))
         if not found_mods:
             return
         strict_desc: set[int] = set()
@@ -1671,20 +1620,7 @@ def _clone_callable_isolated(
                 d_pr = None
             if isinstance(d_pr, dict):
                 stack_pr.extend(v_dp for _, v_dp in _static_dict_items(d_pr))
-            for cls_mro in _safe_mro(cur_p):
-                mro_d = _safe_cls_dict(cls_mro)
-                slots = mro_d.get("__slots__", ())
-                if isinstance(slots, str):
-                    slots = (slots,)
-                for sname in slots:
-                    if sname in ("__dict__", "__weakref__"):
-                        continue
-                    desc = mro_d.get(sname)
-                    if isinstance(desc, types.MemberDescriptorType):
-                        try:
-                            stack_pr.append(desc.__get__(cur_p, type(cur_p)))
-                        except AttributeError:
-                            pass
+            stack_pr.extend(v for _, v in _iter_slot_values(cur_p))
 
     adapt_active_imm: set[int] = set()
     adapt_deferred: list[Callable[[], None]] = []
@@ -5377,33 +5313,22 @@ def _collect_tree_witnesses(
     out: list[dict[str, Any]] = []
     cyc_state = _cyc_state if _cyc_state is not None else ({}, {}, set())
     active_ref, active_cand, visited_pairs = cyc_state
+    def _struct_mm(p_str: str, rv: Any, cv: Any, *, kind: str = "structural_mismatch", **extra: Any) -> dict[str, Any]:
+        return {
+            "path": p_str, "kind": kind, **extra, "passed": False,
+            "max_abs_diff": None, "worst_abs_diff": None, "max_rel_diff": None,
+            "max_norm_violation": float("inf"), "worst_index": None, "max_abs_index": None,
+            "ref_value": rv, "cand_value": cv,
+            "nan_count": 0, "inf_count": 0, "nonfinite_mismatch_count": 0, "fraction_failing": 1.0,
+        }
+
     if isinstance(ref_out, _OpaqueDetachedSnapshot) or isinstance(cand_out, _OpaqueDetachedSnapshot):
         out.append(
-            {
-                "path": path,
-                "kind": "structural_mismatch",
-                "passed": False,
-                "max_abs_diff": None,
-                "worst_abs_diff": None,
-                "max_rel_diff": None,
-                "max_norm_violation": float("inf"),
-                "worst_index": None,
-                "max_abs_index": None,
-                "ref_value": (
-                    f"<uncopyable:{ref_out.type_name}:{ref_out.copy_error}>"
-                    if isinstance(ref_out, _OpaqueDetachedSnapshot)
-                    else _safe_scalar_val(ref_out)
-                ),
-                "cand_value": (
-                    f"<uncopyable:{cand_out.type_name}:{cand_out.copy_error}>"
-                    if isinstance(cand_out, _OpaqueDetachedSnapshot)
-                    else _safe_scalar_val(cand_out)
-                ),
-                "nan_count": 0,
-                "inf_count": 0,
-                "nonfinite_mismatch_count": 0,
-                "fraction_failing": 1.0,
-            }
+            _struct_mm(
+                path,
+                f"<uncopyable:{ref_out.type_name}:{ref_out.copy_error}>" if isinstance(ref_out, _OpaqueDetachedSnapshot) else _safe_scalar_val(ref_out),
+                f"<uncopyable:{cand_out.type_name}:{cand_out.copy_error}>" if isinstance(cand_out, _OpaqueDetachedSnapshot) else _safe_scalar_val(cand_out),
+            )
         )
         return out
     if torch.is_tensor(ref_out) and torch.is_tensor(cand_out):
@@ -5412,27 +5337,7 @@ def _collect_tree_witnesses(
     np_mod = sys.modules.get("numpy")
     if np_mod is not None and isinstance(ref_out, np_mod.ndarray) and isinstance(cand_out, np_mod.ndarray):
         if tuple(ref_out.shape) != tuple(cand_out.shape):
-            out.append(
-                {
-                    "path": path,
-                    "kind": "shape_mismatch",
-                    "shape_ref": list(ref_out.shape),
-                    "shape_cand": list(cand_out.shape),
-                    "passed": False,
-                    "max_abs_diff": None,
-                    "worst_abs_diff": None,
-                    "max_rel_diff": None,
-                    "max_norm_violation": float("inf"),
-                    "worst_index": None,
-                    "max_abs_index": None,
-                    "ref_value": str(ref_out.shape),
-                    "cand_value": str(cand_out.shape),
-                    "nan_count": 0,
-                    "inf_count": 0,
-                    "nonfinite_mismatch_count": 0,
-                    "fraction_failing": 1.0,
-                }
-            )
+            out.append(_struct_mm(path, str(ref_out.shape), str(cand_out.shape), kind="shape_mismatch", shape_ref=list(ref_out.shape), shape_cand=list(cand_out.shape)))
             return out
         if ref_out.dtype.kind in ("b", "i", "u", "f", "c") and cand_out.dtype.kind in ("b", "i", "u", "f", "c"):
             try:
@@ -5464,25 +5369,7 @@ def _collect_tree_witnesses(
                     and ref_out.dtype == cand_out.dtype
                 ):
                     return out
-                out.append(
-                    {
-                        "path": path,
-                        "kind": "structural_mismatch",
-                        "passed": False,
-                        "max_abs_diff": None,
-                        "worst_abs_diff": None,
-                        "max_rel_diff": None,
-                        "max_norm_violation": float("inf"),
-                        "worst_index": None,
-                        "max_abs_index": None,
-                        "ref_value": f"<cycle->{r_cyc_o}>" if r_cyc_o is not None else "<non-cycle>",
-                        "cand_value": f"<cycle->{c_cyc_o}>" if c_cyc_o is not None else "<non-cycle>",
-                        "nan_count": 0,
-                        "inf_count": 0,
-                        "nonfinite_mismatch_count": 0,
-                        "fraction_failing": 1.0,
-                    }
-                )
+                out.append(_struct_mm(path, f"<cycle->{r_cyc_o}>" if r_cyc_o is not None else "<non-cycle>", f"<cycle->{c_cyc_o}>" if c_cyc_o is not None else "<non-cycle>"))
                 return out
             if (rid_o, cid_o) in visited_pairs:
                 return out
@@ -5513,25 +5400,7 @@ def _collect_tree_witnesses(
             if r_cyc_sv is not None or c_cyc_sv is not None:
                 if r_cyc_sv == c_cyc_sv and type(ref_out) is type(cand_out) and ref_out.shape == cand_out.shape and ref_out.dtype == cand_out.dtype:
                     return out
-                out.append(
-                    {
-                        "path": path,
-                        "kind": "structural_mismatch",
-                        "passed": False,
-                        "max_abs_diff": None,
-                        "worst_abs_diff": None,
-                        "max_rel_diff": None,
-                        "max_norm_violation": float("inf"),
-                        "worst_index": None,
-                        "max_abs_index": None,
-                        "ref_value": f"<cycle->{r_cyc_sv}>" if r_cyc_sv is not None else "<non-cycle>",
-                        "cand_value": f"<cycle->{c_cyc_sv}>" if c_cyc_sv is not None else "<non-cycle>",
-                        "nan_count": 0,
-                        "inf_count": 0,
-                        "nonfinite_mismatch_count": 0,
-                        "fraction_failing": 1.0,
-                    }
-                )
+                out.append(_struct_mm(path, f"<cycle->{r_cyc_sv}>" if r_cyc_sv is not None else "<non-cycle>", f"<cycle->{c_cyc_sv}>" if c_cyc_sv is not None else "<non-cycle>"))
                 return out
             if (rid_sv, cid_sv) in visited_pairs:
                 return out
@@ -5552,50 +5421,14 @@ def _collect_tree_witnesses(
                     )
                 pad_s = _structured_direct_padding_indices(ref_out.dtype)
                 if pad_s and not _structured_padding_equal(ref_out, cand_out, pad_s, np_mod):
-                    out.append(
-                        {
-                            "path": f"{path}.__padding__",
-                            "kind": "structural_mismatch",
-                            "passed": False,
-                            "max_abs_diff": None,
-                            "worst_abs_diff": None,
-                            "max_rel_diff": None,
-                            "max_norm_violation": float("inf"),
-                            "worst_index": None,
-                            "max_abs_index": None,
-                            "ref_value": f"structured_padding(dtype={ref_out.dtype}, offsets={list(pad_s)})",
-                            "cand_value": "padding_bytes_differ",
-                            "nan_count": 0,
-                            "inf_count": 0,
-                            "nonfinite_mismatch_count": 0,
-                            "fraction_failing": 1.0,
-                        }
-                    )
+                    out.append(_struct_mm(f"{path}.__padding__", f"structured_padding(dtype={ref_out.dtype}, offsets={list(pad_s)})", "padding_bytes_differ"))
             finally:
                 active_ref.pop(rid_sv, None)
                 active_cand.pop(cid_sv, None)
             return out
         eq_arr = bool(ref_out.dtype == cand_out.dtype and np_mod.array_equal(ref_out, cand_out))
         if not eq_arr:
-            out.append(
-                {
-                    "path": path,
-                    "kind": "structural_mismatch",
-                    "passed": False,
-                    "max_abs_diff": None,
-                    "worst_abs_diff": None,
-                    "max_rel_diff": None,
-                    "max_norm_violation": float("inf"),
-                    "worst_index": None,
-                    "max_abs_index": None,
-                    "ref_value": f"ndarray(shape={ref_out.shape}, dtype={ref_out.dtype})",
-                    "cand_value": f"ndarray(shape={cand_out.shape}, dtype={cand_out.dtype})",
-                    "nan_count": 0,
-                    "inf_count": 0,
-                    "nonfinite_mismatch_count": 0,
-                    "fraction_failing": 1.0,
-                }
-            )
+            out.append(_struct_mm(path, f"ndarray(shape={ref_out.shape}, dtype={ref_out.dtype})", f"ndarray(shape={cand_out.shape}, dtype={cand_out.dtype})"))
         return out
     if np_mod is not None and isinstance(ref_out, np_mod.generic) and isinstance(cand_out, np_mod.generic):
         if isinstance(ref_out, np_mod.void) and isinstance(cand_out, np_mod.void):
@@ -5607,25 +5440,7 @@ def _collect_tree_witnesses(
                 if r_cyc_vd is not None or c_cyc_vd is not None:
                     if r_cyc_vd == c_cyc_vd and ref_out.dtype == cand_out.dtype:
                         return out
-                    out.append(
-                        {
-                            "path": path,
-                            "kind": "structural_mismatch",
-                            "passed": False,
-                            "max_abs_diff": None,
-                            "worst_abs_diff": None,
-                            "max_rel_diff": None,
-                            "max_norm_violation": float("inf"),
-                            "worst_index": None,
-                            "max_abs_index": None,
-                            "ref_value": f"<cycle->{r_cyc_vd}>" if r_cyc_vd is not None else "<non-cycle>",
-                            "cand_value": f"<cycle->{c_cyc_vd}>" if c_cyc_vd is not None else "<non-cycle>",
-                            "nan_count": 0,
-                            "inf_count": 0,
-                            "nonfinite_mismatch_count": 0,
-                            "fraction_failing": 1.0,
-                        }
-                    )
+                    out.append(_struct_mm(path, f"<cycle->{r_cyc_vd}>" if r_cyc_vd is not None else "<non-cycle>", f"<cycle->{c_cyc_vd}>" if c_cyc_vd is not None else "<non-cycle>"))
                     return out
                 if (rid_vd, cid_vd) in visited_pairs:
                     return out
@@ -5646,49 +5461,13 @@ def _collect_tree_witnesses(
                         )
                     pad_vd_w = _structured_direct_padding_indices(ref_out.dtype)
                     if pad_vd_w and not _structured_padding_equal(ref_out, cand_out, pad_vd_w, np_mod):
-                        out.append(
-                            {
-                                "path": f"{path}.__padding__",
-                                "kind": "structural_mismatch",
-                                "passed": False,
-                                "max_abs_diff": None,
-                                "worst_abs_diff": None,
-                                "max_rel_diff": None,
-                                "max_norm_violation": float("inf"),
-                                "worst_index": None,
-                                "max_abs_index": None,
-                                "ref_value": f"structured_padding(dtype={ref_out.dtype}, offsets={list(pad_vd_w)})",
-                                "cand_value": "padding_bytes_differ",
-                                "nan_count": 0,
-                                "inf_count": 0,
-                                "nonfinite_mismatch_count": 0,
-                                "fraction_failing": 1.0,
-                            }
-                        )
+                        out.append(_struct_mm(f"{path}.__padding__", f"structured_padding(dtype={ref_out.dtype}, offsets={list(pad_vd_w)})", "padding_bytes_differ"))
                 finally:
                     active_ref.pop(rid_vd, None)
                     active_cand.pop(cid_vd, None)
                 return out
             if ref_out.dtype != cand_out.dtype or bytes(ref_out) != bytes(cand_out):
-                out.append(
-                    {
-                        "path": path,
-                        "kind": "structural_mismatch",
-                        "passed": False,
-                        "max_abs_diff": None,
-                        "worst_abs_diff": None,
-                        "max_rel_diff": None,
-                        "max_norm_violation": float("inf"),
-                        "worst_index": None,
-                        "max_abs_index": None,
-                        "ref_value": f"void(dtype={ref_out.dtype})",
-                        "cand_value": f"void(dtype={cand_out.dtype})",
-                        "nan_count": 0,
-                        "inf_count": 0,
-                        "nonfinite_mismatch_count": 0,
-                        "fraction_failing": 1.0,
-                    }
-                )
+                out.append(_struct_mm(path, f"void(dtype={ref_out.dtype})", f"void(dtype={cand_out.dtype})"))
             return out
         rk_np = ref_out.dtype.kind
         ck_np = cand_out.dtype.kind
@@ -5795,25 +5574,7 @@ def _collect_tree_witnesses(
             in_r = ek in ref_extra
             in_c = ek in cand_extra
             if in_r != in_c:
-                out.append(
-                    {
-                        "path": f"{path}.{ek}",
-                        "kind": "structural_mismatch",
-                        "passed": False,
-                        "max_abs_diff": None,
-                        "worst_abs_diff": None,
-                        "max_rel_diff": None,
-                        "max_norm_violation": float("inf"),
-                        "worst_index": None,
-                        "max_abs_index": None,
-                        "ref_value": "<unset>" if not in_r else _safe_scalar_val(ref_extra[ek]),
-                        "cand_value": "<unset>" if not in_c else _safe_scalar_val(cand_extra[ek]),
-                        "nan_count": 0,
-                        "inf_count": 0,
-                        "nonfinite_mismatch_count": 0,
-                        "fraction_failing": 1.0,
-                    }
-                )
+                out.append(_struct_mm(f"{path}.{ek}", "<unset>" if not in_r else _safe_scalar_val(ref_extra[ek]), "<unset>" if not in_c else _safe_scalar_val(cand_extra[ek])))
             else:
                 out.extend(_collect_tree_witnesses(ref_extra[ek], cand_extra[ek], path=f"{path}.{ek}", rtol=rtol, atol=atol, _cyc_state=cyc_state))
 
@@ -5844,25 +5605,7 @@ def _collect_tree_witnesses(
         if r_cyc is not None or c_cyc is not None:
             if r_cyc == c_cyc and type(ref_out) is type(cand_out):
                 return out
-            out.append(
-                {
-                    "path": path,
-                    "kind": "structural_mismatch",
-                    "passed": False,
-                    "max_abs_diff": None,
-                    "worst_abs_diff": None,
-                    "max_rel_diff": None,
-                    "max_norm_violation": float("inf"),
-                    "worst_index": None,
-                    "max_abs_index": None,
-                    "ref_value": f"<cycle->{r_cyc}>" if r_cyc is not None else "<non-cycle>",
-                    "cand_value": f"<cycle->{c_cyc}>" if c_cyc is not None else "<non-cycle>",
-                    "nan_count": 0,
-                    "inf_count": 0,
-                    "nonfinite_mismatch_count": 0,
-                    "fraction_failing": 1.0,
-                }
-            )
+            out.append(_struct_mm(path, f"<cycle->{r_cyc}>" if r_cyc is not None else "<non-cycle>", f"<cycle->{c_cyc}>" if c_cyc is not None else "<non-cycle>"))
             return out
         if (rid_c, cid_c) in visited_pairs:
             return out
@@ -6485,25 +6228,7 @@ def _collect_tree_witnesses(
                 if rv_f is _dc_missing and cv_f is _dc_missing:
                     continue
                 if rv_f is _dc_missing or cv_f is _dc_missing:
-                    out.append(
-                        {
-                            "path": f"{path}.{f.name}",
-                            "kind": "structural_mismatch",
-                            "passed": False,
-                            "max_abs_diff": None,
-                            "worst_abs_diff": None,
-                            "max_rel_diff": None,
-                            "max_norm_violation": float("inf"),
-                            "worst_index": None,
-                            "max_abs_index": None,
-                            "ref_value": "<unset>" if rv_f is _dc_missing else _safe_scalar_val(rv_f),
-                            "cand_value": "<unset>" if cv_f is _dc_missing else _safe_scalar_val(cv_f),
-                            "nan_count": 0,
-                            "inf_count": 0,
-                            "nonfinite_mismatch_count": 0,
-                            "fraction_failing": 1.0,
-                        }
-                    )
+                    out.append(_struct_mm(f"{path}.{f.name}", "<unset>" if rv_f is _dc_missing else _safe_scalar_val(rv_f), "<unset>" if cv_f is _dc_missing else _safe_scalar_val(cv_f)))
                     continue
                 out.extend(_collect_tree_witnesses(rv_f, cv_f, path=f"{path}.{f.name}", rtol=rtol, atol=atol, _cyc_state=cyc_state))
             # Also compare non-field instance attributes (__dict__ and extra __slots__) copied by _to_cpu_detached_tree
@@ -7032,25 +6757,7 @@ def _collect_tree_witnesses(
         except Exception:
             same_obj = False
     if not same_obj:
-        out.append(
-            {
-                "path": path,
-                "kind": "structural_mismatch",
-                "passed": False,
-                "max_abs_diff": None,
-                "worst_abs_diff": None,
-                "max_rel_diff": None,
-                "max_norm_violation": float("inf"),
-                "worst_index": None,
-                "max_abs_index": None,
-                "ref_value": _safe_scalar_val(ref_out),
-                "cand_value": _safe_scalar_val(cand_out),
-                "nan_count": 0,
-                "inf_count": 0,
-                "nonfinite_mismatch_count": 0,
-                "fraction_failing": 1.0,
-            }
-        )
+        out.append(_struct_mm(path, _safe_scalar_val(ref_out), _safe_scalar_val(cand_out)))
     elif is_custom_attr_pair or (
         isinstance(ref_out, (bytearray, bytes, str)) and not _type_is_any(ref_out, (bytearray, bytes, str))
     ):
@@ -8397,23 +8104,10 @@ def _tree_primary_dtype(tmpl: Any, _seen: set[int] | None = None) -> str | None:
                 d = _tree_primary_dtype(ev, seen)
                 if d is not None:
                     return d
-        for cls_mro in _safe_mro(tmpl):
-            mro_d = _safe_cls_dict(cls_mro)
-            slots = mro_d.get("__slots__", ())
-            if isinstance(slots, str):
-                slots = (slots,)
-            for sname in slots:
-                if sname in ("__dict__", "__weakref__") or sname in dc_field_names:
-                    continue
-                desc = mro_d.get(sname)
-                if isinstance(desc, types.MemberDescriptorType):
-                    try:
-                        sv = desc.__get__(tmpl, type(tmpl))
-                    except AttributeError:
-                        continue
-                    d = _tree_primary_dtype(sv, seen)
-                    if d is not None:
-                        return d
+        for sname, sv in _iter_slot_values(tmpl, skip=dc_field_names):
+            d = _tree_primary_dtype(sv, seen)
+            if d is not None:
+                return d
     if _is_plain_record_obj(tmpl) or _is_custom_attr_obj(tmpl):
         tid = id(tmpl)
         if tid in seen:
@@ -8428,23 +8122,10 @@ def _tree_primary_dtype(tmpl: Any, _seen: set[int] | None = None) -> str | None:
                 d = _tree_primary_dtype(ev, seen)
                 if d is not None:
                     return d
-        for cls_mro in _safe_mro(tmpl):
-            mro_d = _safe_cls_dict(cls_mro)
-            slots = mro_d.get("__slots__", ())
-            if isinstance(slots, str):
-                slots = (slots,)
-            for sname in slots:
-                if sname in ("__dict__", "__weakref__"):
-                    continue
-                desc = mro_d.get(sname)
-                if isinstance(desc, types.MemberDescriptorType):
-                    try:
-                        sv = desc.__get__(tmpl, type(tmpl))
-                    except AttributeError:
-                        continue
-                    d = _tree_primary_dtype(sv, seen)
-                    if d is not None:
-                        return d
+        for sname, sv in _iter_slot_values(tmpl):
+            d = _tree_primary_dtype(sv, seen)
+            if d is not None:
+                return d
     return None
 
 
@@ -9273,22 +8954,9 @@ def _run_causal_substitution_probe(
                         continue
                     if not _walk(ev):
                         return False
-            for cls_mro in _safe_mro(obj_x):
-                mro_d = _safe_cls_dict(cls_mro)
-                slots = mro_d.get("__slots__", ())
-                if isinstance(slots, str):
-                    slots = (slots,)
-                for sname in slots:
-                    if sname in ("__dict__", "__weakref__") or (skip_names and sname in skip_names):
-                        continue
-                    desc = mro_d.get(sname)
-                    if isinstance(desc, types.MemberDescriptorType):
-                        try:
-                            sv = desc.__get__(obj_x, type(obj_x))
-                        except AttributeError:
-                            continue
-                        if not _walk(sv):
-                            return False
+            for sname, sv in _iter_slot_values(obj_x, skip=skip_names):
+                if not _walk(sv):
+                    return False
             return True
 
         def _walk(x: Any) -> bool:
@@ -10644,20 +10312,7 @@ def locate_operator_error(
                     od_o = None
                 if isinstance(od_o, dict):
                     q_o.extend(v_o for _, v_o in _static_dict_items(od_o))
-                for cls_mro in _safe_mro(cur_o):
-                    mro_d = _safe_cls_dict(cls_mro)
-                    slots = mro_d.get("__slots__", ())
-                    if isinstance(slots, str):
-                        slots = (slots,)
-                    for sname in slots:
-                        if sname in ("__dict__", "__weakref__"):
-                            continue
-                        desc = mro_d.get(sname)
-                        if isinstance(desc, types.MemberDescriptorType):
-                            try:
-                                q_o.append(desc.__get__(cur_o, type(cur_o)))
-                            except AttributeError:
-                                pass
+                q_o.extend(v for _, v in _iter_slot_values(cur_o))
             return False
 
         det_ws_local = _collect_tree_witnesses(out1_cpu, out2_cpu, path="out", rtol=0.0, atol=0.0)

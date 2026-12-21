@@ -64,53 +64,16 @@ _SCAFFOLD_KWARGS: frozenset[str] = frozenset(
 )
 
 
-def _strict_int(val: Any, name: str, *, min_val: int | None = None, max_val: int | None = None) -> int:
-    if isinstance(val, bool) or not isinstance(val, numbers.Integral):
-        raise ValueError(f"{name} must be an integer, got {type(val).__name__}: {val!r}")
-    iv = int(val)
-    if min_val is not None and iv < min_val:
-        raise ValueError(f"{name} must be >= {min_val}, got {iv}")
-    if max_val is not None and iv > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {iv}")
-    return iv
-
-
-def _strict_float(
-    val: Any,
-    name: str,
-    *,
-    min_val: float | None = None,
-    max_val: float | None = None,
-    exclusive_min: bool = False,
-) -> float:
-    if isinstance(val, bool) or not isinstance(val, numbers.Real):
-        raise ValueError(f"{name} must be a finite number, got {type(val).__name__}: {val!r}")
-    fv = float(val)
-    if not math.isfinite(fv):
-        raise ValueError(f"{name} must be finite, got {val!r}")
-    if min_val is not None and ((fv <= min_val) if exclusive_min else (fv < min_val)):
-        op = ">" if exclusive_min else ">="
-        raise ValueError(f"{name} must be {op} {min_val}, got {fv}")
-    if max_val is not None and fv > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {fv}")
-    return fv
-
-
-def _strict_bool(val: Any, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{name} must be a bool, got {type(val).__name__}: {val!r}")
-    return val
+from ._utils import (
+    resolve_gpu as _resolve_gpu_shared,
+    strict_bool as _strict_bool,
+    strict_float as _strict_float,
+    strict_int as _strict_int,
+)
 
 
 def _resolve_gpu(gpu: str | GPU) -> GPU:
-    if isinstance(gpu, GPU):
-        return gpu
-    if not isinstance(gpu, str) or not gpu.strip():
-        raise ValueError(f"gpu must be a non-empty preset string or GPU, got {gpu!r}")
-    dev, n_gpu = parse_device_spec(gpu.strip())
-    if n_gpu != 1:
-        raise ValueError(f"autoopt expects a single-GPU preset, got {gpu!r} (n_gpu={n_gpu})")
-    return dev
+    return _resolve_gpu_shared(gpu, single_only=True, caller="autoopt")
 
 
 def _resolve_gpu_from_state(state: Mapping[str, Any]) -> GPU:

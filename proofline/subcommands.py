@@ -2711,15 +2711,7 @@ def _cmd_discover(argv: list[str]) -> None:
             mean_to_std_ratio=a.mean_to_std,
         )
     elif a.action == "einsum":
-        dim_map: dict[str, int] = {}
-        for tok in str(a.dims).split(","):
-            tok = tok.strip()
-            if not tok:
-                continue
-            if "=" not in tok:
-                raise ValueError(f"--dims entries must be 'k=int', got {tok!r}")
-            k_s, v_s = tok.split("=", 1)
-            dim_map[k_s.strip()] = int(v_s.strip())
+        dim_map = _parse_kv_dims(str(a.dims), "dims")
         atoms = [x.strip() for x in str(a.atomic_dims).split(",") if x.strip()]
         if a.out:
             rep = synthesize_einsum_kernel(
@@ -2753,36 +2745,15 @@ def _cmd_discover(argv: list[str]) -> None:
         if a.out and rep.get("code"):
             with open(a.out, "w", encoding="utf-8") as fh:
                 fh.write(str(rep["code"]))
-    elif a.action == "recurrence-fx":
-        import torch
-        from .cli import _instantiate_model, parse_input_spec
-
-        _lbl, mod = _instantiate_model(a.target, meta_init=False)
-        raw_in = str(a.input).strip()
-        segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
-        if not segs:
-            raise ValueError(f"--input must contain at least one shape spec, got {a.input!r}")
-        def _mat_rec(seg_s: str) -> Any:
-            sp = parse_input_spec(seg_s)
-            return torch.randn(tuple(sp.shape), dtype=torch.float32) if torch.is_tensor(sp) else torch.randn(*sp)
-        ex_in_r: Any = tuple(_mat_rec(seg) for seg in segs) if len(segs) > 1 else _mat_rec(segs[0])
-        rep = detect_recurrence_semiring_in_module(mod, ex_in_r, gpu_o, dtype=a.dtype, emit_scaffold=True)
     else:
-        import torch
-        from .cli import _instantiate_model, parse_input_spec
+        from .cli import _instantiate_model
 
         _lbl, mod = _instantiate_model(a.target, meta_init=False)
-        raw_in = str(a.input).strip()
-        segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
-        if not segs:
-            raise ValueError(f"--input must contain at least one shape spec, got {a.input!r}")
-        def _mat_one(seg_s: str) -> Any:
-            sp = parse_input_spec(seg_s)
-            if torch.is_tensor(sp):
-                return torch.randn(tuple(sp.shape), dtype=torch.float32)
-            return torch.randn(*sp)
-        ex_in: Any = tuple(_mat_one(seg) for seg in segs) if len(segs) > 1 else _mat_one(segs[0])
-        _, rep = discover_fx_rewrites(mod, ex_in, gpu_o, dtype=a.dtype, verify_numeric=not a.no_verify)
+        ex_in = _materialize_fx_cli_inputs(str(a.input))
+        if a.action == "recurrence-fx":
+            rep = detect_recurrence_semiring_in_module(mod, ex_in, gpu_o, dtype=a.dtype, emit_scaffold=True)
+        else:
+            _, rep = discover_fx_rewrites(mod, ex_in, gpu_o, dtype=a.dtype, verify_numeric=not a.no_verify)
 
     if a.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
@@ -2876,15 +2847,7 @@ def _cmd_autoopt(argv: list[str]) -> None:
         if a.mode == "einsum":
             if not a.equation or not a.dims:
                 raise ValueError("einsum mode requires --equation and --dims (or --spec-json)")
-            dm: dict[str, int] = {}
-            for tok in str(a.dims).split(","):
-                tok_s = tok.strip()
-                if tok_s:
-                    if "=" not in tok_s:
-                        raise ValueError(f"Expected dim entry 'k=int', got {tok_s!r}")
-                    k_s, v_s = tok_s.split("=", 1)
-                    dm[k_s.strip()] = int(v_s.strip())
-            return {"mode": "einsum", "equation": a.equation, "dim_sizes": dm}
+            return {"mode": "einsum", "equation": a.equation, "dim_sizes": _parse_kv_dims(str(a.dims), "dims")}
         if a.mode == "egraph":
             return {"mode": "egraph", "preset": a.preset}
         return {"mode": "semiring", "kind": a.kind}
@@ -2935,54 +2898,73 @@ def _cmd_autoopt(argv: list[str]) -> None:
         print(format_autoopt_report(rep))
 
 
+def _parse_kv_dims(raw: str, flag_name: str = "dims") -> dict[str, int]:
+    out: dict[str, int] = {}
+    for tok in raw.split(","):
+        tok_s = tok.strip()
+        if not tok_s:
+            continue
+        if "=" not in tok_s:
+            raise ValueError(f"--{flag_name} entries must be 'k=int', got {tok_s!r}")
+        k_s, v_s = tok_s.split("=", 1)
+        out[k_s.strip()] = int(v_s.strip())
+    return out
+
+
+def _materialize_fx_cli_inputs(raw_in: str) -> Any:
+    import torch
+    from .cli import parse_input_spec
+
+    segs = [seg.strip() for seg in raw_in.strip().split(";") if seg.strip()]
+    if not segs:
+        raise ValueError(f"--input must contain at least one shape spec, got {raw_in!r}")
+
+    def _one(seg_s: str) -> Any:
+        sp = parse_input_spec(seg_s)
+        return torch.randn(tuple(sp.shape), dtype=torch.float32) if torch.is_tensor(sp) else torch.randn(*sp)
+
+    return tuple(_one(seg) for seg in segs) if len(segs) > 1 else _one(segs[0])
+
+
+def _cmd_mcp(argv: list[str]) -> None:
+    p_mcp = argparse.ArgumentParser(
+        prog="proofline mcp",
+        description="Run the Proofline pure-stdlib JSON-RPC 2.0 stdio MCP server.",
+    )
+    p_mcp.parse_args(argv)
+    from .mcp_server import serve_mcp_stdio
+
+    serve_mcp_stdio()
+
+
+_SUBCOMMAND_DISPATCH = {
+    "check": _cmd_check,
+    "fit": _cmd_fit,
+    "diff": _cmd_diff,
+    "gap": _cmd_gap,
+    "plan": _cmd_plan,
+    "cluster": _cmd_cluster,
+    "discover": _cmd_discover,
+    "forge": _cmd_forge,
+    "autoopt": _cmd_autoopt,
+    "blueprint": _cmd_blueprint,
+    "optimize": _cmd_optimize,
+    "schedule": _cmd_schedule,
+    "bench": _cmd_bench,
+    "autoloop": _cmd_autoloop,
+    "locate-error": _cmd_locate_error,
+    "verify-ptx": _cmd_verify_ptx,
+    "calibrate": _cmd_calibrate,
+    "lint-triton": _cmd_lint_triton,
+    "mcp": _cmd_mcp,
+}
+
+
 def run_subcommand(argv: list[str]) -> bool:
     """Dispatch `argv` if `argv[0]` is a known verb subcommand. Returns True if handled."""
     if not argv or argv[0] not in KNOWN_SUBCOMMANDS:
         return False
-    cmd, rest = argv[0], argv[1:]
-    if cmd == "check":
-        _cmd_check(rest)
-    elif cmd == "fit":
-        _cmd_fit(rest)
-    elif cmd == "diff":
-        _cmd_diff(rest)
-    elif cmd == "gap":
-        _cmd_gap(rest)
-    elif cmd == "plan":
-        _cmd_plan(rest)
-    elif cmd == "cluster":
-        _cmd_cluster(rest)
-    elif cmd == "discover":
-        _cmd_discover(rest)
-    elif cmd == "forge":
-        _cmd_forge(rest)
-    elif cmd == "autoopt":
-        _cmd_autoopt(rest)
-    elif cmd == "blueprint":
-        _cmd_blueprint(rest)
-    elif cmd == "optimize":
-        _cmd_optimize(rest)
-    elif cmd == "schedule":
-        _cmd_schedule(rest)
-    elif cmd == "bench":
-        _cmd_bench(rest)
-    elif cmd == "autoloop":
-        _cmd_autoloop(rest)
-    elif cmd == "locate-error":
-        _cmd_locate_error(rest)
-    elif cmd == "verify-ptx":
-        _cmd_verify_ptx(rest)
-    elif cmd == "calibrate":
-        _cmd_calibrate(rest)
-    elif cmd == "lint-triton":
-        _cmd_lint_triton(rest)
-    elif cmd == "mcp":
-        p_mcp = argparse.ArgumentParser(
-            prog="proofline mcp",
-            description="Run the Proofline pure-stdlib JSON-RPC 2.0 stdio MCP server.",
-        )
-        p_mcp.parse_args(rest)
-        from .mcp_server import serve_mcp_stdio
-
-        serve_mcp_stdio()
+    handler = _SUBCOMMAND_DISPATCH.get(argv[0])
+    if handler is not None:
+        handler(argv[1:])
     return True

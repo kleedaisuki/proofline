@@ -32,6 +32,221 @@ from . import __version__
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 
+def _s(
+    desc: str | None = None, *, default: str | None = None, enum: list[str] | None = None,
+    nonempty: bool = False, pattern: str | None = None, min_len: int | None = None, max_len: int | None = None,
+) -> dict[str, Any]:
+    d: dict[str, Any] = {"type": "string"}
+    if nonempty:
+        d["minLength"], d["pattern"] = 1, "\\S"
+    if min_len is not None:
+        d["minLength"] = min_len
+    if max_len is not None:
+        d["maxLength"] = max_len
+    if pattern is not None:
+        d["pattern"] = pattern
+    if enum is not None:
+        d["enum"] = enum
+    if default is not None:
+        d["default"] = default
+    if desc is not None:
+        d["description"] = desc
+    return d
+
+
+def _ns(desc: str | None = None, *, default: str | None = None) -> dict[str, Any]:
+    return _s(desc, default=default, nonempty=True)
+
+
+def _b(desc: str | None = None, *, default: bool | None = None) -> dict[str, Any]:
+    d: dict[str, Any] = {"type": "boolean"}
+    if default is not None:
+        d["default"] = default
+    if desc is not None:
+        d["description"] = desc
+    return d
+
+
+def _i(lo: int | None = None, hi: int | None = None, *, default: int | None = None, desc: str | None = None) -> dict[str, Any]:
+    d: dict[str, Any] = {"type": "integer"}
+    if default is not None:
+        d["default"] = default
+    if lo is not None:
+        d["minimum"] = lo
+    if hi is not None:
+        d["maximum"] = hi
+    if desc is not None:
+        d["description"] = desc
+    return d
+
+
+def _n(lo: float | None = None, hi: float | None = None, *, gt: float | None = None, default: float | None = None, desc: str | None = None) -> dict[str, Any]:
+    d: dict[str, Any] = {"type": "number"}
+    if default is not None:
+        d["default"] = default
+    if lo is not None:
+        d["minimum"] = lo
+    if gt is not None:
+        d["exclusiveMinimum"] = gt
+    if hi is not None:
+        d["maximum"] = hi
+    if desc is not None:
+        d["description"] = desc
+    return d
+
+
+def _strip_meta(prop: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in prop.items() if k not in ("default", "description")}
+
+
+def _act_branch(
+    act: str, props: dict[str, Any], keys: list[str] | tuple[str, ...] | None = None,
+    *, req: list[str] | tuple[str, ...] | None = None, extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    p: dict[str, Any] = {"action": {"const": act}}
+    if keys is not None:
+        for k in keys:
+            p[k] = _strip_meta(props[k])
+    else:
+        p.update(props)
+    then: dict[str, Any] = {}
+    if req is not None:
+        then["required"] = ["action", *req]
+    if extra:
+        then.update(extra)
+    then["properties"] = p
+    then["additionalProperties"] = False
+    return {"if": {"properties": {"action": {"const": act}}}, "then": then}
+
+
+_INT64_MAX = 9223372036854775807
+_OBJ: dict[str, Any] = {"type": "object"}
+_BACKEND_RE = "^(cuda|cpu|mps|cuda:[0-9]+)$"
+_STR_OR_NONEMPTY_OBJ: dict[str, Any] = {"anyOf": [_ns(), {"type": "object", "minProperties": 1}]}
+_STR_OBJ_ARR: dict[str, Any] = {"anyOf": [_ns(), _OBJ, {"type": "array"}]}
+_RECOMPUTE_ENUM = ["auto", "store_all", "recompute_cheap"]
+_RED_OP_ENUM = ["rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"]
+_LAUNCH_MODE_ENUM = [
+    "eager_triton_python", "eager_cpp_aot_launcher", "cuda_graph_capture",
+    "pdl_cuda_graph_chain", "grouped_single_launch", "persistent_megakernel",
+]
+_FORGE_FAM_ENUM = ["gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel"]
+_BWD_GATE: dict[str, Any] = {
+    "if": {"properties": {"include_backward": {"const": True}}, "required": ["include_backward"]},
+    "else": {"not": {"anyOf": [{"required": ["recompute_policy"]}, {"required": ["memory_budget_mb"]}]}},
+}
+_SCHED_COMMON: dict[str, Any] = {
+    "gpu": _s(default="rtx5090_measured"), "dtype": _s(default="bf16"),
+    "top_k": _i(1, 20, default=3), "max_regs_per_thread": _i(1, 255, default=255),
+}
+
+
+def _sched_fam(fam: str, extra_props: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {"family": {"const": fam}, **_SCHED_COMMON, **extra_props},
+        "required": ["family"],
+        "additionalProperties": False,
+    }
+
+
+_AUTOLOOP_PROPS: dict[str, Any] = {
+    "action": _s(enum=["prune", "diagnose", "session_init", "session_status", "session_eval"]),
+    "state_path": _ns("Path to OptimizationSession JSON file"),
+    "baseline": _ns("Baseline module/factory spec"),
+    "candidate": _ns("Single candidate module/factory spec (for session_eval)"),
+    "candidate_id": _ns("Candidate ID (for session_eval)"),
+    "candidates": {"type": "array", "minItems": 1, "description": "List of model specs or schedule candidate dicts for zero-GPU pruning", "items": _STR_OR_NONEMPTY_OBJ},
+    "input_spec": _ns("Input shape/spec e.g. '4,128,512'"),
+    "gpu": _ns("Target GPU preset or profile JSON path (defaults to 'rtx5090_measured' for init/prune/diagnose; optional in session_eval and if supplied must match session GPU)"),
+    "dtype": _ns("Target numeric precision (defaults to 'bf16' for init/prune/diagnose; inherits session dtype in session_eval)"),
+    "eval_mode": _b("Eval mode flag (defaults to True for init/prune/diagnose; inherits session eval_mode in session_eval)"),
+    "top_k": _i(1, 200, default=5), "min_expected_speedup_x": _n(gt=0.0, default=1.0),
+    "memory_budget_mb": _n(gt=0.0), "max_regs_per_thread": _i(1, 255, default=128),
+    "prune_pareto_dominated": _b(default=False), "measured_latency_us": _n(gt=0.0),
+    "target_efficiency": _n(1e-3, 1.0, default=0.9), "patience_no_gain": _i(1, 100, default=2),
+    "min_remaining_headroom_x": _n(1.0, default=1.05),
+    "ptx_source": _ns(), "ptxas_log": _ns(), "ncu_csv": _STR_OR_NONEMPTY_OBJ,
+    "sass_dump": _STR_OR_NONEMPTY_OBJ, "inductor_cache": _STR_OR_NONEMPTY_OBJ, "inductor_code": _ns(),
+    "backend": _s(pattern=_BACKEND_RE), "warmup": _i(0, default=4), "iters": _i(1, default=12),
+    "flush_l2": _b(default=True), "allow_shared_gpu": _b(default=False), "check_parity": _b(default=True),
+    "skip_prune": _b(default=False), "seed": _i(0, _INT64_MAX, default=0), "notes": _s(),
+}
+
+_CLUSTER_PROPS: dict[str, Any] = {
+    "action": _s(enum=["numbers", "train", "recommend_train", "serve", "reconcile"]),
+    "model": _ns(), "gpu": _ns(default="gb200"), "topology": _ns(), "storage": _ns(),
+    "world_size": _i(1, default=1024), "quant": _ns(), "prompt_len": _i(1), "kv_dtype": _ns(),
+    "cross_dc_rtt_ms": _n(gt=0.0), "dp": _i(1), "tp": _i(1), "pp": _i(1), "cp": _i(1), "ep": _i(1),
+    "zero_stage": _i(0, 3), "seq_len": _i(1), "global_batch_seqs": _i(1), "micro_batch_seqs": _i(1),
+    "pipeline_schedule": _s(enum=["1f1b", "interleaved_1f1b", "zero_bubble", "dualpipe"]),
+    "vpp_chunks": _i(1), "deepep_overlap": _b(), "sequence_parallel": _b(),
+    "activation_checkpointing": _s(enum=["none", "selective", "full"]), "moe_skew_factor": _n(1.0),
+    "checkpoint_mode": _s(enum=["async_local_nvme", "async_parallel_fs", "sync_parallel_fs", "sync_object_store"]),
+    "gpu_afr": _n(0.0, 20.0), "restart_recovery_min": _n(0.0), "rank_jitter_cv": _n(0.0, 1.0),
+    "use_z3": _b(), "min_goodput_mfu_pct": _n(0.0, 100.0), "min_ettr": _n(0.0, 1.0),
+    "top_k": _i(1, 20), "mode": _s(enum=["auto", "colocated", "pd_disaggregated"]),
+    "prefill_tp": _i(1), "prefill_ep": _i(1), "decode_tp": _i(1), "decode_ep": _i(1),
+    "prompt_len_cv": _n(0.0, 5.0), "gen_len": _i(1), "gen_len_cv": _n(0.0, 5.0),
+    "request_mix": {"type": "array", "minItems": 1, "items": _OBJ},
+    "arrival_qps": _n(gt=0.0), "ttft_p99_slo_ms": _n(gt=0.0), "tpot_p99_slo_ms": _n(gt=0.0),
+    "base_prefix_hit_rate": _n(0.0, 0.99), "prefix_router": _s(enum=["kv_aware_hash", "round_robin"]),
+    "kv_transfer_path": _s(enum=["auto", "scale_up_nvlink", "leaf_rdma_nixl", "spine_rdma_nixl"]),
+    "layerwise_kv_transfer": _b(), "chunked_prefill": _b(),
+    "loop_depth_dist": {"type": "object", "minProperties": 1},
+    "depth_batching_mode": _s(enum=["compare", "synchronous", "continuous_depth"]),
+    "prediction": _OBJ, "nccl_trace": _STR_OBJ_ARR, "flight_recorder": _STR_OBJ_ARR,
+    "training_log": _STR_OBJ_ARR, "serving_log": _STR_OBJ_ARR, "tolerance_pct": _n(gt=0.0, hi=200.0),
+}
+
+_FORGE_PROPS: dict[str, Any] = {
+    "action": _s(enum=["launch", "scaffold", "iterate"]),
+    "gpu": _ns(default="rtx5090_measured"), "kernel_est_us": _n(0.0), "kernel_floor_us": _n(gt=0.0),
+    "measured_us": _n(gt=0.0), "num_kernels_in_chain": _i(1, default=1),
+    "static_shapes": _b(default=True), "has_host_sync": _b(default=False),
+    "homogeneous_batch_launches": _b(default=False), "can_fuse_megakernel": _b(default=False),
+    "smem_union_kb": _n(0.0), "regs_union": _i(1, 512), "family": _s(enum=_FORGE_FAM_ENUM),
+    "dtype": _ns(default="bf16"), "backend": _s(enum=["triton", "cuda"], default="triton"),
+    "include_launch_wrapper": _b(default=True), "max_regs_per_thread": _i(1, 255, default=255),
+    "m": _i(1), "n": _i(1), "k": _i(1), "batch": _i(1), "num_q_heads": _i(1), "num_kv_heads": _i(1),
+    "q_len": _i(1), "kv_len": _i(1), "head_dim": _i(1), "causal": _b(), "op_kind": _s(enum=_RED_OP_ENUM),
+    "num_rows": _i(1), "hidden_dim": _i(1), "recurrent_steps": _i(2, 256),
+    "num_experts": _i(1), "total_tokens": _i(1), "top_k_experts": _i(1), "ffn_dim": _i(1),
+    "skew_factor": _n(1.0), "current_launch_mode": _s(enum=_LAUNCH_MODE_ENUM),
+    "target_efficiency": _n(0.1, 1.0), "ptx_source": _ns(), "ptxas_log": _ns(),
+    "ncu_csv": _ns(), "sass_dump": _ns(), "error_report": _OBJ, "bench_report": _OBJ, "schedule_hint": _OBJ,
+}
+
+_DISCOVER_PROPS: dict[str, Any] = {
+    "preset": _s(enum=[
+        "mla_decode", "mla_output", "lora_linear", "norm_linear_chain", "layernorm_linear",
+        "softmax_scale_absorb", "kronecker_layer", "woodbury_solve",
+        "conv_winograd_stability", "variance_stability", "strassen_check",
+    ]),
+    "gpu": _ns(), "dtype": _ns(), "eval_mode": _b(), "verify_numeric": _b(),
+    "max_rel_error_budget": _n(gt=0.0), "batch_tokens": _i(1), "seq_len": _i(1),
+    "hidden_dim": _i(2), "latent_dim": _i(1), "rank": _i(1), "kernel_size": _i(1),
+    "mean_to_std_ratio": _n(0.0), "equation": _s(min_len=3, pattern="->"),
+    "dim_sizes": {"type": "object", "additionalProperties": _i(1)},
+    "atomic_dims": {"type": "array", "items": _s(min_len=1, max_len=1)},
+    "verify_z3": _b(), "emit_code": _b(), "expression": _ns(), "tensors": _OBJ,
+    "kind": _s(enum=["linear_recurrence", "ssm", "mamba2", "linear_attention", "gla", "nonlinear_recurrence", "online_monoid"]),
+    "batch": _i(1), "state_dim": _i(1),
+    "op_kind": _s(enum=["softmax", "attention", "layernorm", "welford_variance", "logsumexp"]),
+    "emit_scaffold": _b(), "target": _ns(), "input_shape": _ns(),
+}
+
+_AUTOOPT_PROPS: dict[str, Any] = {
+    "spec": _OBJ, "state_path": _ns(), "gpu": _ns(), "dtype": _ns(),
+    "target_efficiency": _n(0.1, 1.0), "max_candidates": _i(1, 16), "verify_numeric": _b(),
+    "max_rounds": _i(1, 200), "patience": _i(1, 50), "batch_size": _i(1, 16),
+    "candidate_id": _ns(), "measured_us": _n(gt=0.0), "parity_passed": _b(),
+    "max_abs_diff": _n(0.0), "ptx_source": _ns(), "ptxas_log": _ns(), "sass_dump": _ns(),
+    "ncu_csv": _ns(), "error_report": _OBJ, "bench_report": _OBJ, "current_config": _OBJ,
+    "floor_us": _n(gt=0.0), "schedule_hint": _OBJ,
+}
+
+
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "proofline_check",
@@ -42,17 +257,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Model spec, LLM preset, config.json, .gguf, or .onnx path"},
-                "input_spec": {"type": "string", "description": "PyTorch input spec e.g. '1,256,512' or '1,512:long'"},
-                "gpu": {"type": "string", "default": "rtx5090_measured", "description": "Single GPU preset (e.g. 'h200', 'rtx5090_measured') or profile .json"},
-                "dtype": {"type": "string", "default": "bf16"},
-                "prompt_len": {"type": "integer", "minimum": 1, "default": 4096},
-                "gen_len": {"type": "integer", "minimum": 1, "default": 256},
-                "quant": {"type": "string", "default": "w4a16"},
-                "formal_z3": {"type": "boolean", "default": False},
+                "target": _s("Model spec, LLM preset, config.json, .gguf, or .onnx path"),
+                "input_spec": _s("PyTorch input spec e.g. '1,256,512' or '1,512:long'"),
+                "gpu": _s("Single GPU preset (e.g. 'h200', 'rtx5090_measured') or profile .json", default="rtx5090_measured"),
+                "dtype": _s(default="bf16"), "prompt_len": _i(1, default=4096), "gen_len": _i(1, default=256),
+                "quant": _s(default="w4a16"), "formal_z3": _b(default=False),
             },
-            "required": ["target"],
-            "additionalProperties": False,
+            "required": ["target"], "additionalProperties": False,
         },
     },
     {
@@ -64,18 +275,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "LLM preset (e.g. 'deepseek-v3', 'llama3-70b'), HF config.json, or .gguf"},
-                "gpu": {"type": "string", "default": "rtx5090_measured", "description": "Single or Nx multi-GPU spec like '8xh200' or '2xrtx5090_measured'"},
-                "compare_gpus": {"type": "array", "items": {"type": "string"}, "description": "Optional list of GPU/cluster specs to rank by $/1M tok"},
-                "prompt_len": {"type": "integer", "minimum": 1, "default": 4096},
-                "gen_len": {"type": "integer", "minimum": 1, "default": 512},
-                "quant": {"type": "string", "default": "w4a16"},
-                "ttft_slo_ms": {"type": "number", "exclusiveMinimum": 0.0, "default": 1000.0},
-                "tpot_slo_ms": {"type": "number", "exclusiveMinimum": 0.0, "default": 50.0},
-                "prefix_cache_hit_rate": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0},
+                "target": _s("LLM preset (e.g. 'deepseek-v3', 'llama3-70b'), HF config.json, or .gguf"),
+                "gpu": _s("Single or Nx multi-GPU spec like '8xh200' or '2xrtx5090_measured'", default="rtx5090_measured"),
+                "compare_gpus": {"type": "array", "items": _s(), "description": "Optional list of GPU/cluster specs to rank by $/1M tok"},
+                "prompt_len": _i(1, default=4096), "gen_len": _i(1, default=512), "quant": _s(default="w4a16"),
+                "ttft_slo_ms": _n(gt=0.0, default=1000.0), "tpot_slo_ms": _n(gt=0.0, default=50.0),
+                "prefix_cache_hit_rate": _n(0.0, 1.0, default=0.0),
             },
-            "required": ["target"],
-            "additionalProperties": False,
+            "required": ["target"], "additionalProperties": False,
         },
     },
     {
@@ -84,16 +291,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target_a": {"type": "string"},
-                "target_b": {"type": "string"},
-                "input_spec": {"type": "string"},
-                "gpu_a": {"type": "string", "default": "rtx5090_measured"},
-                "gpu_b": {"type": "string"},
-                "dtype": {"type": "string", "default": "bf16"},
-                "max_regression_pct": {"type": "number"},
+                "target_a": _s(), "target_b": _s(), "input_spec": _s(),
+                "gpu_a": _s(default="rtx5090_measured"), "gpu_b": _s(),
+                "dtype": _s(default="bf16"), "max_regression_pct": _n(),
             },
-            "required": ["target_a", "target_b"],
-            "additionalProperties": False,
+            "required": ["target_a", "target_b"], "additionalProperties": False,
         },
     },
     {
@@ -102,31 +304,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "input_spec": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "\\S",
-                    "description": "Required for PyTorch module targets (e.g. '1,256,512')",
-                },
-                "gpu": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "rtx5090_measured"},
-                "dtype": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "bf16"},
-                "include_backward": {"type": "boolean", "default": False},
+                "target": _ns(), "input_spec": _ns("Required for PyTorch module targets (e.g. '1,256,512')"),
+                "gpu": _ns(default="rtx5090_measured"), "dtype": _ns(default="bf16"), "include_backward": _b(default=False),
             },
             "required": ["target"],
-            "if": {
-                "properties": {
-                    "target": {"not": {"pattern": "\\.[gG][gG][uU][fF]\\s*$"}},
-                },
-            },
-            "then": {
-                "required": ["target", "input_spec"],
-            },
-            "else": {
-                "properties": {
-                    "include_backward": {"const": False},
-                },
-            },
+            "if": {"properties": {"target": {"not": {"pattern": "\\.[gG][gG][uU][fF]\\s*$"}}}},
+            "then": {"required": ["target", "input_spec"]},
+            "else": {"properties": {"include_backward": {"const": False}}},
             "additionalProperties": False,
         },
     },
@@ -136,22 +320,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["train_saturate", "lora", "grpo", "recommend_parallel"], "default": "lora"},
-                "target": {"type": "string"},
-                "input_spec": {"type": "string", "description": "Required for PyTorch module targets (e.g. '4,128,512')"},
-                "gpu": {"type": "string", "default": "rtx5090_measured"},
-                "dtype": {"type": "string", "default": "bf16"},
-                "base_quant": {"type": "string", "description": "Base weight quant for mode='lora' (default 'nf4') or rollout quant for mode='grpo' (default dtype)"},
-                "lora_rank": {"type": "integer", "minimum": 0, "description": "LoRA rank (>=1 for mode='lora' default 16; >=0 for mode='grpo' default 0)"},
-                "world_size": {"type": "integer", "minimum": 1, "description": "Cluster GPU count (only mode='grpo' or 'recommend_parallel')"},
-                "group_size": {"type": "integer", "default": 8, "minimum": 1, "description": "GRPO group size (only mode='grpo')"},
-                "batch_size": {"type": "integer", "minimum": 1, "description": "Batch size / prompts_per_batch (only mode='lora' or 'grpo', default 4)"},
-                "seq_len": {"type": "integer", "minimum": 1, "description": "Sequence length (only mode='lora' default 2048, or mode='grpo' >=2 splitting prompt/gen)"},
-                "prompt_len": {"type": "integer", "minimum": 1, "description": "Prompt length (only mode='grpo', default 512)"},
-                "gen_len": {"type": "integer", "minimum": 1, "description": "Generation length (only mode='grpo', default 512)"},
+                "mode": _s(enum=["train_saturate", "lora", "grpo", "recommend_parallel"], default="lora"),
+                "target": _s(), "input_spec": _s("Required for PyTorch module targets (e.g. '4,128,512')"),
+                "gpu": _s(default="rtx5090_measured"), "dtype": _s(default="bf16"),
+                "base_quant": _s("Base weight quant for mode='lora' (default 'nf4') or rollout quant for mode='grpo' (default dtype)"),
+                "lora_rank": _i(0, desc="LoRA rank (>=1 for mode='lora' default 16; >=0 for mode='grpo' default 0)"),
+                "world_size": _i(1, desc="Cluster GPU count (only mode='grpo' or 'recommend_parallel')"),
+                "group_size": _i(1, default=8, desc="GRPO group size (only mode='grpo')"),
+                "batch_size": _i(1, desc="Batch size / prompts_per_batch (only mode='lora' or 'grpo', default 4)"),
+                "seq_len": _i(1, desc="Sequence length (only mode='lora' default 2048, or mode='grpo' >=2 splitting prompt/gen)"),
+                "prompt_len": _i(1, desc="Prompt length (only mode='grpo', default 512)"),
+                "gen_len": _i(1, desc="Generation length (only mode='grpo', default 512)"),
             },
-            "required": ["target"],
-            "additionalProperties": False,
+            "required": ["target"], "additionalProperties": False,
         },
     },
     {
@@ -160,14 +341,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "'file.py:kernel_fn' or 'module:kernel_fn'"},
-                "grid": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}, "default": [128]},
-                "block_sizes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
-                "gpu": {"type": "string", "default": "rtx5090_measured"},
-                "dtype": {"type": "string", "default": "bf16"},
+                "target": _s("'file.py:kernel_fn' or 'module:kernel_fn'"),
+                "grid": {"type": "array", "minItems": 1, "items": _i(1), "default": [128]},
+                "block_sizes": {"type": "object", "additionalProperties": _i(1)},
+                "gpu": _s(default="rtx5090_measured"), "dtype": _s(default="bf16"),
             },
-            "required": ["target"],
-            "additionalProperties": False,
+            "required": ["target"], "additionalProperties": False,
         },
     },
     {
@@ -181,31 +360,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "'file.py:Class(k=v)' or 'module:factory'"},
-                "input_spec": {"type": "string", "description": "Input shape/spec e.g. '2,64,128,128' or '1,1024,512'"},
-                "gpu": {"type": "string", "default": "rtx5090_measured"},
-                "dtype": {"type": "string", "default": "bf16"},
-                "eval_mode": {"type": "boolean", "description": "Evaluate in inference mode (defaults to false when include_backward=true, else true)"},
-                "include_backward": {"type": "boolean", "default": False},
-                "recompute_policy": {
-                    "type": "string",
-                    "enum": ["auto", "store_all", "recompute_cheap"],
-                    "description": "Allowed only when include_backward=true (defaults to 'auto')",
-                },
-                "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
-                "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1, "maximum": 255},
-                "max_halo_radius": {"type": "integer", "minimum": 0},
-                "emit_tensorlean": {"type": "boolean", "default": False},
+                "target": _s("'file.py:Class(k=v)' or 'module:factory'"),
+                "input_spec": _s("Input shape/spec e.g. '2,64,128,128' or '1,1024,512'"),
+                "gpu": _s(default="rtx5090_measured"), "dtype": _s(default="bf16"),
+                "eval_mode": _b("Evaluate in inference mode (defaults to false when include_backward=true, else true)"),
+                "include_backward": _b(default=False),
+                "recompute_policy": _s("Allowed only when include_backward=true (defaults to 'auto')", enum=_RECOMPUTE_ENUM),
+                "memory_budget_mb": _n(gt=0.0), "max_regs_per_thread": _i(1, 255, default=128),
+                "max_halo_radius": _i(0), "emit_tensorlean": _b(default=False),
             },
-            "required": ["target", "input_spec"],
-            "if": {
-                "properties": {"include_backward": {"const": True}},
-                "required": ["include_backward"],
-            },
-            "else": {
-                "not": {"anyOf": [{"required": ["recompute_policy"]}, {"required": ["memory_budget_mb"]}]},
-            },
-            "additionalProperties": False,
+            "required": ["target", "input_spec"], **_BWD_GATE, "additionalProperties": False,
         },
     },
     {
@@ -218,21 +382,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "ptx_source": {"type": "string", "description": "Raw PTX source text or path to a .ptx file"},
-                "target": {"type": "string", "description": "'file.py:kernel_fn' or 'module:kernel_fn' for a @triton.jit kernel"},
-                "arch": {"type": "string", "description": "Target GPU arch (e.g. 'sm_90a', 'sm_100a', 'sm_120') or preset name"},
-                "max_dim": {"type": "integer", "default": 131072, "minimum": 1},
-                "dtype": {"type": "string", "default": "bf16"},
-                "rtol": {"type": "number", "minimum": 0.0},
-                "atol": {"type": "number", "minimum": 0.0},
-                "tol_mode": {"type": "string", "enum": ["allclose", "scaled", "equal"], "default": "allclose"},
-                "input_bound": {"type": "number", "default": 6.0, "exclusiveMinimum": 0.0},
-                "use_z3": {"type": "boolean", "default": True},
+                "ptx_source": _s("Raw PTX source text or path to a .ptx file"),
+                "target": _s("'file.py:kernel_fn' or 'module:kernel_fn' for a @triton.jit kernel"),
+                "arch": _s("Target GPU arch (e.g. 'sm_90a', 'sm_100a', 'sm_120') or preset name"),
+                "max_dim": _i(1, default=131072), "dtype": _s(default="bf16"),
+                "rtol": _n(0.0), "atol": _n(0.0),
+                "tol_mode": _s(enum=["allclose", "scaled", "equal"], default="allclose"),
+                "input_bound": _n(gt=0.0, default=6.0), "use_z3": _b(default=True),
             },
-            "oneOf": [
-                {"required": ["ptx_source"]},
-                {"required": ["target"]},
-            ],
+            "oneOf": [{"required": ["ptx_source"]}, {"required": ["target"]}],
             "additionalProperties": False,
         },
     },
@@ -247,41 +405,23 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "'file.py:Class(k=v)' or 'module:factory'"},
-                "input_spec": {"type": "string", "description": "Input shape/spec e.g. '1,256,512' or '2,64,128,128'"},
-                "gpu": {"type": "string", "default": "rtx5090_measured"},
-                "dtype": {"type": "string", "default": "bf16"},
-                "depth": {"type": "string", "enum": ["graph", "kernel", "warp", "instruction"], "default": "warp"},
-                "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
-                "eval_mode": {"type": "boolean", "description": "Defaults to false when include_backward=true, else true"},
-                "include_backward": {"type": "boolean", "default": False},
-                "recompute_policy": {
-                    "type": "string",
-                    "enum": ["auto", "store_all", "recompute_cheap"],
-                    "description": "Allowed only when include_backward=true (defaults to 'auto')",
-                },
-                "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
-                "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1, "maximum": 255},
-                "emit_triton": {"type": "boolean", "default": False},
-                "use_z3": {"type": "boolean", "default": False},
-                "ptx_source": {"type": "string"},
-                "ptxas_log": {"type": "string"},
-                "inductor_code": {"type": "string"},
-                "trace_json": {"type": "string"},
-                "ncu_csv": {"type": "string", "description": "Optional Nsight Compute CSV path or raw text for MEASURED counter reconciliation"},
-                "sass_dump": {"type": "string", "description": "Optional cuobjdump/nvdisasm SASS path or raw text"},
-                "inductor_cache": {"type": "string", "description": "Optional TorchInductor / .triton/cache directory path"},
-                "target_kernel_name": {"type": "string", "description": "Optional kernel name to bind identity in NCU/SASS reconciliation"},
+                "target": _s("'file.py:Class(k=v)' or 'module:factory'"),
+                "input_spec": _s("Input shape/spec e.g. '1,256,512' or '2,64,128,128'"),
+                "gpu": _s(default="rtx5090_measured"), "dtype": _s(default="bf16"),
+                "depth": _s(enum=["graph", "kernel", "warp", "instruction"], default="warp"),
+                "top_k": _i(1, 20, default=3),
+                "eval_mode": _b("Defaults to false when include_backward=true, else true"),
+                "include_backward": _b(default=False),
+                "recompute_policy": _s("Allowed only when include_backward=true (defaults to 'auto')", enum=_RECOMPUTE_ENUM),
+                "memory_budget_mb": _n(gt=0.0), "max_regs_per_thread": _i(1, 255, default=128),
+                "emit_triton": _b(default=False), "use_z3": _b(default=False),
+                "ptx_source": _s(), "ptxas_log": _s(), "inductor_code": _s(), "trace_json": _s(),
+                "ncu_csv": _s("Optional Nsight Compute CSV path or raw text for MEASURED counter reconciliation"),
+                "sass_dump": _s("Optional cuobjdump/nvdisasm SASS path or raw text"),
+                "inductor_cache": _s("Optional TorchInductor / .triton/cache directory path"),
+                "target_kernel_name": _s("Optional kernel name to bind identity in NCU/SASS reconciliation"),
             },
-            "required": ["target", "input_spec"],
-            "if": {
-                "properties": {"include_backward": {"const": True}},
-                "required": ["include_backward"],
-            },
-            "else": {
-                "not": {"anyOf": [{"required": ["recompute_policy"]}, {"required": ["memory_budget_mb"]}]},
-            },
-            "additionalProperties": False,
+            "required": ["target", "input_spec"], **_BWD_GATE, "additionalProperties": False,
         },
     },
     {
@@ -294,83 +434,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "oneOf": [
-                {
-                    "type": "object",
-                    "properties": {
-                        "family": {"const": "attention"},
-                        "gpu": {"type": "string", "default": "rtx5090_measured"},
-                        "dtype": {"type": "string", "default": "bf16"},
-                        "kv_dtype": {"type": "string"},
-                        "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
-                        "max_regs_per_thread": {"type": "integer", "default": 255, "minimum": 1, "maximum": 255},
-                        "batch": {"type": "integer", "minimum": 1},
-                        "num_q_heads": {"type": "integer", "minimum": 1},
-                        "num_kv_heads": {"type": "integer", "minimum": 1},
-                        "q_len": {"type": "integer", "minimum": 1},
-                        "kv_len": {"type": "integer", "minimum": 1},
-                        "head_dim": {"type": "integer", "minimum": 1},
-                        "v_head_dim": {"type": "integer", "minimum": 1},
-                        "causal": {"type": "boolean", "default": True},
-                        "mla_kv_lora_rank": {"type": "integer", "minimum": 1},
-                        "mla_rope_dim": {"type": "integer", "minimum": 1},
-                        "paged_kv_block_size": {"type": "integer", "minimum": 1},
-                    },
-                    "required": ["family"],
-                    "additionalProperties": False,
-                },
-                {
-                    "type": "object",
-                    "properties": {
-                        "family": {"const": "moe"},
-                        "gpu": {"type": "string", "default": "rtx5090_measured"},
-                        "dtype": {"type": "string", "default": "bf16"},
-                        "weight_dtype": {"type": "string"},
-                        "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
-                        "max_regs_per_thread": {"type": "integer", "default": 255, "minimum": 1, "maximum": 255},
-                        "num_experts": {"type": "integer", "minimum": 1},
-                        "total_tokens": {"type": "integer", "minimum": 1},
-                        "top_k_experts": {"type": "integer", "minimum": 1},
-                        "hidden_dim": {"type": "integer", "minimum": 1},
-                        "ffn_dim": {"type": "integer", "minimum": 1},
-                        "routing_counts": {"type": "array", "items": {"type": "integer", "minimum": 0}},
-                        "skew_factor": {"type": "number", "minimum": 1.0},
-                        "gated_mlp": {"type": "boolean", "default": True},
-                    },
-                    "required": ["family"],
-                    "additionalProperties": False,
-                },
-                {
-                    "type": "object",
-                    "properties": {
-                        "family": {"const": "reduction"},
-                        "gpu": {"type": "string", "default": "rtx5090_measured"},
-                        "dtype": {"type": "string", "default": "bf16"},
-                        "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
-                        "max_regs_per_thread": {"type": "integer", "default": 255, "minimum": 1, "maximum": 255},
-                        "op_kind": {"type": "string", "enum": ["rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"]},
-                        "num_rows": {"type": "integer", "minimum": 1},
-                        "hidden_dim": {"type": "integer", "minimum": 1},
-                    },
-                    "required": ["family"],
-                    "additionalProperties": False,
-                },
-                {
-                    "type": "object",
-                    "properties": {
-                        "family": {"const": "gemm"},
-                        "gpu": {"type": "string", "default": "rtx5090_measured"},
-                        "dtype": {"type": "string", "default": "bf16"},
-                        "top_k": {"type": "integer", "default": 3, "minimum": 1, "maximum": 20},
-                        "max_regs_per_thread": {"type": "integer", "default": 255, "minimum": 1, "maximum": 255},
-                        "batch": {"type": "integer", "minimum": 1},
-                        "m": {"type": "integer", "minimum": 1},
-                        "n": {"type": "integer", "minimum": 1},
-                        "k": {"type": "integer", "minimum": 1},
-                        "use_z3": {"type": "boolean", "default": False},
-                    },
-                    "required": ["family"],
-                    "additionalProperties": False,
-                },
+                _sched_fam("attention", {
+                    "kv_dtype": _s(), "batch": _i(1), "num_q_heads": _i(1), "num_kv_heads": _i(1),
+                    "q_len": _i(1), "kv_len": _i(1), "head_dim": _i(1), "v_head_dim": _i(1),
+                    "causal": _b(default=True), "mla_kv_lora_rank": _i(1), "mla_rope_dim": _i(1),
+                    "paged_kv_block_size": _i(1),
+                }),
+                _sched_fam("moe", {
+                    "weight_dtype": _s(), "num_experts": _i(1), "total_tokens": _i(1), "top_k_experts": _i(1),
+                    "hidden_dim": _i(1), "ffn_dim": _i(1), "routing_counts": {"type": "array", "items": _i(0)},
+                    "skew_factor": _n(1.0), "gated_mlp": _b(default=True),
+                }),
+                _sched_fam("reduction", {"op_kind": _s(enum=_RED_OP_ENUM), "num_rows": _i(1), "hidden_dim": _i(1)}),
+                _sched_fam("gemm", {"batch": _i(1), "m": _i(1), "n": _i(1), "k": _i(1), "use_z3": _b(default=False)}),
             ],
         },
     },
@@ -383,26 +459,17 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Optional PyTorch module spec to generate predictions for reconciliation"},
-                "input_spec": {"type": "string", "description": "Required when target is provided"},
-                "gpu": {"type": "string", "default": "rtx5090_measured"},
-                "dtype": {"type": "string", "default": "bf16"},
-                "ncu_csv": {"type": "string", "description": "Path or raw text of Nsight Compute CSV"},
-                "sass_dump": {"type": "string", "description": "Path or raw text of cuobjdump/nvdisasm SASS"},
-                "inductor_cache": {"type": "string", "description": "Directory path for TorchInductor debug or .triton/cache"},
-                "ptxas_log": {"type": "string", "description": "Path or raw text of ptxas --verbose output"},
-                "target_kernel_name": {"type": "string", "description": "Optional kernel name to bind identity in NCU/SASS dumps"},
+                "target": _s("Optional PyTorch module spec to generate predictions for reconciliation"),
+                "input_spec": _s("Required when target is provided"),
+                "gpu": _s(default="rtx5090_measured"), "dtype": _s(default="bf16"),
+                "ncu_csv": _s("Path or raw text of Nsight Compute CSV"),
+                "sass_dump": _s("Path or raw text of cuobjdump/nvdisasm SASS"),
+                "inductor_cache": _s("Directory path for TorchInductor debug or .triton/cache"),
+                "ptxas_log": _s("Path or raw text of ptxas --verbose output"),
+                "target_kernel_name": _s("Optional kernel name to bind identity in NCU/SASS dumps"),
             },
-            "anyOf": [
-                {"required": ["ncu_csv"]},
-                {"required": ["sass_dump"]},
-                {"required": ["inductor_cache"]},
-                {"required": ["ptxas_log"]},
-            ],
-            "dependentRequired": {
-                "target": ["input_spec"],
-                "input_spec": ["target"],
-            },
+            "anyOf": [{"required": [k]} for k in ("ncu_csv", "sass_dump", "inductor_cache", "ptxas_log")],
+            "dependentRequired": {"target": ["input_spec"], "input_spec": ["target"]},
             "additionalProperties": False,
         },
     },
@@ -415,23 +482,15 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "baseline": {"type": "string", "description": "Baseline PyTorch spec ('file.py:Class(k=v)')"},
-                "candidate": {"type": "string", "description": "Candidate PyTorch spec ('file.py:Class(k=v)')"},
-                "input_spec": {"type": "string", "description": "Input shape/spec e.g. '1,256,512'"},
-                "dtype": {"type": "string", "default": "bf16"},
-                "backend": {"type": "string", "enum": ["cuda", "cpu", "mps"]},
-                "warmup": {"type": "integer", "default": 8, "minimum": 0},
-                "iters": {"type": "integer", "default": 30, "minimum": 1},
-                "flush_l2": {"type": "boolean", "default": True},
-                "allow_shared_gpu": {"type": "boolean", "default": False},
-                "check_parity": {"type": "boolean", "default": True},
-                "rtol": {"type": "number", "minimum": 0.0},
-                "atol": {"type": "number", "minimum": 0.0},
-                "seed": {"type": "integer", "default": 0, "minimum": 0, "maximum": 9223372036854775807},
-                "max_regression_pct": {"type": "number"},
+                "baseline": _s("Baseline PyTorch spec ('file.py:Class(k=v)')"),
+                "candidate": _s("Candidate PyTorch spec ('file.py:Class(k=v)')"),
+                "input_spec": _s("Input shape/spec e.g. '1,256,512'"),
+                "dtype": _s(default="bf16"), "backend": _s(enum=["cuda", "cpu", "mps"]),
+                "warmup": _i(0, default=8), "iters": _i(1, default=30),
+                "flush_l2": _b(default=True), "allow_shared_gpu": _b(default=False), "check_parity": _b(default=True),
+                "rtol": _n(0.0), "atol": _n(0.0), "seed": _i(0, _INT64_MAX, default=0), "max_regression_pct": _n(),
             },
-            "required": ["baseline", "candidate", "input_spec"],
-            "additionalProperties": False,
+            "required": ["baseline", "candidate", "input_spec"], "additionalProperties": False,
         },
     },
     {
@@ -442,164 +501,36 @@ MCP_TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["prune", "diagnose", "session_init", "session_status", "session_eval"]},
-                "state_path": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Path to OptimizationSession JSON file"},
-                "baseline": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Baseline module/factory spec"},
-                "candidate": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Single candidate module/factory spec (for session_eval)"},
-                "candidate_id": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Candidate ID (for session_eval)"},
-                "candidates": {
-                    "type": "array",
-                    "minItems": 1,
-                    "description": "List of model specs or schedule candidate dicts for zero-GPU pruning",
-                    "items": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                },
-                "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Input shape/spec e.g. '4,128,512'"},
-                "gpu": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Target GPU preset or profile JSON path (defaults to 'rtx5090_measured' for init/prune/diagnose; optional in session_eval and if supplied must match session GPU)"},
-                "dtype": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Target numeric precision (defaults to 'bf16' for init/prune/diagnose; inherits session dtype in session_eval)"},
-                "eval_mode": {"type": "boolean", "description": "Eval mode flag (defaults to True for init/prune/diagnose; inherits session eval_mode in session_eval)"},
-                "top_k": {"type": "integer", "default": 5, "minimum": 1, "maximum": 200},
-                "min_expected_speedup_x": {"type": "number", "default": 1.0, "exclusiveMinimum": 0.0},
-                "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
-                "max_regs_per_thread": {"type": "integer", "default": 128, "minimum": 1, "maximum": 255},
-                "prune_pareto_dominated": {"type": "boolean", "default": False},
-                "measured_latency_us": {"type": "number", "exclusiveMinimum": 0.0},
-                "target_efficiency": {"type": "number", "default": 0.9, "minimum": 1e-3, "maximum": 1.0},
-                "patience_no_gain": {"type": "integer", "default": 2, "minimum": 1, "maximum": 100},
-                "min_remaining_headroom_x": {"type": "number", "default": 1.05, "minimum": 1.0},
-                "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "ncu_csv": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                "sass_dump": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                "inductor_cache": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                "inductor_code": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "backend": {"type": "string", "pattern": "^(cuda|cpu|mps|cuda:[0-9]+)$"},
-                "warmup": {"type": "integer", "default": 4, "minimum": 0},
-                "iters": {"type": "integer", "default": 12, "minimum": 1},
-                "flush_l2": {"type": "boolean", "default": True},
-                "allow_shared_gpu": {"type": "boolean", "default": False},
-                "check_parity": {"type": "boolean", "default": True},
-                "skip_prune": {"type": "boolean", "default": False},
-                "seed": {"type": "integer", "default": 0, "minimum": 0, "maximum": 9223372036854775807},
-                "notes": {"type": "string"},
-            },
+            "properties": _AUTOLOOP_PROPS,
             "required": ["action"],
             "allOf": [
-                {
-                    "if": {"properties": {"action": {"const": "session_status"}}},
-                    "then": {
-                        "required": ["action", "state_path"],
-                        "properties": {
-                            "action": {"const": "session_status"},
-                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "session_init"}}},
-                    "then": {
-                        "required": ["action", "state_path", "baseline", "input_spec"],
-                        "properties": {
-                            "action": {"const": "session_init"},
-                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "eval_mode": {"type": "boolean"},
-                            "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
-                            "max_regs_per_thread": {"type": "integer", "minimum": 1, "maximum": 255},
-                            "target_efficiency": {"type": "number", "minimum": 1e-3, "maximum": 1.0},
-                            "patience_no_gain": {"type": "integer", "minimum": 1, "maximum": 100},
-                            "min_expected_speedup_x": {"type": "number", "exclusiveMinimum": 0.0},
-                            "min_remaining_headroom_x": {"type": "number", "minimum": 1.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "session_eval"}}},
-                    "then": {
-                        "required": ["action", "state_path", "candidate_id", "baseline", "candidate", "input_spec"],
-                        "properties": {
-                            "action": {"const": "session_eval"},
-                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "candidate_id": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "candidate": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "eval_mode": {"type": "boolean"},
-                            "backend": {"type": "string", "pattern": "^(cuda|cpu|mps|cuda:[0-9]+)$"},
-                            "warmup": {"type": "integer", "minimum": 0},
-                            "iters": {"type": "integer", "minimum": 1},
-                            "flush_l2": {"type": "boolean"},
-                            "allow_shared_gpu": {"type": "boolean"},
-                            "check_parity": {"type": "boolean"},
-                            "seed": {"type": "integer", "minimum": 0, "maximum": 9223372036854775807},
-                            "skip_prune": {"type": "boolean"},
-                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ncu_csv": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                            "sass_dump": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                            "inductor_cache": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                            "notes": {"type": "string"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "prune"}}},
-                    "then": {
-                        "required": ["action", "baseline", "candidates", "input_spec"],
-                        "properties": {
-                            "action": {"const": "prune"},
-                            "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "candidates": {
-                                "type": "array",
-                                "minItems": 1,
-                                "items": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                            },
-                            "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "eval_mode": {"type": "boolean"},
-                            "top_k": {"type": "integer", "minimum": 1, "maximum": 200},
-                            "min_expected_speedup_x": {"type": "number", "exclusiveMinimum": 0.0},
-                            "memory_budget_mb": {"type": "number", "exclusiveMinimum": 0.0},
-                            "max_regs_per_thread": {"type": "integer", "minimum": 1, "maximum": 255},
-                            "prune_pareto_dominated": {"type": "boolean"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "diagnose"}}},
-                    "then": {
-                        "required": ["action", "baseline", "input_spec"],
-                        "properties": {
-                            "action": {"const": "diagnose"},
-                            "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "eval_mode": {"type": "boolean"},
-                            "measured_latency_us": {"type": "number", "exclusiveMinimum": 0.0},
-                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ncu_csv": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                            "sass_dump": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                            "inductor_cache": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object", "minProperties": 1}]},
-                            "inductor_code": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "target_efficiency": {"type": "number", "minimum": 1e-3, "maximum": 1.0},
-                            "patience_no_gain": {"type": "integer", "minimum": 1, "maximum": 100},
-                            "min_remaining_headroom_x": {"type": "number", "minimum": 1.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
+                _act_branch("session_status", _AUTOLOOP_PROPS, ["state_path"], req=["state_path"]),
+                _act_branch(
+                    "session_init", _AUTOLOOP_PROPS,
+                    ["state_path", "baseline", "input_spec", "gpu", "dtype", "eval_mode", "memory_budget_mb",
+                     "max_regs_per_thread", "target_efficiency", "patience_no_gain", "min_expected_speedup_x", "min_remaining_headroom_x"],
+                    req=["state_path", "baseline", "input_spec"],
+                ),
+                _act_branch(
+                    "session_eval", _AUTOLOOP_PROPS,
+                    ["state_path", "candidate_id", "baseline", "candidate", "input_spec", "gpu", "dtype", "eval_mode",
+                     "backend", "warmup", "iters", "flush_l2", "allow_shared_gpu", "check_parity", "seed", "skip_prune",
+                     "ptx_source", "ptxas_log", "ncu_csv", "sass_dump", "inductor_cache", "notes"],
+                    req=["state_path", "candidate_id", "baseline", "candidate", "input_spec"],
+                ),
+                _act_branch(
+                    "prune", _AUTOLOOP_PROPS,
+                    ["baseline", "candidates", "input_spec", "gpu", "dtype", "eval_mode", "top_k",
+                     "min_expected_speedup_x", "memory_budget_mb", "max_regs_per_thread", "prune_pareto_dominated"],
+                    req=["baseline", "candidates", "input_spec"],
+                ),
+                _act_branch(
+                    "diagnose", _AUTOLOOP_PROPS,
+                    ["baseline", "input_spec", "gpu", "dtype", "eval_mode", "measured_latency_us",
+                     "ptx_source", "ptxas_log", "ncu_csv", "sass_dump", "inductor_cache", "inductor_code",
+                     "target_efficiency", "patience_no_gain", "min_remaining_headroom_x"],
+                    req=["baseline", "input_spec"],
+                ),
             ],
             "additionalProperties": False,
         },
@@ -613,19 +544,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "baseline": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "candidate": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "input_spec": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "dtype": {"type": "string", "default": "bf16", "minLength": 1, "pattern": "\\S"},
-                "backend": {"type": "string", "pattern": "^(cuda|cpu|mps|cuda:[0-9]+)$"},
-                "rtol": {"type": "number", "minimum": 0.0},
-                "atol": {"type": "number", "minimum": 0.0},
-                "seed": {"type": "integer", "default": 0, "minimum": 0, "maximum": 9223372036854775807},
-                "eval_mode": {"type": "boolean", "default": True},
-                "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
+                "baseline": _ns(), "candidate": _ns(), "input_spec": _ns(),
+                "dtype": _ns(default="bf16"), "backend": _s(pattern=_BACKEND_RE),
+                "rtol": _n(0.0), "atol": _n(0.0), "seed": _i(0, _INT64_MAX, default=0),
+                "eval_mode": _b(default=True), "ptx_source": _ns(),
             },
-            "required": ["baseline", "candidate", "input_spec"],
-            "additionalProperties": False,
+            "required": ["baseline", "candidate", "input_spec"], "additionalProperties": False,
         },
     },
     {
@@ -638,201 +562,35 @@ MCP_TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["numbers", "train", "recommend_train", "serve", "reconcile"]},
-                "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "gpu": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "gb200"},
-                "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "storage": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "world_size": {"type": "integer", "minimum": 1, "default": 1024},
-                "quant": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "prompt_len": {"type": "integer", "minimum": 1},
-                "kv_dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "cross_dc_rtt_ms": {"type": "number", "exclusiveMinimum": 0.0},
-                "dp": {"type": "integer", "minimum": 1},
-                "tp": {"type": "integer", "minimum": 1},
-                "pp": {"type": "integer", "minimum": 1},
-                "cp": {"type": "integer", "minimum": 1},
-                "ep": {"type": "integer", "minimum": 1},
-                "zero_stage": {"type": "integer", "minimum": 0, "maximum": 3},
-                "seq_len": {"type": "integer", "minimum": 1},
-                "global_batch_seqs": {"type": "integer", "minimum": 1},
-                "micro_batch_seqs": {"type": "integer", "minimum": 1},
-                "pipeline_schedule": {"type": "string", "enum": ["1f1b", "interleaved_1f1b", "zero_bubble", "dualpipe"]},
-                "vpp_chunks": {"type": "integer", "minimum": 1},
-                "deepep_overlap": {"type": "boolean"},
-                "sequence_parallel": {"type": "boolean"},
-                "activation_checkpointing": {"type": "string", "enum": ["none", "selective", "full"]},
-                "moe_skew_factor": {"type": "number", "minimum": 1.0},
-                "checkpoint_mode": {"type": "string", "enum": ["async_local_nvme", "async_parallel_fs", "sync_parallel_fs", "sync_object_store"]},
-                "gpu_afr": {"type": "number", "minimum": 0.0, "maximum": 20.0},
-                "restart_recovery_min": {"type": "number", "minimum": 0.0},
-                "rank_jitter_cv": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                "use_z3": {"type": "boolean"},
-                "min_goodput_mfu_pct": {"type": "number", "minimum": 0.0, "maximum": 100.0},
-                "min_ettr": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
-                "mode": {"type": "string", "enum": ["auto", "colocated", "pd_disaggregated"]},
-                "prefill_tp": {"type": "integer", "minimum": 1},
-                "prefill_ep": {"type": "integer", "minimum": 1},
-                "decode_tp": {"type": "integer", "minimum": 1},
-                "decode_ep": {"type": "integer", "minimum": 1},
-                "prompt_len_cv": {"type": "number", "minimum": 0.0, "maximum": 5.0},
-                "gen_len": {"type": "integer", "minimum": 1},
-                "gen_len_cv": {"type": "number", "minimum": 0.0, "maximum": 5.0},
-                "request_mix": {"type": "array", "minItems": 1, "items": {"type": "object"}},
-                "arrival_qps": {"type": "number", "exclusiveMinimum": 0.0},
-                "ttft_p99_slo_ms": {"type": "number", "exclusiveMinimum": 0.0},
-                "tpot_p99_slo_ms": {"type": "number", "exclusiveMinimum": 0.0},
-                "base_prefix_hit_rate": {"type": "number", "minimum": 0.0, "maximum": 0.99},
-                "prefix_router": {"type": "string", "enum": ["kv_aware_hash", "round_robin"]},
-                "kv_transfer_path": {"type": "string", "enum": ["auto", "scale_up_nvlink", "leaf_rdma_nixl", "spine_rdma_nixl"]},
-                "layerwise_kv_transfer": {"type": "boolean"},
-                "chunked_prefill": {"type": "boolean"},
-                "loop_depth_dist": {"type": "object", "minProperties": 1},
-                "depth_batching_mode": {"type": "string", "enum": ["compare", "synchronous", "continuous_depth"]},
-                "prediction": {"type": "object"},
-                "nccl_trace": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
-                "flight_recorder": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
-                "training_log": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
-                "serving_log": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
-                "tolerance_pct": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 200.0},
-            },
+            "properties": _CLUSTER_PROPS,
             "required": ["action"],
             "allOf": [
-                {
-                    "if": {"properties": {"action": {"const": "numbers"}}},
-                    "then": {
-                        "properties": {
-                            "action": {"const": "numbers"},
-                            "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "storage": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "world_size": {"type": "integer", "minimum": 1},
-                            "prompt_len": {"type": "integer", "minimum": 1},
-                            "kv_dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "cross_dc_rtt_ms": {"type": "number", "exclusiveMinimum": 0.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "train"}}},
-                    "then": {
-                        "required": ["action", "model"],
-                        "properties": {
-                            "action": {"const": "train"},
-                            "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "storage": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "world_size": {"type": "integer", "minimum": 1},
-                            "dp": {"type": "integer", "minimum": 1},
-                            "tp": {"type": "integer", "minimum": 1},
-                            "pp": {"type": "integer", "minimum": 1},
-                            "cp": {"type": "integer", "minimum": 1},
-                            "ep": {"type": "integer", "minimum": 1},
-                            "zero_stage": {"type": "integer", "minimum": 0, "maximum": 3},
-                            "seq_len": {"type": "integer", "minimum": 1},
-                            "global_batch_seqs": {"type": "integer", "minimum": 1},
-                            "micro_batch_seqs": {"type": "integer", "minimum": 1},
-                            "quant": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "pipeline_schedule": {"type": "string", "enum": ["1f1b", "interleaved_1f1b", "zero_bubble", "dualpipe"]},
-                            "vpp_chunks": {"type": "integer", "minimum": 1},
-                            "deepep_overlap": {"type": "boolean"},
-                            "sequence_parallel": {"type": "boolean"},
-                            "activation_checkpointing": {"type": "string", "enum": ["none", "selective", "full"]},
-                            "moe_skew_factor": {"type": "number", "minimum": 1.0},
-                            "checkpoint_mode": {"type": "string", "enum": ["async_local_nvme", "async_parallel_fs", "sync_parallel_fs", "sync_object_store"]},
-                            "gpu_afr": {"type": "number", "minimum": 0.0, "maximum": 20.0},
-                            "restart_recovery_min": {"type": "number", "minimum": 0.0},
-                            "rank_jitter_cv": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                            "use_z3": {"type": "boolean"},
-                            "min_goodput_mfu_pct": {"type": "number", "minimum": 0.0, "maximum": 100.0},
-                            "min_ettr": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "recommend_train"}}},
-                    "then": {
-                        "required": ["action", "model"],
-                        "properties": {
-                            "action": {"const": "recommend_train"},
-                            "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "storage": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "world_size": {"type": "integer", "minimum": 1},
-                            "seq_len": {"type": "integer", "minimum": 1},
-                            "global_batch_seqs": {"type": "integer", "minimum": 1},
-                            "quant": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "serve"}}},
-                    "then": {
-                        "required": ["action", "model"],
-                        "properties": {
-                            "action": {"const": "serve"},
-                            "model": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "topology": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "world_size": {"type": "integer", "minimum": 1},
-                            "quant": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "mode": {"type": "string", "enum": ["auto", "colocated", "pd_disaggregated"]},
-                            "prefill_tp": {"type": "integer", "minimum": 1},
-                            "prefill_ep": {"type": "integer", "minimum": 1},
-                            "decode_tp": {"type": "integer", "minimum": 1},
-                            "decode_ep": {"type": "integer", "minimum": 1},
-                            "prompt_len": {"type": "integer", "minimum": 1},
-                            "prompt_len_cv": {"type": "number", "minimum": 0.0, "maximum": 5.0},
-                            "gen_len": {"type": "integer", "minimum": 1},
-                            "gen_len_cv": {"type": "number", "minimum": 0.0, "maximum": 5.0},
-                            "request_mix": {"type": "array", "minItems": 1, "items": {"type": "object"}},
-                            "arrival_qps": {"type": "number", "exclusiveMinimum": 0.0},
-                            "ttft_p99_slo_ms": {"type": "number", "exclusiveMinimum": 0.0},
-                            "tpot_p99_slo_ms": {"type": "number", "exclusiveMinimum": 0.0},
-                            "base_prefix_hit_rate": {"type": "number", "minimum": 0.0, "maximum": 0.99},
-                            "prefix_router": {"type": "string", "enum": ["kv_aware_hash", "round_robin"]},
-                            "kv_transfer_path": {"type": "string", "enum": ["auto", "scale_up_nvlink", "leaf_rdma_nixl", "spine_rdma_nixl"]},
-                            "layerwise_kv_transfer": {"type": "boolean"},
-                            "chunked_prefill": {"type": "boolean"},
-                            "moe_skew_factor": {"type": "number", "minimum": 1.0},
-                            "rank_jitter_cv": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                            "loop_depth_dist": {"type": "object", "minProperties": 1},
-                            "depth_batching_mode": {"type": "string", "enum": ["compare", "synchronous", "continuous_depth"]},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "reconcile"}}},
-                    "then": {
-                        "required": ["action"],
-                        "anyOf": [
-                            {"required": ["nccl_trace"]},
-                            {"required": ["flight_recorder"]},
-                            {"required": ["training_log"]},
-                            {"required": ["serving_log"]},
-                        ],
-                        "properties": {
-                            "action": {"const": "reconcile"},
-                            "prediction": {"type": "object"},
-                            "nccl_trace": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
-                            "flight_recorder": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
-                            "training_log": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
-                            "serving_log": {"anyOf": [{"type": "string", "minLength": 1, "pattern": "\\S"}, {"type": "object"}, {"type": "array"}]},
-                            "tolerance_pct": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 200.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
+                _act_branch("numbers", _CLUSTER_PROPS, ["model", "gpu", "topology", "storage", "world_size", "prompt_len", "kv_dtype", "cross_dc_rtt_ms"]),
+                _act_branch(
+                    "train", _CLUSTER_PROPS,
+                    ["model", "gpu", "topology", "storage", "world_size", "dp", "tp", "pp", "cp", "ep", "zero_stage",
+                     "seq_len", "global_batch_seqs", "micro_batch_seqs", "quant", "pipeline_schedule", "vpp_chunks",
+                     "deepep_overlap", "sequence_parallel", "activation_checkpointing", "moe_skew_factor",
+                     "checkpoint_mode", "gpu_afr", "restart_recovery_min", "rank_jitter_cv", "use_z3",
+                     "min_goodput_mfu_pct", "min_ettr"],
+                    req=["model"],
+                ),
+                _act_branch("recommend_train", _CLUSTER_PROPS, ["model", "gpu", "topology", "storage", "world_size", "seq_len", "global_batch_seqs", "quant", "top_k"], req=["model"]),
+                _act_branch(
+                    "serve", _CLUSTER_PROPS,
+                    ["model", "gpu", "topology", "world_size", "quant", "mode", "prefill_tp", "prefill_ep",
+                     "decode_tp", "decode_ep", "prompt_len", "prompt_len_cv", "gen_len", "gen_len_cv", "request_mix",
+                     "arrival_qps", "ttft_p99_slo_ms", "tpot_p99_slo_ms", "base_prefix_hit_rate", "prefix_router",
+                     "kv_transfer_path", "layerwise_kv_transfer", "chunked_prefill", "moe_skew_factor",
+                     "rank_jitter_cv", "loop_depth_dist", "depth_batching_mode"],
+                    req=["model"],
+                ),
+                _act_branch(
+                    "reconcile", _CLUSTER_PROPS,
+                    ["prediction", "nccl_trace", "flight_recorder", "training_log", "serving_log", "tolerance_pct"],
+                    req=[],
+                    extra={"anyOf": [{"required": [k]} for k in ("nccl_trace", "flight_recorder", "training_log", "serving_log")]},
+                ),
             ],
         },
     },
@@ -846,136 +604,25 @@ MCP_TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["launch", "scaffold", "iterate"]},
-                "gpu": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "rtx5090_measured"},
-                "kernel_est_us": {"type": "number", "minimum": 0.0},
-                "kernel_floor_us": {"type": "number", "exclusiveMinimum": 0.0},
-                "measured_us": {"type": "number", "exclusiveMinimum": 0.0},
-                "num_kernels_in_chain": {"type": "integer", "minimum": 1, "default": 1},
-                "static_shapes": {"type": "boolean", "default": True},
-                "has_host_sync": {"type": "boolean", "default": False},
-                "homogeneous_batch_launches": {"type": "boolean", "default": False},
-                "can_fuse_megakernel": {"type": "boolean", "default": False},
-                "smem_union_kb": {"type": "number", "minimum": 0.0},
-                "regs_union": {"type": "integer", "minimum": 1, "maximum": 512},
-                "family": {"type": "string", "enum": ["gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel"]},
-                "dtype": {"type": "string", "minLength": 1, "pattern": "\\S", "default": "bf16"},
-                "backend": {"type": "string", "enum": ["triton", "cuda"], "default": "triton"},
-                "include_launch_wrapper": {"type": "boolean", "default": True},
-                "max_regs_per_thread": {"type": "integer", "minimum": 1, "maximum": 255, "default": 255},
-                "m": {"type": "integer", "minimum": 1},
-                "n": {"type": "integer", "minimum": 1},
-                "k": {"type": "integer", "minimum": 1},
-                "batch": {"type": "integer", "minimum": 1},
-                "num_q_heads": {"type": "integer", "minimum": 1},
-                "num_kv_heads": {"type": "integer", "minimum": 1},
-                "q_len": {"type": "integer", "minimum": 1},
-                "kv_len": {"type": "integer", "minimum": 1},
-                "head_dim": {"type": "integer", "minimum": 1},
-                "causal": {"type": "boolean"},
-                "op_kind": {"type": "string", "enum": ["rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"]},
-                "num_rows": {"type": "integer", "minimum": 1},
-                "hidden_dim": {"type": "integer", "minimum": 1},
-                "recurrent_steps": {"type": "integer", "minimum": 2, "maximum": 256},
-                "num_experts": {"type": "integer", "minimum": 1},
-                "total_tokens": {"type": "integer", "minimum": 1},
-                "top_k_experts": {"type": "integer", "minimum": 1},
-                "ffn_dim": {"type": "integer", "minimum": 1},
-                "skew_factor": {"type": "number", "minimum": 1.0},
-                "current_launch_mode": {"type": "string", "enum": ["eager_triton_python", "eager_cpp_aot_launcher", "cuda_graph_capture", "pdl_cuda_graph_chain", "grouped_single_launch", "persistent_megakernel"]},
-                "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
-                "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "ncu_csv": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "sass_dump": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                "error_report": {"type": "object"},
-                "bench_report": {"type": "object"},
-                "schedule_hint": {"type": "object"},
-            },
+            "properties": _FORGE_PROPS,
             "required": ["action"],
             "allOf": [
-                {
-                    "if": {"properties": {"action": {"const": "launch"}}},
-                    "then": {
-                        "required": ["action", "kernel_est_us"],
-                        "properties": {
-                            "action": {"const": "launch"},
-                            "kernel_est_us": {"type": "number", "minimum": 0.0},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "num_kernels_in_chain": {"type": "integer", "minimum": 1},
-                            "static_shapes": {"type": "boolean"},
-                            "has_host_sync": {"type": "boolean"},
-                            "homogeneous_batch_launches": {"type": "boolean"},
-                            "can_fuse_megakernel": {"type": "boolean"},
-                            "smem_union_kb": {"type": "number", "minimum": 0.0},
-                            "regs_union": {"type": "integer", "minimum": 1, "maximum": 512},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "scaffold"}}},
-                    "then": {
-                        "required": ["action", "family"],
-                        "properties": {
-                            "action": {"const": "scaffold"},
-                            "family": {"type": "string", "enum": ["gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel"]},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "backend": {"type": "string", "enum": ["triton", "cuda"]},
-                            "include_launch_wrapper": {"type": "boolean"},
-                            "static_shapes": {"type": "boolean"},
-                            "max_regs_per_thread": {"type": "integer", "minimum": 1, "maximum": 255},
-                            "m": {"type": "integer", "minimum": 1},
-                            "n": {"type": "integer", "minimum": 1},
-                            "k": {"type": "integer", "minimum": 1},
-                            "batch": {"type": "integer", "minimum": 1},
-                            "num_q_heads": {"type": "integer", "minimum": 1},
-                            "num_kv_heads": {"type": "integer", "minimum": 1},
-                            "q_len": {"type": "integer", "minimum": 1},
-                            "kv_len": {"type": "integer", "minimum": 1},
-                            "head_dim": {"type": "integer", "minimum": 1},
-                            "causal": {"type": "boolean"},
-                            "op_kind": {"type": "string", "enum": ["rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"]},
-                            "num_rows": {"type": "integer", "minimum": 1},
-                            "hidden_dim": {"type": "integer", "minimum": 1},
-                            "recurrent_steps": {"type": "integer", "minimum": 2, "maximum": 256},
-                            "num_experts": {"type": "integer", "minimum": 1},
-                            "total_tokens": {"type": "integer", "minimum": 1},
-                            "top_k_experts": {"type": "integer", "minimum": 1},
-                            "ffn_dim": {"type": "integer", "minimum": 1},
-                            "skew_factor": {"type": "number", "minimum": 1.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "iterate"}}},
-                    "then": {
-                        "required": ["action", "kernel_floor_us"],
-                        "properties": {
-                            "action": {"const": "iterate"},
-                            "kernel_floor_us": {"type": "number", "exclusiveMinimum": 0.0},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "measured_us": {"type": "number", "exclusiveMinimum": 0.0},
-                            "current_launch_mode": {"type": "string", "enum": ["eager_triton_python", "eager_cpp_aot_launcher", "cuda_graph_capture", "pdl_cuda_graph_chain", "grouped_single_launch", "persistent_megakernel"]},
-                            "num_kernels_in_chain": {"type": "integer", "minimum": 1},
-                            "static_shapes": {"type": "boolean"},
-                            "homogeneous_batch_launches": {"type": "boolean"},
-                            "can_fuse_megakernel": {"type": "boolean"},
-                            "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
-                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ncu_csv": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "sass_dump": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "error_report": {"type": "object"},
-                            "bench_report": {"type": "object"},
-                            "schedule_hint": {"type": "object"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
+                _act_branch("launch", _FORGE_PROPS, ["kernel_est_us", "gpu", "num_kernels_in_chain", "static_shapes", "has_host_sync", "homogeneous_batch_launches", "can_fuse_megakernel", "smem_union_kb", "regs_union"], req=["kernel_est_us"]),
+                _act_branch(
+                    "scaffold", _FORGE_PROPS,
+                    ["family", "gpu", "dtype", "backend", "include_launch_wrapper", "static_shapes", "max_regs_per_thread",
+                     "m", "n", "k", "batch", "num_q_heads", "num_kv_heads", "q_len", "kv_len", "head_dim", "causal",
+                     "op_kind", "num_rows", "hidden_dim", "recurrent_steps", "num_experts", "total_tokens",
+                     "top_k_experts", "ffn_dim", "skew_factor"],
+                    req=["family"],
+                ),
+                _act_branch(
+                    "iterate", _FORGE_PROPS,
+                    ["kernel_floor_us", "gpu", "measured_us", "current_launch_mode", "num_kernels_in_chain",
+                     "static_shapes", "homogeneous_batch_launches", "can_fuse_megakernel", "target_efficiency",
+                     "ptx_source", "ptxas_log", "ncu_csv", "sass_dump", "error_report", "bench_report", "schedule_hint"],
+                    req=["kernel_floor_us"],
+                ),
             ],
         },
     },
@@ -991,123 +638,18 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["action"],
-            "properties": {
-                "action": {"type": "string", "enum": ["egraph", "expr", "einsum", "semiring", "fx", "recurrence_fx"]},
-            },
+            "properties": {"action": _s(enum=["egraph", "expr", "einsum", "semiring", "fx", "recurrence_fx"])},
             "allOf": [
-                {
-                    "if": {"properties": {"action": {"const": "egraph"}}},
-                    "then": {
-                        "required": ["action", "preset"],
-                        "properties": {
-                            "action": {"const": "egraph"},
-                            "preset": {
-                                "type": "string",
-                                "enum": [
-                                    "mla_decode", "mla_output", "lora_linear", "norm_linear_chain",
-                                    "layernorm_linear", "softmax_scale_absorb", "kronecker_layer",
-                                    "woodbury_solve", "conv_winograd_stability", "variance_stability", "strassen_check",
-                                ],
-                            },
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "eval_mode": {"type": "boolean"},
-                            "verify_numeric": {"type": "boolean"},
-                            "max_rel_error_budget": {"type": "number", "exclusiveMinimum": 0.0},
-                            "batch_tokens": {"type": "integer", "minimum": 1},
-                            "seq_len": {"type": "integer", "minimum": 1},
-                            "hidden_dim": {"type": "integer", "minimum": 2},
-                            "latent_dim": {"type": "integer", "minimum": 1},
-                            "rank": {"type": "integer", "minimum": 1},
-                            "kernel_size": {"type": "integer", "minimum": 1},
-                            "mean_to_std_ratio": {"type": "number", "minimum": 0.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "einsum"}}},
-                    "then": {
-                        "required": ["action", "equation", "dim_sizes"],
-                        "properties": {
-                            "action": {"const": "einsum"},
-                            "equation": {"type": "string", "minLength": 3, "pattern": "->"},
-                            "dim_sizes": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "atomic_dims": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1}},
-                            "verify_z3": {"type": "boolean"},
-                            "emit_code": {"type": "boolean"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "expr"}}},
-                    "then": {
-                        "required": ["action", "expression", "tensors"],
-                        "properties": {
-                            "action": {"const": "expr"},
-                            "expression": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "tensors": {"type": "object"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "eval_mode": {"type": "boolean"},
-                            "verify_numeric": {"type": "boolean"},
-                            "max_rel_error_budget": {"type": "number", "exclusiveMinimum": 0.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "semiring"}}},
-                    "then": {
-                        "required": ["action", "kind"],
-                        "properties": {
-                            "action": {"const": "semiring"},
-                            "kind": {"type": "string", "enum": ["linear_recurrence", "ssm", "mamba2", "linear_attention", "gla", "nonlinear_recurrence", "online_monoid"]},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "batch": {"type": "integer", "minimum": 1},
-                            "seq_len": {"type": "integer", "minimum": 2},
-                            "hidden_dim": {"type": "integer", "minimum": 1},
-                            "state_dim": {"type": "integer", "minimum": 1},
-                            "op_kind": {"type": "string", "enum": ["softmax", "attention", "layernorm", "welford_variance", "logsumexp"]},
-                            "emit_scaffold": {"type": "boolean"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "fx"}}},
-                    "then": {
-                        "required": ["action", "target", "input_shape"],
-                        "properties": {
-                            "action": {"const": "fx"},
-                            "target": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "input_shape": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "verify_numeric": {"type": "boolean"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "recurrence_fx"}}},
-                    "then": {
-                        "required": ["action", "target", "input_shape"],
-                        "properties": {
-                            "action": {"const": "recurrence_fx"},
-                            "target": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "input_shape": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "emit_scaffold": {"type": "boolean"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
+                _act_branch("egraph", _DISCOVER_PROPS, ["preset", "gpu", "dtype", "eval_mode", "verify_numeric", "max_rel_error_budget", "batch_tokens", "seq_len", "hidden_dim", "latent_dim", "rank", "kernel_size", "mean_to_std_ratio"], req=["preset"]),
+                _act_branch("einsum", _DISCOVER_PROPS, ["equation", "dim_sizes", "gpu", "dtype", "atomic_dims", "verify_z3", "emit_code"], req=["equation", "dim_sizes"]),
+                _act_branch("expr", _DISCOVER_PROPS, ["expression", "tensors", "gpu", "dtype", "eval_mode", "verify_numeric", "max_rel_error_budget"], req=["expression", "tensors"]),
+                _act_branch(
+                    "semiring",
+                    {k: _DISCOVER_PROPS[k] for k in ("kind", "gpu", "dtype", "batch", "hidden_dim", "state_dim", "op_kind", "emit_scaffold")} | {"seq_len": _i(2), "hidden_dim": _i(1)},
+                    req=["kind"],
+                ),
+                _act_branch("fx", _DISCOVER_PROPS, ["target", "input_shape", "gpu", "dtype", "verify_numeric"], req=["target", "input_shape"]),
+                _act_branch("recurrence_fx", _DISCOVER_PROPS, ["target", "input_shape", "gpu", "dtype", "emit_scaffold"], req=["target", "input_shape"]),
             ],
         },
     },
@@ -1122,111 +664,14 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["action"],
-            "properties": {
-                "action": {"type": "string", "enum": ["plan", "init", "propose", "record", "mutate", "status"]},
-            },
+            "properties": {"action": _s(enum=["plan", "init", "propose", "record", "mutate", "status"])},
             "allOf": [
-                {
-                    "if": {"properties": {"action": {"const": "plan"}}},
-                    "then": {
-                        "required": ["action", "spec"],
-                        "properties": {
-                            "action": {"const": "plan"},
-                            "spec": {"type": "object"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
-                            "max_candidates": {"type": "integer", "minimum": 1, "maximum": 16},
-                            "verify_numeric": {"type": "boolean"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "init"}}},
-                    "then": {
-                        "required": ["action", "state_path", "spec"],
-                        "properties": {
-                            "action": {"const": "init"},
-                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "spec": {"type": "object"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
-                            "max_rounds": {"type": "integer", "minimum": 1, "maximum": 200},
-                            "patience": {"type": "integer", "minimum": 1, "maximum": 50},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "propose"}}},
-                    "then": {
-                        "required": ["action", "state_path"],
-                        "properties": {
-                            "action": {"const": "propose"},
-                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "batch_size": {"type": "integer", "minimum": 1, "maximum": 16},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "record"}}},
-                    "then": {
-                        "required": ["action", "state_path", "candidate_id", "measured_us"],
-                        "properties": {
-                            "action": {"const": "record"},
-                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "candidate_id": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "measured_us": {"type": "number", "exclusiveMinimum": 0.0},
-                            "parity_passed": {"type": "boolean"},
-                            "max_abs_diff": {"type": "number", "minimum": 0.0},
-                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "sass_dump": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ncu_csv": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "error_report": {"type": "object"},
-                            "bench_report": {"type": "object"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "mutate"}}},
-                    "then": {
-                        "required": ["action", "spec", "current_config"],
-                        "properties": {
-                            "action": {"const": "mutate"},
-                            "spec": {"type": "object"},
-                            "current_config": {"type": "object"},
-                            "gpu": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "dtype": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "floor_us": {"type": "number", "exclusiveMinimum": 0.0},
-                            "measured_us": {"type": "number", "exclusiveMinimum": 0.0},
-                            "ptx_source": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ptxas_log": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "sass_dump": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "ncu_csv": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                            "error_report": {"type": "object"},
-                            "bench_report": {"type": "object"},
-                            "schedule_hint": {"type": "object"},
-                            "target_efficiency": {"type": "number", "minimum": 0.1, "maximum": 1.0},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
-                {
-                    "if": {"properties": {"action": {"const": "status"}}},
-                    "then": {
-                        "required": ["action", "state_path"],
-                        "properties": {
-                            "action": {"const": "status"},
-                            "state_path": {"type": "string", "minLength": 1, "pattern": "\\S"},
-                        },
-                        "additionalProperties": False,
-                    },
-                },
+                _act_branch("plan", _AUTOOPT_PROPS, ["spec", "gpu", "dtype", "target_efficiency", "max_candidates", "verify_numeric"], req=["spec"]),
+                _act_branch("init", _AUTOOPT_PROPS, ["state_path", "spec", "gpu", "dtype", "target_efficiency", "max_rounds", "patience"], req=["state_path", "spec"]),
+                _act_branch("propose", _AUTOOPT_PROPS, ["state_path", "batch_size"], req=["state_path"]),
+                _act_branch("record", _AUTOOPT_PROPS, ["state_path", "candidate_id", "measured_us", "parity_passed", "max_abs_diff", "ptx_source", "ptxas_log", "sass_dump", "ncu_csv", "error_report", "bench_report"], req=["state_path", "candidate_id", "measured_us"]),
+                _act_branch("mutate", _AUTOOPT_PROPS, ["spec", "current_config", "gpu", "dtype", "floor_us", "measured_us", "ptx_source", "ptxas_log", "sass_dump", "ncu_csv", "error_report", "bench_report", "schedule_hint", "target_efficiency"], req=["spec", "current_config"]),
+                _act_branch("status", _AUTOOPT_PROPS, ["state_path"], req=["state_path"]),
             ],
         },
     },
@@ -1290,6 +735,64 @@ def _is_llm_target(target: str) -> bool:
     from .subcommands import _is_llm_like
 
     return _is_llm_like(target)
+
+
+def _opt_nonempty_str(args: dict[str, Any], key: str) -> str | None:
+    return _req_nonempty_str(args, key) if key in args else None
+
+
+def _opt_raw_str(args: dict[str, Any], key: str) -> str | None:
+    if key not in args:
+        return None
+    v = args[key]
+    if not isinstance(v, str) or not v.strip():
+        raise ValueError(f"{key} must be a non-empty string if provided")
+    v_strip = v.strip()
+    return v_strip if ("\n" not in v and "\r" not in v and os.path.isfile(v_strip)) else v
+
+
+def _opt_str_or_map(args: dict[str, Any], key: str, *, raw_text: bool = False) -> str | dict[str, Any] | None:
+    if key not in args:
+        return None
+    v = args[key]
+    if isinstance(v, dict):
+        if not v:
+            raise ValueError(f"{key} must be a non-empty string or non-empty object if provided")
+        return v
+    if isinstance(v, str) and v.strip():
+        v_strip = v.strip()
+        if raw_text and ("\n" in v or "\r" in v or not os.path.isfile(v_strip)):
+            return v
+        return v_strip
+    raise ValueError(f"{key} must be a non-empty string or non-empty object if provided")
+
+
+def _opt_backend(args: dict[str, Any]) -> str | None:
+    if "backend" not in args:
+        return None
+    bv = args["backend"]
+    if isinstance(bv, str):
+        bs = bv.strip().lower()
+        if bs in ("cuda", "cpu", "mps"):
+            return bs
+        if bs.startswith("cuda:") and bs.split(":", 1)[1].isdigit():
+            return f"cuda:{int(bs.split(':', 1)[1])}"
+    raise ValueError(f"backend must be 'cuda', 'cpu', 'mps', or 'cuda:<idx>', got {bv!r}")
+
+
+def _materialize_fx_inputs(raw_in: str) -> Any:
+    import torch
+    from .cli import parse_input_spec
+
+    segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
+    if not segs:
+        raise ValueError(f"'input_shape' must contain at least one shape spec, got {raw_in!r}")
+
+    def _one(seg_s: str) -> Any:
+        sp = parse_input_spec(seg_s)
+        return torch.randn(tuple(sp.shape), dtype=torch.float32) if torch.is_tensor(sp) else torch.randn(*sp)
+
+    return tuple(_one(seg) for seg in segs) if len(segs) > 1 else _one(segs[0])
 
 
 def _reject_unknown_keys(args: dict[str, Any], allowed: set[str] | frozenset[str], tool_name: str) -> None:
@@ -1759,63 +1262,37 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         from .meter import _parse_dtype
         from .optimizer import VALID_DEPTHS, optimize_module
 
-        allowed = {
-            "target", "input_spec", "gpu", "dtype", "depth", "top_k", "eval_mode",
-            "include_backward", "recompute_policy", "memory_budget_mb",
-            "max_regs_per_thread", "emit_triton", "use_z3",
-            "ptx_source", "ptxas_log", "inductor_code", "trace_json",
-            "ncu_csv", "sass_dump", "inductor_cache", "target_kernel_name",
-        }
-        unknown = set(args.keys()) - allowed
-        if unknown:
-            raise ValueError(f"unknown argument(s) for proofline_optimize: {', '.join(sorted(unknown))}")
-        target = args.get("target")
-        input_spec = args.get("input_spec")
-        if not isinstance(target, str) or not target.strip():
-            raise ValueError("proofline_optimize requires a non-empty string 'target'")
-        if not isinstance(input_spec, str) or not input_spec.strip():
-            raise ValueError("proofline_optimize requires a non-empty string 'input_spec'")
-        gpu_spec = args.get("gpu", "rtx5090_measured")
-        dtype = args.get("dtype", "bf16")
-        depth = args.get("depth", "warp")
-        top_k = args.get("top_k", 3)
-        include_backward = args.get("include_backward", False)
-        if not isinstance(include_backward, bool):
-            raise ValueError("include_backward must be a boolean")
-        eval_mode = args.get("eval_mode", not include_backward)
-        if not isinstance(eval_mode, bool):
-            raise ValueError("eval_mode must be a boolean")
-        has_recompute = "recompute_policy" in args
-        has_mem_budget = "memory_budget_mb" in args
-        if not include_backward and (has_recompute or has_mem_budget):
+        _reject_unknown_keys(
+            args,
+            {
+                "target", "input_spec", "gpu", "dtype", "depth", "top_k", "eval_mode",
+                "include_backward", "recompute_policy", "memory_budget_mb",
+                "max_regs_per_thread", "emit_triton", "use_z3",
+                "ptx_source", "ptxas_log", "inductor_code", "trace_json",
+                "ncu_csv", "sass_dump", "inductor_cache", "target_kernel_name",
+            },
+            "proofline_optimize",
+        )
+        target = _req_nonempty_str(args, "target")
+        input_spec = _req_nonempty_str(args, "input_spec")
+        gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+        dtype = _req_nonempty_str(args, "dtype", "bf16")
+        _parse_dtype(dtype)
+        depth_norm = _req_nonempty_str(args, "depth", "warp").lower()
+        if depth_norm not in VALID_DEPTHS:
+            raise ValueError(f"depth must be one of {VALID_DEPTHS}")
+        top_k = _req_strict_int(args, "top_k", 3, min_val=1, max_val=20)
+        include_backward = _req_strict_bool(args, "include_backward", False)
+        eval_mode = _req_strict_bool(args, "eval_mode", not include_backward)
+        if not include_backward and ("recompute_policy" in args or "memory_budget_mb" in args):
             raise ValueError("recompute_policy and memory_budget_mb require include_backward=true")
         recompute_policy = args.get("recompute_policy")
-        memory_budget_mb = args.get("memory_budget_mb")
-        if has_recompute:
-            if not isinstance(recompute_policy, str) or recompute_policy not in ("auto", "store_all", "recompute_cheap"):
-                raise ValueError("recompute_policy must be one of 'auto', 'store_all', 'recompute_cheap'")
-        if has_mem_budget:
-            if isinstance(memory_budget_mb, bool) or not isinstance(memory_budget_mb, (int, float)) or not math.isfinite(float(memory_budget_mb)) or float(memory_budget_mb) <= 0.0:
-                raise ValueError("memory_budget_mb must be a finite number > 0")
-        max_regs = args.get("max_regs_per_thread", 128)
-        emit_triton = args.get("emit_triton", False)
-        use_z3 = args.get("use_z3", False)
-        if not isinstance(gpu_spec, str) or not gpu_spec.strip():
-            raise ValueError("gpu must be a non-empty string")
-        if not isinstance(dtype, str) or not dtype.strip():
-            raise ValueError("dtype must be a non-empty string")
-        _parse_dtype(dtype)
-        if not isinstance(depth, str) or depth.strip().lower() not in VALID_DEPTHS:
-            raise ValueError(f"depth must be one of {VALID_DEPTHS}")
-        depth_norm = depth.strip().lower()
-        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1 or top_k > 20:
-            raise ValueError("top_k must be an integer in [1, 20]")
-        if isinstance(max_regs, bool) or not isinstance(max_regs, int) or max_regs < 1 or max_regs > 255:
-            raise ValueError("max_regs_per_thread must be an integer in [1, 255]")
-        if not isinstance(emit_triton, bool):
-            raise ValueError("emit_triton must be a boolean")
-        if not isinstance(use_z3, bool):
-            raise ValueError("use_z3 must be a boolean")
+        if "recompute_policy" in args and (not isinstance(recompute_policy, str) or recompute_policy not in ("auto", "store_all", "recompute_cheap")):
+            raise ValueError("recompute_policy must be one of 'auto', 'store_all', 'recompute_cheap'")
+        memory_budget_mb = _req_strict_float(args, "memory_budget_mb", 0.0, min_val=0.0, exclusive_min=True) if "memory_budget_mb" in args else None
+        max_regs = _req_strict_int(args, "max_regs_per_thread", 128, min_val=1, max_val=255)
+        emit_triton = _req_strict_bool(args, "emit_triton", False)
+        use_z3 = _req_strict_bool(args, "use_z3", False)
         opt_strs: dict[str, str | None] = {}
         for k_opt in ("ptx_source", "ptxas_log", "inductor_code", "trace_json", "ncu_csv", "sass_dump", "inductor_cache", "target_kernel_name"):
             if k_opt in args:
@@ -1829,27 +1306,10 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         inp = parse_input_spec(input_spec, default_dtype=dtype)
         _lbl, model = _instantiate_model(target, meta_init=True)
         return optimize_module(
-            model,
-            inp,
-            gpu=gpu,
-            dtype=dtype,
-            depth=depth_norm,
-            top_k=top_k,
-            eval_mode=eval_mode,
-            include_backward=include_backward,
-            recompute_policy=recompute_policy or "auto",
-            memory_budget_mb=float(memory_budget_mb) if memory_budget_mb is not None else None,
-            max_regs_per_thread=max_regs,
-            emit_triton=emit_triton,
-            use_z3=use_z3,
-            ptx_source=opt_strs["ptx_source"],
-            ptxas_log=opt_strs["ptxas_log"],
-            inductor_code=opt_strs["inductor_code"],
-            trace_json=opt_strs["trace_json"],
-            ncu_csv=opt_strs["ncu_csv"],
-            sass_dump=opt_strs["sass_dump"],
-            inductor_cache=opt_strs["inductor_cache"],
-            target_kernel_name=opt_strs["target_kernel_name"],
+            model, inp, gpu=gpu, dtype=dtype, depth=depth_norm, top_k=top_k, eval_mode=eval_mode,
+            include_backward=include_backward, recompute_policy=recompute_policy or "auto",
+            memory_budget_mb=memory_budget_mb, max_regs_per_thread=max_regs, emit_triton=emit_triton,
+            use_z3=use_z3, **opt_strs,
         )
 
     if name == "proofline_schedule":
@@ -2115,64 +1575,11 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             _seed_all_rngs_for_init,
         )
 
-        def _opt_str_arg(k: str) -> str | None:
-            if k not in args:
-                return None
-            v = args[k]
-            if not isinstance(v, str) or not v.strip():
-                raise ValueError(f"{k} must be a non-empty string if provided")
-            return v.strip()
-
-        def _opt_raw_str_arg(k: str) -> str | None:
-            if k not in args:
-                return None
-            v = args[k]
-            if not isinstance(v, str) or not v.strip():
-                raise ValueError(f"{k} must be a non-empty string if provided")
-            v_strip = v.strip()
-            if "\n" not in v and "\r" not in v and os.path.isfile(v_strip):
-                return v_strip
-            return v
-
-        def _opt_str_or_map_arg(k: str) -> str | dict[str, Any] | None:
-            if k not in args:
-                return None
-            v = args[k]
-            if isinstance(v, dict):
-                if not v:
-                    raise ValueError(f"{k} must be a non-empty string or non-empty object if provided")
-                return v
-            if isinstance(v, str) and v.strip():
-                return v.strip()
-            raise ValueError(f"{k} must be a non-empty string or non-empty object if provided")
-
-        def _opt_raw_str_or_map_arg(k: str) -> str | dict[str, Any] | None:
-            if k not in args:
-                return None
-            v = args[k]
-            if isinstance(v, dict):
-                if not v:
-                    raise ValueError(f"{k} must be a non-empty string or non-empty object if provided")
-                return v
-            if isinstance(v, str) and v.strip():
-                v_strip = v.strip()
-                if "\n" not in v and "\r" not in v and os.path.isfile(v_strip):
-                    return v_strip
-                return v
-            raise ValueError(f"{k} must be a non-empty string or non-empty object if provided")
-
-        def _opt_backend_arg() -> str | None:
-            if "backend" not in args:
-                return None
-            bv = args["backend"]
-            if not isinstance(bv, str):
-                raise ValueError(f"backend must be 'cuda', 'cpu', 'mps', or 'cuda:<idx>', got {bv!r}")
-            bs = bv.strip().lower()
-            if bs in ("cuda", "cpu", "mps"):
-                return bs
-            if bs.startswith("cuda:") and bs.split(":", 1)[1].isdigit():
-                return f"cuda:{int(bs.split(':', 1)[1])}"
-            raise ValueError(f"backend must be 'cuda', 'cpu', 'mps', or 'cuda:<idx>', got {bv!r}")
+        _opt_str_arg = lambda k: _opt_nonempty_str(args, k)
+        _opt_raw_str_arg = lambda k: _opt_raw_str(args, k)
+        _opt_str_or_map_arg = lambda k: _opt_str_or_map(args, k, raw_text=False)
+        _opt_raw_str_or_map_arg = lambda k: _opt_str_or_map(args, k, raw_text=True)
+        _opt_backend_arg = lambda: _opt_backend(args)
 
         action_allowed = {
             "session_status": {"action", "state_path"},
@@ -2421,27 +1828,8 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         eval_m = _req_strict_bool(args, "eval_mode", True)
         rtol_v = _req_strict_float(args, "rtol", 0.0, min_val=0.0) if "rtol" in args else None
         atol_v = _req_strict_float(args, "atol", 0.0, min_val=0.0) if "atol" in args else None
-        if "backend" not in args:
-            backend_v = None
-        else:
-            backend_raw = args["backend"]
-            if not isinstance(backend_raw, str):
-                raise ValueError("backend must be one of 'cuda', 'cpu', 'mps', or 'cuda:<idx>'")
-            bs = backend_raw.strip().lower()
-            if bs in ("cuda", "cpu", "mps"):
-                backend_v = bs
-            elif bs.startswith("cuda:") and bs.split(":", 1)[1].isdigit():
-                backend_v = f"cuda:{int(bs.split(':', 1)[1])}"
-            else:
-                raise ValueError("backend must be one of 'cuda', 'cpu', 'mps', or 'cuda:<idx>'")
-        if "ptx_source" not in args:
-            ptx_e = None
-        else:
-            ptx_raw = args["ptx_source"]
-            if not isinstance(ptx_raw, str) or not ptx_raw.strip():
-                raise ValueError("ptx_source must be a non-empty string if provided")
-            ptx_strip = ptx_raw.strip()
-            ptx_e = ptx_strip if ("\n" not in ptx_raw and "\r" not in ptx_raw and os.path.isfile(ptx_strip)) else ptx_raw
+        backend_v = _opt_backend(args)
+        ptx_e = _opt_raw_str(args, "ptx_source")
         with _isolated_rng_context_for_autoloop(seed_raw):
             inp = parse_input_spec(inp_s, default_dtype=dtype_s)
             _seed_all_rngs_for_init(seed_raw)
@@ -2871,57 +2259,17 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 op_kind=_req_nonempty_str(args, "op_kind", "softmax"),
                 emit_scaffold=_req_strict_bool(args, "emit_scaffold", True),
             )
-        if act_d == "fx":
-            _reject_unknown_keys(
-                args,
-                {"action", "target", "input_shape", "gpu", "dtype", "verify_numeric"},
-                "proofline_discover(fx)",
-            )
-            import torch
-            from .cli import _instantiate_model, parse_input_spec
-
+        if act_d in ("fx", "recurrence_fx"):
+            flag_k = "verify_numeric" if act_d == "fx" else "emit_scaffold"
+            _reject_unknown_keys(args, {"action", "target", "input_shape", "gpu", "dtype", flag_k}, f"proofline_discover({act_d})")
             gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
             _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
-            raw_in = _req_nonempty_str(args, "input_shape")
-            segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
-            if not segs:
-                raise ValueError(f"'input_shape' must contain at least one shape spec, got {raw_in!r}")
-            def _mat_one_mcp(seg_s: str) -> Any:
-                sp = parse_input_spec(seg_s)
-                if torch.is_tensor(sp):
-                    return torch.randn(tuple(sp.shape), dtype=torch.float32)
-                return torch.randn(*sp)
-            ex_in: Any = tuple(_mat_one_mcp(seg) for seg in segs) if len(segs) > 1 else _mat_one_mcp(segs[0])
-            _, rep_fx = discover_fx_rewrites(
-                mod,
-                ex_in,
-                gpu_o,
-                dtype=_req_nonempty_str(args, "dtype", "bf16"),
-                verify_numeric=_req_strict_bool(args, "verify_numeric", True),
-            )
-            return rep_fx
-        if act_d == "recurrence_fx":
-            _reject_unknown_keys(
-                args,
-                {"action", "target", "input_shape", "gpu", "dtype", "emit_scaffold"},
-                "proofline_discover(recurrence_fx)",
-            )
-            import torch
-            from .cli import _instantiate_model, parse_input_spec
-
-            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
-            _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
-            raw_in = _req_nonempty_str(args, "input_shape")
-            segs = [seg.strip() for seg in raw_in.split(";") if seg.strip()]
-            if not segs:
-                raise ValueError(f"'input_shape' must contain at least one shape spec, got {raw_in!r}")
-            def _mat_rec_mcp(seg_s: str) -> Any:
-                sp = parse_input_spec(seg_s)
-                return torch.randn(tuple(sp.shape), dtype=torch.float32) if torch.is_tensor(sp) else torch.randn(*sp)
-            ex_in_r: Any = tuple(_mat_rec_mcp(seg) for seg in segs) if len(segs) > 1 else _mat_rec_mcp(segs[0])
-            return detect_recurrence_semiring_in_module(
-                mod, ex_in_r, gpu_o, dtype=_req_nonempty_str(args, "dtype", "bf16"), emit_scaffold=_req_strict_bool(args, "emit_scaffold", True)
-            )
+            ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
+            dt_d = _req_nonempty_str(args, "dtype", "bf16")
+            if act_d == "fx":
+                _, rep_fx = discover_fx_rewrites(mod, ex_in, gpu_o, dtype=dt_d, verify_numeric=_req_strict_bool(args, "verify_numeric", True))
+                return rep_fx
+            return detect_recurrence_semiring_in_module(mod, ex_in, gpu_o, dtype=dt_d, emit_scaffold=_req_strict_bool(args, "emit_scaffold", True))
         raise ValueError(f"unsupported proofline_discover action: {act_d!r}")
 
     if name == "proofline_autoopt":
@@ -3046,46 +2394,19 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 def _parse_advise_args(args: dict[str, Any]) -> tuple[str, str | None, str, str, bool]:
     from .meter import _parse_dtype
 
-    allowed_keys = {"target", "input_spec", "gpu", "dtype", "include_backward"}
-    unknown = set(args.keys()) - allowed_keys
-    if unknown:
-        raise ValueError(f"unknown argument(s) for proofline_advise: {', '.join(sorted(unknown))}")
-
-    target = args.get("target")
-    if not isinstance(target, str) or not target.strip():
-        raise ValueError("'target' must be a non-empty string")
-    target = target.strip()
-
-    gpu_spec = args.get("gpu", "rtx5090_measured")
-    if not isinstance(gpu_spec, str) or not gpu_spec.strip():
-        raise ValueError("'gpu' must be a non-empty string")
-
-    dtype = args.get("dtype", "bf16")
-    if not isinstance(dtype, str) or not dtype.strip():
-        raise ValueError("'dtype' must be a non-empty string")
-    _parse_dtype(dtype.strip())
-
-    include_backward = args.get("include_backward", False)
-    if not isinstance(include_backward, bool):
-        raise ValueError(
-            f"'include_backward' must be a boolean, got {type(include_backward).__name__}: {include_backward!r}"
-        )
-
+    _reject_unknown_keys(args, {"target", "input_spec", "gpu", "dtype", "include_backward"}, "proofline_advise")
+    target = _req_nonempty_str(args, "target")
+    gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+    dtype = _req_nonempty_str(args, "dtype", "bf16")
+    _parse_dtype(dtype)
+    include_backward = _req_strict_bool(args, "include_backward", False)
     is_gguf = target.lower().endswith(".gguf")
     if is_gguf and include_backward:
         raise ValueError("'include_backward=True' is not supported for .gguf targets")
-
-    input_spec: str | None = None
-    if "input_spec" in args:
-        raw_inp = args["input_spec"]
-        if not isinstance(raw_inp, str) or not raw_inp.strip():
-            raise ValueError("'input_spec' must be a non-empty string")
-        input_spec = raw_inp.strip()
-
+    input_spec = _opt_nonempty_str(args, "input_spec")
     if not is_gguf and not input_spec:
         raise ValueError("'input_spec' is required for PyTorch advise targets")
-
-    return target, input_spec, gpu_spec.strip(), dtype.strip(), include_backward
+    return target, input_spec, gpu_spec, dtype, include_backward
 
 
 def _parse_blueprint_args(
@@ -3093,135 +2414,47 @@ def _parse_blueprint_args(
 ) -> tuple[str, str, str, str, bool, int, int | None, bool, bool, str, float | None]:
     from .meter import _parse_dtype
 
-    allowed_keys = {
-        "target",
-        "input_spec",
-        "gpu",
-        "dtype",
-        "eval_mode",
-        "include_backward",
-        "recompute_policy",
-        "memory_budget_mb",
-        "max_regs_per_thread",
-        "max_halo_radius",
-        "emit_tensorlean",
-    }
-    unknown = set(args.keys()) - allowed_keys
-    if unknown:
-        raise ValueError(f"unknown argument(s) for proofline_blueprint: {', '.join(sorted(unknown))}")
-
-    target = args.get("target")
-    if not isinstance(target, str) or not target.strip():
-        raise ValueError("'target' must be a non-empty string")
-    input_spec = args.get("input_spec")
-    if not isinstance(input_spec, str) or not input_spec.strip():
-        raise ValueError("'input_spec' must be a non-empty string")
-
-    gpu_spec = args.get("gpu", "rtx5090_measured")
-    if not isinstance(gpu_spec, str) or not gpu_spec.strip():
-        raise ValueError("'gpu' must be a non-empty string")
-
-    dtype = args.get("dtype", "bf16")
-    if not isinstance(dtype, str) or not dtype.strip():
-        raise ValueError("'dtype' must be a non-empty string")
-    _parse_dtype(dtype.strip())
-
-    include_backward = args.get("include_backward", False)
-    if not isinstance(include_backward, bool):
-        raise ValueError(
-            f"'include_backward' must be a boolean, got {type(include_backward).__name__}: {include_backward!r}"
-        )
-
-    eval_mode = args.get("eval_mode", not include_backward)
-    if not isinstance(eval_mode, bool):
-        raise ValueError(f"'eval_mode' must be a boolean, got {type(eval_mode).__name__}: {eval_mode!r}")
-
+    _reject_unknown_keys(
+        args,
+        {
+            "target", "input_spec", "gpu", "dtype", "eval_mode", "include_backward",
+            "recompute_policy", "memory_budget_mb", "max_regs_per_thread", "max_halo_radius", "emit_tensorlean",
+        },
+        "proofline_blueprint",
+    )
+    target = _req_nonempty_str(args, "target")
+    input_spec = _req_nonempty_str(args, "input_spec")
+    gpu_spec = _req_nonempty_str(args, "gpu", "rtx5090_measured")
+    dtype = _req_nonempty_str(args, "dtype", "bf16")
+    _parse_dtype(dtype)
+    include_backward = _req_strict_bool(args, "include_backward", False)
+    eval_mode = _req_strict_bool(args, "eval_mode", not include_backward)
     recompute_policy = args.get("recompute_policy", "auto")
     if not isinstance(recompute_policy, str) or recompute_policy not in ("auto", "store_all", "recompute_cheap"):
-        raise ValueError(
-            f"'recompute_policy' must be one of 'auto', 'store_all', 'recompute_cheap', got {recompute_policy!r}"
-        )
-
-    memory_budget_mb: float | None = None
-    if "memory_budget_mb" in args:
-        raw_mem = args["memory_budget_mb"]
-        if isinstance(raw_mem, bool) or not isinstance(raw_mem, (int, float)):
-            raise ValueError(
-                f"'memory_budget_mb' must be a number, got {type(raw_mem).__name__}: {raw_mem!r}"
-            )
-        memory_budget_mb = float(raw_mem)
-        if not math.isfinite(memory_budget_mb) or memory_budget_mb <= 0.0:
-            raise ValueError(f"'memory_budget_mb' must be finite and > 0, got {raw_mem!r}")
-
+        raise ValueError(f"'recompute_policy' must be one of 'auto', 'store_all', 'recompute_cheap', got {recompute_policy!r}")
+    memory_budget_mb = _req_strict_float(args, "memory_budget_mb", 0.0, min_val=0.0, exclusive_min=True) if "memory_budget_mb" in args else None
     if not include_backward and ("recompute_policy" in args or "memory_budget_mb" in args):
         raise ValueError("'recompute_policy' and 'memory_budget_mb' require 'include_backward=True'")
-
-    max_regs = args.get("max_regs_per_thread", 128)
-    if isinstance(max_regs, bool) or not isinstance(max_regs, int):
-        raise ValueError(
-            f"'max_regs_per_thread' must be an integer, got {type(max_regs).__name__}: {max_regs!r}"
-        )
-    if max_regs < 1 or max_regs > 255:
-        raise ValueError(f"'max_regs_per_thread' must be between 1 and 255, got {max_regs}")
-
-    max_halo_radius: int | None = None
-    if "max_halo_radius" in args:
-        raw_halo = args["max_halo_radius"]
-        if isinstance(raw_halo, bool) or not isinstance(raw_halo, int):
-            raise ValueError(
-                f"'max_halo_radius' must be an integer, got {type(raw_halo).__name__}: {raw_halo!r}"
-            )
-        if raw_halo < 0:
-            raise ValueError(f"'max_halo_radius' must be >= 0, got {raw_halo}")
-        max_halo_radius = raw_halo
-
-    emit_tensorlean = args.get("emit_tensorlean", False)
-    if not isinstance(emit_tensorlean, bool):
-        raise ValueError(
-            f"'emit_tensorlean' must be a boolean, got {type(emit_tensorlean).__name__}: {emit_tensorlean!r}"
-        )
-
+    max_regs = _req_strict_int(args, "max_regs_per_thread", 128, min_val=1, max_val=255)
+    max_halo_radius = _req_strict_int(args, "max_halo_radius", 0, min_val=0) if "max_halo_radius" in args else None
+    emit_tensorlean = _req_strict_bool(args, "emit_tensorlean", False)
     return (
-        target.strip(),
-        input_spec.strip(),
-        gpu_spec.strip(),
-        dtype.strip(),
-        eval_mode,
-        max_regs,
-        max_halo_radius,
-        emit_tensorlean,
-        include_backward,
-        recompute_policy,
-        memory_budget_mb,
+        target, input_spec, gpu_spec, dtype, eval_mode, max_regs, max_halo_radius,
+        emit_tensorlean, include_backward, recompute_policy, memory_budget_mb,
     )
 
 
 def _parse_verify_ptx_args(args: dict[str, Any]) -> dict[str, Any]:
     from .ptx_verify import _normalize_fp_dtype, is_ptx_file_path
 
-    allowed_keys = {
-        "ptx_source",
-        "target",
-        "arch",
-        "max_dim",
-        "dtype",
-        "rtol",
-        "atol",
-        "tol_mode",
-        "input_bound",
-        "use_z3",
-    }
-    unknown = set(args.keys()) - allowed_keys
-    if unknown:
-        raise ValueError(f"unknown argument(s) for proofline_verify_ptx: {', '.join(sorted(unknown))}")
-
-    has_ptx = "ptx_source" in args
-    has_target = "target" in args
-    if has_ptx and has_target:
-        raise ValueError("pass either 'ptx_source' or 'target', not both")
-    if not has_ptx and not has_target:
-        raise ValueError("one of 'ptx_source' or 'target' is required")
-
+    _reject_unknown_keys(
+        args,
+        {"ptx_source", "target", "arch", "max_dim", "dtype", "rtol", "atol", "tol_mode", "input_bound", "use_z3"},
+        "proofline_verify_ptx",
+    )
+    has_ptx, has_target = "ptx_source" in args, "target" in args
+    if has_ptx == has_target:
+        raise ValueError("pass either 'ptx_source' or 'target', not both" if has_ptx else "one of 'ptx_source' or 'target' is required")
     ptx_text: str | None = None
     target_str: str | None = None
     if has_ptx:
@@ -3242,92 +2475,30 @@ def _parse_verify_ptx_args(args: dict[str, Any]) -> dict[str, Any]:
         else:
             ptx_text = raw_ptx
     else:
-        raw_target = args["target"]
-        if not isinstance(raw_target, str) or not raw_target.strip():
-            raise ValueError("'target' must be a non-empty string")
-        target_str = raw_target.strip()
-
-    arch: str | None = None
-    if "arch" in args:
-        raw_arch = args["arch"]
-        if not isinstance(raw_arch, str) or not raw_arch.strip():
-            raise ValueError("'arch' must be a non-empty string")
-        arch = raw_arch.strip()
-
-    max_dim = args.get("max_dim", 131072)
-    if isinstance(max_dim, bool) or not isinstance(max_dim, int):
-        raise ValueError(f"'max_dim' must be an integer, got {type(max_dim).__name__}: {max_dim!r}")
-    if max_dim < 1:
-        raise ValueError(f"'max_dim' must be >= 1, got {max_dim}")
-
-    dtype_explicit = "dtype" in args
-    if dtype_explicit and ptx_text is not None:
-        raise ValueError(
-            "'dtype' is only supported for Triton targets; PTX instructions encode operand types directly"
-        )
-    dtype = args["dtype"] if dtype_explicit else "bf16"
-    if not isinstance(dtype, str) or not dtype.strip():
-        raise ValueError("'dtype' must be a non-empty string")
-    dtype = dtype.strip()
+        target_str = _req_nonempty_str(args, "target")
+    arch = _opt_nonempty_str(args, "arch")
+    max_dim = _req_strict_int(args, "max_dim", 131072, min_val=1)
+    if "dtype" in args and ptx_text is not None:
+        raise ValueError("'dtype' is only supported for Triton targets; PTX instructions encode operand types directly")
+    dtype = _req_nonempty_str(args, "dtype", "bf16")
     _normalize_fp_dtype(dtype, "dtype")
-
-    rtol: float | None = None
-    if "rtol" in args:
-        raw_rtol = args["rtol"]
-        if isinstance(raw_rtol, bool) or not isinstance(raw_rtol, (int, float)):
-            raise ValueError(f"'rtol' must be a number, got {type(raw_rtol).__name__}: {raw_rtol!r}")
-        rtol = float(raw_rtol)
-        if not math.isfinite(rtol) or rtol < 0.0:
-            raise ValueError(f"'rtol' must be finite and >= 0, got {raw_rtol!r}")
-
-    atol: float | None = None
-    if "atol" in args:
-        raw_atol = args["atol"]
-        if isinstance(raw_atol, bool) or not isinstance(raw_atol, (int, float)):
-            raise ValueError(f"'atol' must be a number, got {type(raw_atol).__name__}: {raw_atol!r}")
-        atol = float(raw_atol)
-        if not math.isfinite(atol) or atol < 0.0:
-            raise ValueError(f"'atol' must be finite and >= 0, got {raw_atol!r}")
-
+    rtol = _req_strict_float(args, "rtol", 0.0, min_val=0.0) if "rtol" in args else None
+    atol = _req_strict_float(args, "atol", 0.0, min_val=0.0) if "atol" in args else None
     tol_mode: str | None = None
     if "tol_mode" in args:
-        raw_tol_mode = args["tol_mode"]
-        if not isinstance(raw_tol_mode, str) or raw_tol_mode not in ("allclose", "scaled", "equal"):
-            raise ValueError(
-                f"'tol_mode' must be one of 'allclose', 'scaled', 'equal', got {raw_tol_mode!r}"
-            )
-        tol_mode = raw_tol_mode
-
-    spec_tol: dict[str, Any] | None = None
-    if rtol is not None or atol is not None or tol_mode is not None:
-        spec_tol = {}
-        if tol_mode is not None:
-            spec_tol["mode"] = tol_mode
-        if rtol is not None:
-            spec_tol["rtol"] = rtol
-        if atol is not None:
-            spec_tol["atol"] = atol
-
-    input_bound = args.get("input_bound", 6.0)
-    if isinstance(input_bound, bool) or not isinstance(input_bound, (int, float)):
-        raise ValueError(f"'input_bound' must be a number, got {type(input_bound).__name__}: {input_bound!r}")
-    input_bound_f = float(input_bound)
-    if not math.isfinite(input_bound_f) or input_bound_f <= 0.0:
-        raise ValueError(f"'input_bound' must be finite and > 0, got {input_bound!r}")
-
-    use_z3 = args.get("use_z3", True)
-    if not isinstance(use_z3, bool):
-        raise ValueError(f"'use_z3' must be a boolean, got {type(use_z3).__name__}: {use_z3!r}")
-
+        raw_tm = args["tol_mode"]
+        if not isinstance(raw_tm, str) or raw_tm not in ("allclose", "scaled", "equal"):
+            raise ValueError(f"'tol_mode' must be one of 'allclose', 'scaled', 'equal', got {raw_tm!r}")
+        tol_mode = raw_tm
+    spec_tol: dict[str, Any] | None = (
+        {k: v for k, v in (("mode", tol_mode), ("rtol", rtol), ("atol", atol)) if v is not None}
+        if (rtol is not None or atol is not None or tol_mode is not None) else None
+    )
+    input_bound_f = _req_strict_float(args, "input_bound", 6.0, min_val=0.0, exclusive_min=True)
+    use_z3 = _req_strict_bool(args, "use_z3", True)
     return {
-        "ptx_source": ptx_text,
-        "target": target_str,
-        "arch": arch,
-        "max_dim": max_dim,
-        "dtype": dtype,
-        "spec_tol": spec_tol,
-        "input_bound": input_bound_f,
-        "use_z3": use_z3,
+        "ptx_source": ptx_text, "target": target_str, "arch": arch, "max_dim": max_dim,
+        "dtype": dtype, "spec_tol": spec_tol, "input_bound": input_bound_f, "use_z3": use_z3,
     }
 
 

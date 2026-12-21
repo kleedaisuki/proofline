@@ -32,14 +32,13 @@ import shutil
 import struct
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-import torch
-import torch.nn as nn
-
-from .custom_ops import CustomModuleSpec, CustomOpSpec, dynamic_trace_context
 from .devices import GPU, GPU_PRESETS, _dtype_key, dtype_bytes
-from .meter import analyze
+
+if TYPE_CHECKING:
+    import torch.nn as nn
+    from .custom_ops import CustomModuleSpec, CustomOpSpec
 
 
 @dataclass(frozen=True)
@@ -276,6 +275,8 @@ def llm_config_from_module(
         )
 
     # Fallback structural inspection over nn.Embedding and nn.Linear layers
+    import torch.nn as nn
+
     emb_layers = [m for m in model.modules() if isinstance(m, nn.Embedding)]
     lin_layers = [m for m in model.modules() if isinstance(m, nn.Linear)]
     d_model = int(emb_layers[0].embedding_dim) if emb_layers else (int(lin_layers[0].in_features) if lin_layers else 512)
@@ -1038,6 +1039,9 @@ def trace_dynamic_module_bounds(
     or boolean mask indexing `x[mask]` across parametric selectivity ratios on zero GPUs.
     """
     device = gpu or GPU_PRESETS["rtx5090_measured"]
+    from .custom_ops import dynamic_trace_context
+    from .meter import analyze
+
     profiles: list[dict[str, Any]] = []
     for ratio in selectivity_ratios:
         with dynamic_trace_context(nonzero_ratio=float(ratio), scalar_default=1):

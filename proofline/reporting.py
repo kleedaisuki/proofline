@@ -36,6 +36,85 @@ def _exact_finite_fraction(val: Any) -> Fraction | None:
     return Fraction(val)
 
 
+_HTML_CSS_BASE = (
+    ":root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e;"
+    " --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }\n"
+    "* { box-sizing:border-box; }\n"
+    "body { margin:0; padding:24px; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;"
+    " background:var(--bg); color:var(--fg); line-height:1.45; }\n"
+    "header { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap;"
+    " border-bottom:1px solid var(--border); padding-bottom:12px; }\n"
+    "h1 { margin:0; font-size:21px; }\n"
+    "h2 { margin:0 0 10px 0; font-size:14px; color:var(--accent); text-transform:uppercase; letter-spacing:.04em; }\n"
+    ".sub { color:var(--muted); font-size:13px; }\n"
+    ".kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; }\n"
+    ".kpi { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }\n"
+    ".kpi-k { font-size:12px; color:var(--muted); }\n"
+    ".kpi-v { font-size:18px; font-weight:600; margin-top:4px; word-break:break-word; }\n"
+    ".card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }\n"
+    "svg { width:100%; height:auto; display:block; }\n"
+    ".tbl-wrap { overflow-x:auto; }\n"
+    "table { width:100%; border-collapse:collapse; font-size:12.5px; }\n"
+    "th,td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--border); }\n"
+    "th { color:var(--muted); font-weight:600; white-space:nowrap; }\n"
+)
+
+_JS_SVG_MK = (
+    "const NS = 'http://www.w3.org/2000/svg';\n"
+    "function mk(svg, tag, attrs, txt) {\n"
+    "  const n = document.createElementNS(NS, tag);\n"
+    "  for (const [k,v] of Object.entries(attrs||{})) n.setAttribute(k, v);\n"
+    "  if (txt !== undefined) n.textContent = txt;\n"
+    "  svg.appendChild(n);\n"
+    "  return n;\n"
+    "}\n"
+    "function fmtPos(v, dec) {\n"
+    "  if (typeof v !== 'number' || !Number.isFinite(v)) return 'N/A';\n"
+    "  if (v === 0) return (0).toFixed(dec);\n"
+    "  const s = v.toFixed(dec);\n"
+    "  return (Number(s) === 0 || Math.abs(v) >= 1e9) ? v.toExponential(2) : s;\n"
+    "}\n"
+)
+
+
+def _render_html_doc(
+    rep_title: str,
+    subtitle_html: str,
+    body_sections_html: str,
+    script_js: str,
+    *,
+    extra_css: str = "",
+    base_css: str | None = None,
+    out_path: str | Path | None = None,
+    strict_out_path: bool = False,
+) -> str:
+    css = (base_css if base_css is not None else _HTML_CSS_BASE) + (f"\n{extra_css}" if extra_css else "")
+    doc = (
+        f'<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8" />\n'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1" />\n'
+        f"<title>{_esc(rep_title)}</title>\n<style>\n{css}\n</style>\n</head>\n<body>\n"
+        f'<div class="wrap">\n  <header>\n    <h1>{_esc(rep_title)}</h1>\n'
+        f'    <div class="sub">{subtitle_html}</div>\n  </header>\n{body_sections_html}\n</div>\n'
+        f"<script>\n{script_js}\n</script>\n</body>\n</html>\n"
+    )
+    if out_path is not None:
+        if strict_out_path and isinstance(out_path, str) and not out_path.strip():
+            raise ValueError("out_path must be a non-empty file path")
+        p = Path(out_path)
+        if strict_out_path and p.exists() and p.is_dir():
+            raise ValueError(f"out_path points to an existing directory: {out_path!r}")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(doc, encoding="utf-8", newline="\n")
+    return doc
+
+
+def _kpi_cards_html(kpis: list[tuple[str, Any]], *, k_cls: str = "kpi-k", v_cls: str = "kpi-v") -> str:
+    return "".join(
+        f'<div class="kpi"><div class="{k_cls}">{_esc(k)}</div><div class="{v_cls}">{_esc(v)}</div></div>'
+        for k, v in kpis
+    )
+
+
 def _esc(val: Any) -> str:
     if isinstance(val, int) and not isinstance(val, bool):
         return html.escape(_format_safe_int(val), quote=True)
@@ -406,71 +485,26 @@ def render_html_report(
         if blocks:
             launch_html = f'<section class="card"><h2>Ready-to-Run Launch Commands</h2>{"".join(blocks)}</section>'
 
-    def _sanitize_json_val(v: Any) -> Any:
-        if isinstance(v, float) and not math.isfinite(v):
-            return None
-        if isinstance(v, dict):
-            return {k: _sanitize_json_val(val) for k, val in v.items()}
-        if isinstance(v, list):
-            return [_sanitize_json_val(val) for val in v]
-        return v
-
     peak_tf = _finite_pos_float(peak_tflops)
     bw_val = _finite_pos_float(bw_gbs)
     safe_json = json.dumps(
-        {
-            "points": _sanitize_json_val(pts),
-            "waterfall": _sanitize_json_val(wf),
-            "peak_tflops": peak_tf,
-            "bw_gbs": bw_val,
-        },
+        _sanitize_html_json({"points": pts, "waterfall": wf, "peak_tflops": peak_tf, "bw_gbs": bw_val}),
         ensure_ascii=False,
         allow_nan=False,
     ).replace("</", "<\\/")
 
-    kpi_html = "".join(
-        f'<div class="kpi"><div class="kpi-k">{_esc(k)}</div><div class="kpi-v">{_esc(v)}</div></div>'
-        for k, v in kpis[:8]
+    kpi_html = _kpi_cards_html(kpis[:8])
+    extra_css = (
+        ".wrap { max-width:1160px; margin:0 auto; display:grid; gap:18px; }\n"
+        "h1 { font-size:22px; } h2 { margin-bottom:12px; font-size:15px; } .kpi-v { font-size:19px; }\n"
+        ".grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(460px,1fr)); gap:18px; }\n"
+        "#inspector { margin-top:10px; font-size:13px; color:var(--muted); min-height:22px; }\n"
+        "table { font-size:13px; } th,td { padding:7px 10px; white-space:nowrap; }\n"
+        ".cmd-label { font-size:12px; color:var(--muted); margin-top:10px; text-transform:uppercase; }\n"
+        "pre.cmd { margin:4px 0 0 0; padding:10px 12px; background:#0b0f14; border:1px solid var(--border);"
+        " border-radius:6px; overflow-x:auto; font-size:12px; color:#c9d1d9; }"
     )
-
-    doc = f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>{_esc(rep_title)}</title>
-<style>
-:root {{ --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }}
-* {{ box-sizing:border-box; }}
-body {{ margin:0; padding:24px; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); line-height:1.45; }}
-.wrap {{ max-width:1160px; margin:0 auto; display:grid; gap:18px; }}
-header {{ display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; border-bottom:1px solid var(--border); padding-bottom:12px; }}
-h1 {{ margin:0; font-size:22px; }}
-h2 {{ margin:0 0 12px 0; font-size:15px; color:var(--accent); text-transform:uppercase; letter-spacing:.04em; }}
-.sub {{ color:var(--muted); font-size:13px; }}
-.kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; }}
-.kpi {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }}
-.kpi-k {{ font-size:12px; color:var(--muted); }}
-.kpi-v {{ font-size:19px; font-weight:600; margin-top:4px; word-break:break-word; }}
-.grid2 {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(460px,1fr)); gap:18px; }}
-.card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }}
-svg {{ width:100%; height:auto; display:block; }}
-#inspector {{ margin-top:10px; font-size:13px; color:var(--muted); min-height:22px; }}
-.tbl-wrap {{ overflow-x:auto; }}
-table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-th,td {{ text-align:left; padding:7px 10px; border-bottom:1px solid var(--border); white-space:nowrap; }}
-th {{ color:var(--muted); font-weight:600; }}
-.cmd-label {{ font-size:12px; color:var(--muted); margin-top:10px; text-transform:uppercase; }}
-pre.cmd {{ margin:4px 0 0 0; padding:10px 12px; background:#0b0f14; border:1px solid var(--border); border-radius:6px; overflow-x:auto; font-size:12px; color:#c9d1d9; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <h1>{_esc(rep_title)}</h1>
-    <div class="sub">Generated offline by Proofline &middot; Zero-GPU Roofline Report</div>
-  </header>
-  <section class="kpis">{kpi_html}</section>
+    body = f"""  <section class="kpis">{kpi_html}</section>
   {caveat_html}
   <div class="grid2">
     <section class="card">
@@ -484,31 +518,19 @@ pre.cmd {{ margin:4px 0 0 0; padding:10px 12px; background:#0b0f14; border:1px s
     </section>
   </div>
   {launch_html}
-  {table_html}
-</div>
-<script>
-const DATA = {safe_json};
-(function renderRoofline() {{
+  {table_html}"""
+    script = f"""const DATA = {safe_json};
+{_JS_SVG_MK}(function renderRoofline() {{
   const svg = document.getElementById('roofline');
   const W=560, H=320, padL=54, padR=18, padT=18, padB=40;
-  const ns = 'http://www.w3.org/2000/svg';
-  const el = (tag, attrs, txt) => {{
-    const n = document.createElementNS(ns, tag);
-    for (const [k,v] of Object.entries(attrs||{{}})) n.setAttribute(k, v);
-    if (txt !== undefined) n.textContent = txt;
-    svg.appendChild(n);
-    return n;
-  }};
+  const el = (tag, attrs, txt) => mk(svg, tag, attrs, txt);
   if (!(typeof DATA.peak_tflops === 'number' && Number.isFinite(DATA.peak_tflops) && DATA.peak_tflops > 0
         && typeof DATA.bw_gbs === 'number' && Number.isFinite(DATA.bw_gbs) && DATA.bw_gbs > 0)) {{
     el('text', {{x:W/2, y:H/2, fill:'#8b949e', 'font-size':12, 'text-anchor':'middle'}}, 'Invalid hardware peak/BW parameters; Roofline ceiling unavailable.');
     return;
   }}
-  const peak = DATA.peak_tflops;
-  const logPeak = Math.log10(peak);
-  const logBw = Math.log10(DATA.bw_gbs) - 3.0;
-  const logRidge = logPeak - logBw;
-  const ridge = Math.pow(10, logRidge);
+  const peak = DATA.peak_tflops, logPeak = Math.log10(peak), logBw = Math.log10(DATA.bw_gbs) - 3.0;
+  const logRidge = logPeak - logBw, ridge = Math.pow(10, logRidge);
   const ptAi = pt => (typeof pt.ai_raw === 'number' && Number.isFinite(pt.ai_raw)) ? pt.ai_raw : pt.ai;
   const ptTf = pt => (typeof pt.tflops_raw === 'number' && Number.isFinite(pt.tflops_raw)) ? pt.tflops_raw : pt.tflops;
   const ptRaw = (pt, rawK, dispK) => (typeof pt[rawK] === 'number' && Number.isFinite(pt[rawK])) ? pt[rawK] : pt[dispK];
@@ -525,14 +547,12 @@ const DATA = {safe_json};
     if (lt < yMin) yMin = lt - 0.30103;
     if (lt > yMax) yMax = lt + 0.30103;
   }});
-  if (xMax <= xMin) {{ xMax = xMin + 1.0; }}
-  if (yMax <= yMin) {{ yMax = yMin + 1.0; }}
+  if (xMax <= xMin) xMax = xMin + 1.0;
+  if (yMax <= yMin) yMax = yMin + 1.0;
   const sxLog = lx => padL + ((lx - xMin) / (xMax - xMin)) * (W - padL - padR);
   const syLog = ly => H - padB - ((ly - yMin) / (yMax - yMin)) * (H - padT - padB);
-  const sx = x => sxLog(Math.log10(x));
-  const sy = y => syLog(Math.log10(y));
+  const sx = x => sxLog(Math.log10(x)), sy = y => syLog(Math.log10(y));
   el('rect', {{x:padL, y:padT, width:W-padL-padR, height:H-padT-padB, fill:'#0d1117', stroke:'#30363d'}});
-  // Roofline polyline computed purely in log10 space (immune to 1e308 overflow and 1e-12 clamping!)
   const p1yLog = Math.min(logPeak, logBw + xMin);
   el('polyline', {{points:`${{sxLog(xMin)}},${{syLog(p1yLog)}} ${{sxLog(logRidge)}},${{syLog(logPeak)}} ${{sxLog(xMax)}},${{syLog(logPeak)}}`, fill:'none', stroke:'#58a6ff', 'stroke-width':2.4}});
   const ridgeX = sxLog(logRidge);
@@ -540,70 +560,45 @@ const DATA = {safe_json};
   const ridgeLbl = (Number.isFinite(ridge) && ridge > 0) ? ((ridge < 0.1 || ridge >= 1e6) ? ridge.toExponential(2) : ridge.toFixed(1)) : `10^${{logRidge.toFixed(1)}}`;
   el('text', {{x:Math.min(W-110, Math.max(padL+4, ridgeX+5)), y:padT+14, fill:'#8b949e', 'font-size':11}}, `Ridge ${{ridgeLbl}} FLOP/B`);
   el('text', {{x:W/2, y:H-8, fill:'#8b949e', 'font-size':11, 'text-anchor':'middle'}}, 'Arithmetic Intensity (FLOP / Byte, log10)');
-  const nMeasured = plottable.filter(pt => pt.evidence_tier === 'MEASURED').length;
-  const nTheory = plottable.length - nMeasured;
-  const yLbl = (nMeasured > 0 && nTheory === 0)
-    ? 'Attained TFLOP/s (log10)'
-    : ((nMeasured > 0 && nTheory > 0)
-      ? 'Mixed: Attained (ring) & Bound (dot) TFLOP/s (log10)'
-      : 'Roofline Bound TFLOP/s (log10, upper bound)');
+  const nMeasured = plottable.filter(pt => pt.evidence_tier === 'MEASURED').length, nTheory = plottable.length - nMeasured;
+  const yLbl = (nMeasured > 0 && nTheory === 0) ? 'Attained TFLOP/s (log10)' : ((nMeasured > 0 && nTheory > 0) ? 'Mixed: Attained (ring) & Bound (dot) TFLOP/s (log10)' : 'Roofline Bound TFLOP/s (log10, upper bound)');
   el('text', {{x:14, y:H/2, fill:'#8b949e', 'font-size':11, transform:`rotate(-90 14 ${{H/2}})`, 'text-anchor':'middle'}}, yLbl);
   const insp = document.getElementById('inspector');
   plottable.forEach(pt => {{
     const a = ptAi(pt), t = ptTf(pt);
-    const cx = Math.min(W-padR-4, Math.max(padL+4, sx(a)));
-    const cy = Math.min(H-padB-4, Math.max(padT+4, sy(t)));
-    const col = Math.log10(a) < logRidge ? '#d29922' : '#3fb950';
-    const isMeas = pt.evidence_tier === 'MEASURED';
+    const cx = Math.min(W-padR-4, Math.max(padL+4, sx(a))), cy = Math.min(H-padB-4, Math.max(padT+4, sy(t)));
+    const col = Math.log10(a) < logRidge ? '#d29922' : '#3fb950', isMeas = pt.evidence_tier === 'MEASURED';
     const c = el('circle', {{cx, cy, r:isMeas?6.2:5.0, fill:col, stroke:isMeas?'#ffffff':'#0d1117', 'stroke-width':isMeas?2.0:1.2, style:'cursor:pointer'}});
     const tierTag = pt.evidence_tier || 'THEORETICAL_BOUND';
     const fmtVal = v => (typeof v !== 'number' || !Number.isFinite(v)) ? 'n/a' : (((Math.abs(v) < 1e-2 || Math.abs(v) >= 1e6) && v !== 0) ? v.toExponential(2) : v.toFixed(3));
-    const tDisp = ptRaw(pt, 'time_us_raw', 'time_us');
-    const wDisp = ptRaw(pt, 'W_GFLOP_raw', 'W_GFLOP');
-    const qDisp = ptRaw(pt, 'Q_MB_raw', 'Q_MB');
+    const tDisp = ptRaw(pt, 'time_us_raw', 'time_us'), wDisp = ptRaw(pt, 'W_GFLOP_raw', 'W_GFLOP'), qDisp = ptRaw(pt, 'Q_MB_raw', 'Q_MB');
     const show = () => {{ insp.textContent = `${{pt.label}} [${{tierTag}}] | AI=${{fmtVal(a)}} FLOP/B | ${{fmtVal(t)}} TF/s | ${{fmtVal(tDisp)}} us (${{pt.time_source||'t'}}) | W=${{fmtVal(wDisp)}} GF | Q=${{fmtVal(qDisp)}} MB (${{pt.traffic_source||'Q'}})`; }};
-    c.addEventListener('mouseenter', show);
-    c.addEventListener('click', show);
+    c.addEventListener('mouseenter', show); c.addEventListener('click', show);
   }});
 }})();
 (function renderWaterfall() {{
-  const svg = document.getElementById('waterfall');
-  const ns = 'http://www.w3.org/2000/svg';
-  const el = (tag, attrs, txt) => {{
-    const n = document.createElementNS(ns, tag);
-    for (const [k,v] of Object.entries(attrs||{{}})) n.setAttribute(k, v);
-    if (txt !== undefined) n.textContent = txt;
-    svg.appendChild(n);
-    return n;
-  }};
+  const svg = document.getElementById('waterfall'), el = (tag, attrs, txt) => mk(svg, tag, attrs, txt);
   const wfVal = x => (typeof x.saved_us_raw === 'number' && Number.isFinite(x.saved_us_raw)) ? x.saved_us_raw : x.saved_us;
   const items = (DATA.waterfall || []).filter(x => typeof wfVal(x) === 'number' && Number.isFinite(wfVal(x)) && wfVal(x) > 0).slice(0, 8);
-  if (!items.length) {{
-    el('text', {{x:280, y:160, fill:'#8b949e', 'font-size':13, 'text-anchor':'middle'}}, 'No graph optimization prescriptions attached (run with --advise).');
-    return;
-  }}
-  const maxV = Math.max(...items.map(wfVal));
-  const barH = 26, gap = 10, left = 210, maxW = 280;
+  if (!items.length) {{ el('text', {{x:280, y:160, fill:'#8b949e', 'font-size':13, 'text-anchor':'middle'}}, 'No graph optimization prescriptions attached (run with --advise).'); return; }}
+  const maxV = Math.max(...items.map(wfVal)), barH = 26, gap = 10, left = 210, maxW = 280;
   const fmtSaved = v => (v < 0.1 || v >= 1e6) ? v.toExponential(2) : v.toFixed(1);
   items.forEach((it, idx) => {{
-    const sv = wfVal(it);
-    const y = 16 + idx * (barH + gap);
-    const w = Math.max(4, (sv / maxV) * maxW);
+    const sv = wfVal(it), y = 16 + idx * (barH + gap), w = Math.max(4, (sv / maxV) * maxW);
     const lbl = it.title.length > 28 ? it.title.slice(0, 27) + '…' : it.title;
     el('text', {{x:left-8, y:y+17, fill:'#e6edf3', 'font-size':11, 'text-anchor':'end'}}, lbl);
     el('rect', {{x:left, y, width:w, height:barH, rx:4, fill:'#3fb950'}});
     el('text', {{x:left+w+6, y:y+17, fill:'#8b949e', 'font-size':11}}, `-${{fmtSaved(sv)}} us`);
   }});
-}})();
-</script>
-</body>
-</html>
-"""
-    if out_path is not None:
-        p = Path(out_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(doc, encoding="utf-8", newline="\n")
-    return doc
+}})();"""
+    return _render_html_doc(
+        rep_title,
+        "Generated offline by Proofline &middot; Zero-GPU Roofline Report",
+        body,
+        script,
+        extra_css=extra_css,
+        out_path=out_path,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1896,52 +1891,19 @@ def render_optimize_html_report(
         allow_nan=False,
     ).replace("</", "<\\/")
 
-    doc = f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>{_esc(rep_title)}</title>
-<style>
-:root {{ --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }}
-* {{ box-sizing:border-box; }}
-body {{ margin:0; padding:24px; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); line-height:1.45; }}
-.wrap {{ max-width:1200px; margin:0 auto; display:grid; gap:18px; }}
-header {{ display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; border-bottom:1px solid var(--border); padding-bottom:12px; }}
-h1 {{ margin:0; font-size:21px; }}
-h2 {{ margin:0 0 10px 0; font-size:14px; color:var(--accent); text-transform:uppercase; letter-spacing:.04em; }}
-.sub {{ color:var(--muted); font-size:13px; }}
-.kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; }}
-.kpi {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }}
-.kpi-k {{ font-size:12px; color:var(--muted); }}
-.kpi-v {{ font-size:18px; font-weight:600; margin-top:4px; }}
-.badges {{ display:flex; flex-wrap:wrap; gap:8px; }}
-.badge {{ display:inline-block; padding:3px 8px; border-radius:999px; font-size:11px; border:1px solid var(--border); background:#0b0f14; }}
-.b-ok {{ border-color:var(--ok); color:var(--ok); }}
-.b-info {{ border-color:var(--accent); color:var(--accent); }}
-.b-warn {{ border-color:var(--warn); color:var(--warn); }}
-.b-bad {{ border-color:var(--bad); color:var(--bad); }}
-.b-muted {{ color:var(--muted); }}
-.grid2 {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(480px,1fr)); gap:18px; }}
-.card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }}
-svg {{ width:100%; height:auto; display:block; }}
-.note {{ margin-top:8px; font-size:12px; color:var(--muted); min-height:20px; }}
-.tbl-wrap {{ overflow-x:auto; }}
-table {{ width:100%; border-collapse:collapse; font-size:12.5px; }}
-th,td {{ text-align:left; padding:7px 9px; border-bottom:1px solid var(--border); }}
-th {{ color:var(--muted); font-weight:600; white-space:nowrap; }}
-.tabs {{ display:flex; gap:8px; margin-bottom:10px; }}
-.tab-btn {{ background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-size:12px; cursor:pointer; }}
-.tab-btn.active {{ border-color:var(--accent); color:var(--accent); }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <h1>{_esc(rep_title)}</h1>
-    <div class="sub">Generated offline by Proofline &middot; Low-Level Optimization Report</div>
-  </header>
-  <section class="kpis">{kpi_html}</section>
+    extra_css = (
+        ".wrap { max-width:1200px; margin:0 auto; display:grid; gap:18px; }\n"
+        ".badges { display:flex; flex-wrap:wrap; gap:8px; }\n"
+        ".badge { display:inline-block; padding:3px 8px; border-radius:999px; font-size:11px; border:1px solid var(--border); background:#0b0f14; }\n"
+        ".b-ok { border-color:var(--ok); color:var(--ok); } .b-info { border-color:var(--accent); color:var(--accent); }\n"
+        ".b-warn { border-color:var(--warn); color:var(--warn); } .b-bad { border-color:var(--bad); color:var(--bad); } .b-muted { color:var(--muted); }\n"
+        ".grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(480px,1fr)); gap:18px; }\n"
+        ".note { margin-top:8px; font-size:12px; color:var(--muted); min-height:20px; }\n"
+        ".tabs { display:flex; gap:8px; margin-bottom:10px; }\n"
+        ".tab-btn { background:#0b0f14; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-size:12px; cursor:pointer; }\n"
+        ".tab-btn.active { border-color:var(--accent); color:var(--accent); }"
+    )
+    body = f"""  <section class="kpis">{kpi_html}</section>
   {inconsistent_banner_html}
   <section class="card"><h2>Evidence Provenance</h2><div class="badges">{ev_badges}</div></section>
   <div class="grid2">
@@ -1968,26 +1930,9 @@ th {{ color:var(--muted); font-weight:600; white-space:nowrap; }}
   {mk_html}
   {sched_table_html}
   {rec_html}
-  {bench_html}
-</div>
-<script>
-const OPT = {safe_json};
-const NS = 'http://www.w3.org/2000/svg';
-function mk(svg, tag, attrs, txt) {{
-  const n = document.createElementNS(NS, tag);
-  for (const [k,v] of Object.entries(attrs||{{}})) n.setAttribute(k, v);
-  if (txt !== undefined) n.textContent = txt;
-  svg.appendChild(n);
-  return n;
-}}
-function fmtPos(v, dec) {{
-  if (typeof v !== 'number' || !Number.isFinite(v)) return 'N/A';
-  if (v === 0) return (0).toFixed(dec);
-  const s = v.toFixed(dec);
-  if (Number(s) === 0 || Math.abs(v) >= 1e9) return v.toExponential(2);
-  return s;
-}}
-(function drawPareto() {{
+  {bench_html}"""
+    script = f"""const OPT = {safe_json};
+{_JS_SVG_MK}(function drawPareto() {{
   const svg = document.getElementById('pareto');
   const info = document.getElementById('pareto-info');
   const plans = (OPT.plans || []).filter(p => p && typeof p === 'object');
@@ -2228,16 +2173,15 @@ function fmtPos(v, dec) {{
     mk(svg,'line',{{x1:tx,y1:156,x2:tx,y2:162,stroke:'#8b949e'}});
     mk(svg,'text',{{x:tx,y:198,fill:'#8b949e','font-size':10,'text-anchor':'middle'}},`${{fmtPos(frac * maxT, 2)}} us`);
   }});
-}})();
-</script>
-</body>
-</html>
-"""
-    if out_path is not None:
-        p = Path(out_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(doc, encoding="utf-8", newline="\n")
-    return doc
+}})();"""
+    return _render_html_doc(
+        rep_title,
+        "Generated offline by Proofline &middot; Low-Level Optimization Report",
+        body,
+        script,
+        extra_css=extra_css,
+        out_path=out_path,
+    )
 
 
 def render_blueprint_html_report(
@@ -2484,41 +2428,13 @@ def render_blueprint_html_report(
         allow_nan=False,
     ).replace("</", "<\\/")
 
-    doc = f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>{_esc(rep_title)}</title>
-<style>
-:root {{ --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }}
-* {{ box-sizing:border-box; }}
-body {{ margin:0; padding:24px; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); line-height:1.45; }}
-.wrap {{ max-width:1180px; margin:0 auto; display:grid; gap:18px; }}
-header {{ display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; border-bottom:1px solid var(--border); padding-bottom:12px; }}
-h1 {{ margin:0; font-size:21px; }}
-h2 {{ margin:0 0 10px 0; font-size:14px; color:var(--accent); text-transform:uppercase; letter-spacing:.04em; }}
-.sub {{ color:var(--muted); font-size:13px; }}
-.kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:10px; }}
-.kpi {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px; }}
-.kpi-k {{ font-size:12px; color:var(--muted); }}
-.kpi-v {{ font-size:17px; font-weight:600; margin-top:4px; }}
-.card {{ background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }}
-svg {{ width:100%; height:auto; display:block; }}
-.tbl-wrap {{ overflow-x:auto; }}
-table {{ width:100%; border-collapse:collapse; font-size:12.5px; }}
-th,td {{ text-align:left; padding:7px 9px; border-bottom:1px solid var(--border); }}
-th {{ color:var(--muted); font-weight:600; white-space:nowrap; }}
-pre.code {{ margin:0; padding:12px; background:#0b0f14; border:1px solid var(--border); border-radius:6px; overflow-x:auto; font-size:12px; color:#c9d1d9; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <h1>{_esc(rep_title)}</h1>
-    <div class="sub">Generated offline by Proofline &middot; Kernel Fusion Blueprint</div>
-  </header>
-  <section class="kpis">{kpi_html}</section>
+    extra_css = (
+        ".wrap { max-width:1180px; margin:0 auto; display:grid; gap:18px; }\n"
+        ".kpis { grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); } .kpi-v { font-size:17px; }\n"
+        "pre.code { margin:0; padding:12px; background:#0b0f14; border:1px solid var(--border);"
+        " border-radius:6px; overflow-x:auto; font-size:12px; color:#c9d1d9; }"
+    )
+    body = f"""  <section class="kpis">{kpi_html}</section>
   <section class="card">
     <h2>Fused Kernel Latency &amp; Resource Profile</h2>
     <svg id="kbarchart" viewBox="0 0 960 286"></svg>
@@ -2534,60 +2450,36 @@ pre.code {{ margin:0; padding:12px; background:#0b0f14; border:1px solid var(--b
   <section class="card">
     <h2>Mermaid Dataflow Graph</h2>
     <pre class="code">{_esc(mermaid_src)}</pre>
-  </section>
-</div>
-<script>
-const BP = {safe_json};
-(function drawBars() {{
+  </section>"""
+    script = f"""const BP = {safe_json};
+{_JS_SVG_MK}(function drawBars() {{
   const svg = document.getElementById('kbarchart');
-  const ns = 'http://www.w3.org/2000/svg';
-  const mk = (tag, attrs, txt) => {{
-    const n = document.createElementNS(ns, tag);
-    for (const [k,v] of Object.entries(attrs||{{}})) n.setAttribute(k, v);
-    if (txt !== undefined) n.textContent = txt;
-    svg.appendChild(n);
-    return n;
-  }};
-  const fmtPos = (v, dec) => {{
-    if (typeof v !== 'number' || !Number.isFinite(v)) return 'N/A';
-    if (v === 0) return (0).toFixed(dec);
-    const s = v.toFixed(dec);
-    return (Number(s) === 0 || Math.abs(v) >= 1e9) ? v.toExponential(2) : s;
-  }};
   const ks = (Array.isArray(BP.kernels) ? BP.kernels : []).filter(k => k && typeof k === 'object').slice(0, 10);
   const kLat = k => (typeof k.validated_latency_us === 'number' && Number.isFinite(k.validated_latency_us) && k.validated_latency_us >= 0) ? k.validated_latency_us : null;
   const validT = ks.map(k => kLat(k)).filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0);
-  if (!ks.length) {{ mk('text',{{x:480,y:140,fill:'#8b949e','text-anchor':'middle'}},'No kernel entries'); return; }}
-  const posT = validT.filter(v => v > 0);
-  const maxT = posT.length ? Math.max(...posT) : 0;
-  const left = 240, maxW = 540, barH = 20, gap = 7;
+  if (!ks.length) {{ mk(svg,'text',{{x:480,y:140,fill:'#8b949e','text-anchor':'middle'}},'No kernel entries'); return; }}
+  const posT = validT.filter(v => v > 0), maxT = posT.length ? Math.max(...posT) : 0, left = 240, maxW = 540, barH = 20, gap = 7;
   ks.forEach((k, i) => {{
-    const y = 14 + i * (barH + gap);
-    const kv = kLat(k);
+    const y = 14 + i * (barH + gap), kv = kLat(k);
     const hasT = typeof kv === 'number' && Number.isFinite(kv) && kv >= 0;
-    const w = (hasT && maxT > 0) ? ((kv / maxT) * maxW) : 0;
-    const visW = (hasT && kv > 0 && w < 1.5) ? 1.5 : w;
+    const w = (hasT && maxT > 0) ? ((kv / maxT) * maxW) : 0, visW = (hasT && kv > 0 && w < 1.5) ? 1.5 : w;
     const col = (k.infeasible || k.latency_invalid) ? '#f85149' : (k.phase === 'bwd' ? (k.critical_path === false ? '#d29922' : '#a371f7') : '#58a6ff');
-    const roleLbl = k.phase === 'bwd' ? (k.bwd_role || 'bwd') : 'fwd';
-    const lbl = `${{k.kernel_id}} (${{roleLbl}})`;
+    const lbl = `${{k.kernel_id}} (${{k.phase === 'bwd' ? (k.bwd_role || 'bwd') : 'fwd'}})`;
     const smemTxt = (typeof k.est_smem_kb === 'number' && Number.isFinite(k.est_smem_kb)) ? `${{fmtPos(k.est_smem_kb, 1)}} KiB` : 'N/A';
     const occTxt = (typeof k.est_occupancy_pct === 'number' && Number.isFinite(k.est_occupancy_pct)) ? `${{fmtPos(k.est_occupancy_pct, 0)}}%` : 'N/A';
-    mk('text',{{x:left-8,y:y+14,fill:'#e6edf3','font-size':11,'text-anchor':'end'}},lbl);
-    if (visW > 0) {{
-      mk('rect',{{x:left,y,width:visW,height:barH,rx:3,fill:hasT?col:'#30363d'}});
-    }}
-    mk('text',{{x:left+visW+8,y:y+14,fill:'#8b949e','font-size':11}},`${{hasT ? fmtPos(kv, 2) + ' us' : 'N/A'}} | SMEM ${{smemTxt}} | occ ${{occTxt}}`);
+    mk(svg,'text',{{x:left-8,y:y+14,fill:'#e6edf3','font-size':11,'text-anchor':'end'}},lbl);
+    if (visW > 0) mk(svg,'rect',{{x:left,y,width:visW,height:barH,rx:3,fill:hasT?col:'#30363d'}});
+    mk(svg,'text',{{x:left+visW+8,y:y+14,fill:'#8b949e','font-size':11}},`${{hasT ? fmtPos(kv, 2) + ' us' : 'N/A'}} | SMEM ${{smemTxt}} | occ ${{occTxt}}`);
   }});
-}})();
-</script>
-</body>
-</html>
-"""
-    if out_path is not None:
-        p = Path(out_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(doc, encoding="utf-8", newline="\n")
-    return doc
+}})();"""
+    return _render_html_doc(
+        rep_title,
+        "Generated offline by Proofline &middot; Kernel Fusion Blueprint",
+        body,
+        script,
+        extra_css=extra_css,
+        out_path=out_path,
+    )
 
 
 def render_cluster_html_report(
@@ -2744,51 +2636,21 @@ def render_cluster_html_report(
             )
         table_headers = ["Metric", "Predicted", "Measured", "Delta", "Status"]
 
-    kpi_html = "".join(
-        f'<div class="kpi"><div class="k">{_esc(k)}</div><div class="v">{_esc(v)}</div></div>'
-        for k, v in kpis
-    )
+    kpi_html = _kpi_cards_html(kpis, k_cls="k", v_cls="v")
     th_html = "".join(f"<th>{_esc(h)}</th>" for h in table_headers)
     safe_json = _sanitize_html_json({"items": chart_items, "is_log": is_log_chart, "unit": chart_unit})
     svg_h = max(140, 36 + len(chart_items) * 28)
-
-    doc = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>{_esc(rep_title)}</title>
-<style>
-  :root {{ --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; }}
-  * {{ box-sizing:border-box; }}
-  body {{ margin:0; padding:24px; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
-  .wrap {{ max-width:1180px; margin:0 auto; }}
-  h1 {{ font-size:20px; margin:0 0 6px; }}
-  h2 {{ font-size:15px; margin:0 0 12px; color:#c9d1d9; }}
-  .sub {{ color:var(--muted); font-size:12px; margin-bottom:16px; }}
-  .kpis {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:16px; }}
-  .kpi {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px 14px; }}
-  .kpi .k {{ color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.4px; }}
-  .kpi .v {{ font-size:15px; font-weight:600; margin-top:4px; }}
-  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; margin-bottom:16px; }}
-  .tbl-wrap {{ overflow-x:auto; }}
-  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-  th, td {{ padding:8px 10px; border-bottom:1px solid var(--border); text-align:left; }}
-  th {{ color:var(--muted); font-weight:600; }}
-  .badge {{ display:inline-block; padding:2px 7px; border-radius:10px; font-size:11px; font-weight:600; background:#21262d; color:#c9d1d9; }}
-  .badge.ok {{ background:#143d2b; color:#3fb950; }}
-  .badge.warn {{ background:#3b2d12; color:#d29922; }}
-  .badge.bad {{ background:#42181c; color:#f85149; }}
-  svg {{ width:100%; height:auto; display:block; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header>
-    <h1>{_esc(rep_title)}</h1>
-    <div class="sub">Proofline Cluster-Scale Report (kind={_esc(kind)} | offline self-contained analytical &amp; reconciled view)</div>
-  </header>
-  <section class="kpis">{kpi_html}</section>
+    extra_css = (
+        ".wrap { max-width:1180px; margin:0 auto; }\n"
+        "h1 { font-size:20px; margin:0 0 6px; } h2 { font-size:15px; margin:0 0 12px; color:#c9d1d9; text-transform:none; letter-spacing:0; }\n"
+        ".sub { font-size:12px; margin-bottom:16px; } .kpis { grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:16px; }\n"
+        ".kpi { padding:12px 14px; } .kpi .k { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.4px; }\n"
+        ".kpi .v { font-size:15px; font-weight:600; margin-top:4px; } .card { border-radius:8px; margin-bottom:16px; }\n"
+        "table { font-size:13px; } th,td { padding:8px 10px; }\n"
+        ".badge { display:inline-block; padding:2px 7px; border-radius:10px; font-size:11px; font-weight:600; background:#21262d; color:#c9d1d9; }\n"
+        ".badge.ok { background:#143d2b; color:#3fb950; } .badge.warn { background:#3b2d12; color:#d29922; } .badge.bad { background:#42181c; color:#f85149; }"
+    )
+    body = f"""  <section class="kpis">{kpi_html}</section>
   <section class="card">
     <h2>{_esc(chart_title)}</h2>
     <svg id="cchart" viewBox="0 0 960 {svg_h}"></svg>
@@ -2796,44 +2658,27 @@ def render_cluster_html_report(
   <section class="card">
     <h2>Detailed Breakdown</h2>
     <div class="tbl-wrap"><table><thead><tr>{th_html}</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>
-  </section>
-</div>
-<script>
-const DATA = {safe_json};
-(function draw() {{
+  </section>"""
+    script = f"""const DATA = {safe_json};
+{_JS_SVG_MK}(function draw() {{
   const svg = document.getElementById('cchart');
-  const ns = 'http://www.w3.org/2000/svg';
-  const mk = (tag, attrs, txt) => {{
-    const n = document.createElementNS(ns, tag);
-    for (const [k,v] of Object.entries(attrs||{{}})) n.setAttribute(k, v);
-    if (txt !== undefined) n.textContent = txt;
-    svg.appendChild(n);
-    return n;
-  }};
   const items = Array.isArray(DATA.items) ? DATA.items : [];
-  if (!items.length) {{ mk('text',{{x:480,y:70,fill:'#8b949e','text-anchor':'middle'}},'No entries'); return; }}
+  if (!items.length) {{ mk(svg,'text',{{x:480,y:70,fill:'#8b949e','text-anchor':'middle'}},'No entries'); return; }}
   const vals = items.map(it => DATA.is_log ? Math.log10(Math.max(0.1, Number(it.value)||0.1)) + 1.0 : Math.max(0, Number(it.value)||0));
-  const maxV = Math.max(...vals, 1e-6);
-  const left = 310, maxW = 500, barH = 19, gap = 8;
+  const maxV = Math.max(...vals, 1e-6), left = 310, maxW = 500, barH = 19, gap = 8;
   items.forEach((it, i) => {{
-    const y = 14 + i * (barH + gap);
-    const v = vals[i];
-    const w = Math.max(v > 0 ? 3 : 0, (v / maxV) * maxW);
-    mk('text',{{x:left-10,y:y+13,fill:'#e6edf3','font-size':11,'text-anchor':'end'}},String(it.label||''));
-    if (w > 0) mk('rect',{{x:left,y,width:w,height:barH,rx:3,fill:it.color||'#58a6ff'}});
-    mk('text',{{x:left+w+8,y:y+13,fill:'#8b949e','font-size':11}},String(it.text||''));
+    const y = 14 + i * (barH + gap), v = vals[i], w = Math.max(v > 0 ? 3 : 0, (v / maxV) * maxW);
+    mk(svg,'text',{{x:left-10,y:y+13,fill:'#e6edf3','font-size':11,'text-anchor':'end'}},String(it.label||''));
+    if (w > 0) mk(svg,'rect',{{x:left,y,width:w,height:barH,rx:3,fill:it.color||'#58a6ff'}});
+    mk(svg,'text',{{x:left+w+8,y:y+13,fill:'#8b949e','font-size':11}},String(it.text||''));
   }});
-}})();
-</script>
-</body>
-</html>
-"""
-    if out_path is not None:
-        if isinstance(out_path, str) and not out_path.strip():
-            raise ValueError("out_path must be a non-empty file path")
-        p = Path(out_path)
-        if p.exists() and p.is_dir():
-            raise ValueError(f"out_path points to an existing directory: {out_path!r}")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(doc, encoding="utf-8", newline="\n")
-    return doc
+}})();"""
+    return _render_html_doc(
+        rep_title,
+        f"Proofline Cluster-Scale Report (kind={_esc(kind)} | offline self-contained analytical &amp; reconciled view)",
+        body,
+        script,
+        extra_css=extra_css,
+        out_path=out_path,
+        strict_out_path=True,
+    )

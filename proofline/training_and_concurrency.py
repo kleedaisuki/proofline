@@ -32,20 +32,15 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-import torch
-import torch.nn as nn
-
-from .autodiff_bounds import dag_from_torch_module, evaluate_dag_bounds
 from .devices import GPU, GPU_PRESETS, dtype_bytes
-from .formal_prover import _find_lean_bin
 from .llm_moe import LLMConfig, LLMQuantSpec, analyze_llm_generation
-from .meter import _parse_dtype, analyze
 from .lean_utils import safe_lean_ident as _safe_id
 from .lean_utils import write_and_verify_lean
-from .microarch import _raw_unit_flops
-from .recurrent_and_gap import _scale_batch_spec
+
+if TYPE_CHECKING:
+    import torch.nn as nn
 
 
 def _host_bw_gbs(device: GPU) -> float:
@@ -151,6 +146,11 @@ def workload_from_module(
     mixed_precision_master_fp32: bool = True,
 ) -> ConcurrentWorkloadSpec:
     """Build a zero-GPU `ConcurrentWorkloadSpec` directly from a PyTorch `nn.Module`."""
+    import torch
+    from .autodiff_bounds import dag_from_torch_module, evaluate_dag_bounds
+    from .meter import _parse_dtype, analyze
+    from .microarch import _raw_unit_flops
+
     device = gpu or GPU_PRESETS["rtx5090_measured"]
     tdt = _parse_dtype(dtype)
     dt_str = str(tdt).replace("torch.", "")
@@ -580,6 +580,11 @@ def analyze_training_saturation(
     (`B_max_vram`, `B_saturation`, activation checkpointing net throughput test, `AdamW(fused=True)`,
     `grad_accum_steps`, DataLoader floor, and multi-seed concurrency `P*` when `batch_size` is locked).
     """
+    import torch
+    from .autodiff_bounds import dag_from_torch_module, evaluate_dag_bounds
+    from .meter import _parse_dtype, analyze
+    from .recurrent_and_gap import _scale_batch_spec
+
     device = gpu or GPU_PRESETS["rtx5090_measured"]
     tdt = _parse_dtype(dtype)
     dt_str = str(tdt).replace("torch.", "")
@@ -1157,6 +1162,7 @@ def analyze_lora_training(
         # PyTorch nn.Module path (meta trace)
         if example_input is None:
             raise ValueError("analyze_lora_training requires example_input when passing a torch.nn.Module")
+        import torch.nn as nn
         from .autodiff_bounds import dag_from_torch_module, evaluate_dag_bounds
 
         model = cfg_or_model
