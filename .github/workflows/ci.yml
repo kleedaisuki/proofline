@@ -31,17 +31,19 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # An uncaught exception in the Windows debug CRT can wait for an
+      # interactive dialog for CTest's full default of 1,500 s per executable.
       - name: Build and test without Python
         run: |
           cmake -S . -B build/native -DBUILD_TESTING=ON -DPROOFLINE_BUILD_PYTHON=OFF -DCMAKE_BUILD_TYPE=Debug
           cmake --build build/native --config Debug
-          ctest --test-dir build/native -C Debug --output-on-failure --no-tests=error
+          ctest --test-dir build/native -C Debug --timeout 90 --output-on-failure --no-tests=error
       - name: Link an external CMake consumer to the installed kernel
         run: |
           cmake --install build/native --config Debug --prefix "${{ runner.temp }}/kernel"
           cmake -S tests/packaging/native_consumer -B build/consumer -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="${{ runner.temp }}/kernel"
           cmake --build build/consumer --config Debug
-          ctest --test-dir build/consumer -C Debug --output-on-failure --no-tests=error
+          ctest --test-dir build/consumer -C Debug --timeout 90 --output-on-failure --no-tests=error
 
   test:
     runs-on: ubuntu-24.04
