@@ -1,0 +1,46 @@
+{
+  "program": {
+    "name": "bf16_split_k",
+    "device": "h100",
+    "dtype": "bf16",
+    "inputs": {
+      "m": 192,
+      "n": 14336,
+      "k": 4096,
+      "bm": [16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256],
+      "bn": [16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256],
+      "bk": [16, 32, 48, 64, 80, 96, 112, 128],
+      "split": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    },
+    "let": {
+      "grid_m": "ceildiv(m, bm)",
+      "grid_n": "ceildiv(n, bn)",
+      "waves": "ceildiv(grid_m * grid_n * split, sm_count)",
+      "slice_k": "ceildiv(k, bk * split) * bk",
+      "partial_bytes": "4 * m * n * split if split > 1 else 0",
+      "output_bytes": "element_bytes * m * n"
+    },
+    "require": {
+      "double_buffer": "2 * (bm + bn) * bk * element_bytes <= sm_sram_bytes"
+    },
+    "resources": {"math": "peak_flops", "io": "bandwidth"},
+    "stages": [
+      {
+        "name": "product",
+        "demand": {
+          "math": "2 * waves * sm_count * bm * bn * slice_k",
+          "io": "element_bytes * k * (m * grid_n + n * grid_m) + (partial_bytes if split > 1 else output_bytes)"
+        },
+        "latency": "tau_graph"
+      },
+      {
+        "name": "merge",
+        "when": "split > 1",
+        "after": ["product"],
+        "demand": {"math": "m * n * (split - 1)", "io": "partial_bytes + output_bytes"},
+        "latency": "tau_graph"
+      }
+    ],
+    "objectives": {"latency_s": "min"}
+  }
+}
