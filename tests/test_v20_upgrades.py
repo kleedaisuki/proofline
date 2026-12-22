@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -6923,9 +6924,9 @@ def test_r18_hardening_all_areas(tmp_path: Path) -> None:
     ta.audit.setflags(write=False)
     assert bmod._compact_tensor_snapshot_status(sa) == "mutated"
 
-    old_dev = torch.get_default_device()
-    try:
-        torch.set_default_device("meta")
+    # Restoring an implicit CPU default with set_default_device("cpu")
+    # installs a persistent TorchFunctionMode in every subsequent call.
+    with torch.device("meta"):
         mat_g = bmod._materialize_seeded_graph(
             (torch.empty(4, device="meta"),),
             torch.device("cpu"),
@@ -6933,8 +6934,6 @@ def test_r18_hardening_all_areas(tmp_path: Path) -> None:
             torch.Generator(device="cpu").manual_seed(0),
         )
         assert mat_g[0].device.type == "cpu"
-    finally:
-        torch.set_default_device(old_dev)
 
     dt_dag = np.dtype("i4")
     for _ in range(28):
