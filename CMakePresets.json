@@ -1,0 +1,35 @@
+{
+  "version": 4,
+  "cmakeMinimumRequired": {"major": 3, "minor": 23, "patch": 0},
+  "configurePresets": [
+    {
+      "name": "kernel",
+      "displayName": "Standalone C++ kernel and tests",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "PROOFLINE_BUILD_PYTHON": "OFF",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "C++ kernel and Python bindings",
+      "inherits": "kernel",
+      "cacheVariables": {
+        "PROOFLINE_BUILD_PYTHON": "ON",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    }
+  ],
+  "buildPresets": [
+    {"name": "kernel", "configurePreset": "kernel"},
+    {"name": "dev", "configurePreset": "dev"}
+  ],
+  "testPresets": [
+    {"name": "kernel", "configurePreset": "kernel", "output": {"outputOnFailure": true}},
+    {"name": "dev", "configurePreset": "dev", "output": {"outputOnFailure": true}}
+  ]
+}
