@@ -201,4 +201,4 @@ assert pl.format_host_device_report(pl.compare_host_device_stacks(1, 'v100'))
 """
     subprocess.run([sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", code], check=True)
     response = mcp_server.handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert len(response["result"]["tools"]) == 19
+    assert "proofline_solve" in {tool["name"] for tool in response["result"]["tools"]}

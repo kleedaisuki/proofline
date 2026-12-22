@@ -1,0 +1,51 @@
+.wrap {
+  max-width: 1160px;
+  margin: 0 auto;
+  display: grid;
+  gap: 18px;
+}
+h1 {
+  font-size: 22px;
+}
+h2 {
+  margin-bottom: 12px;
+  font-size: 15px;
+}
+.kpi-v {
+  font-size: 19px;
+}
+.grid2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+  gap: 18px;
+}
+#inspector {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--muted);
+  min-height: 22px;
+}
+table {
+  font-size: 13px;
+}
+th,
+td {
+  padding: 7px 10px;
+  white-space: nowrap;
+}
+.cmd-label {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 10px;
+  text-transform: uppercase;
+}
+pre.cmd {
+  margin: 4px 0 0 0;
+  padding: 10px 12px;
+  background: #0b0f14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 12px;
+  color: #c9d1d9;
+}

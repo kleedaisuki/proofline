@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import numbers
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
-from .devices import GPU, GPU_PRESETS, parse_device_spec
+from proofline.hardware.devices import GPU, GPU_PRESETS, parse_device_spec
 
 
 def ceil_div(n: int, d: int) -> int:
@@ -27,10 +28,17 @@ def strict_int(
     max_val: int | None = None,
     allow_integral: bool = True,
 ) -> int:
-    cls = numbers.Integral if allow_integral else int
-    if isinstance(val, bool) or not isinstance(val, cls):
-        raise ValueError(f"{name} must be an integer, got {type(val).__name__}: {val!r}")
-    iv = int(val)
+    iv: int
+    if type(val) is int:
+        iv = val
+    else:
+        if isinstance(val, bool) or not isinstance(
+            val, numbers.Integral if allow_integral else int
+        ):
+            raise ValueError(
+                f"{name} must be an integer, got {type(val).__name__}: {val!r}"
+            )
+        iv = int(val)
     if min_val is not None and iv < min_val:
         raise ValueError(f"{name} must be >= {min_val}, got {iv}")
     if max_val is not None and iv > max_val:
@@ -46,13 +54,19 @@ def strict_float(
     max_val: float | None = None,
     exclusive_min: bool | float | None = None,
 ) -> float:
-    if isinstance(val, bool) or not isinstance(val, numbers.Real):
-        raise ValueError(f"{name} must be a finite number, got {type(val).__name__}: {val!r}")
-    fv = float(val)
+    if type(val) not in (int, float) and (
+        isinstance(val, bool) or not isinstance(val, numbers.Real)
+    ):
+        raise ValueError(
+            f"{name} must be a finite number, got {type(val).__name__}: {val!r}"
+        )
+    fv: float = float(val)
     if not math.isfinite(fv):
         raise ValueError(f"{name} must be finite, got {val!r}")
     if isinstance(exclusive_min, bool):
-        if min_val is not None and ((fv <= min_val) if exclusive_min else (fv < min_val)):
+        if min_val is not None and (
+            (fv <= min_val) if exclusive_min else (fv < min_val)
+        ):
             op = ">" if exclusive_min else ">="
             raise ValueError(f"{name} must be {op} {min_val}, got {fv}")
     else:
@@ -109,11 +123,17 @@ def resolve_gpu(
         return gpu
     if isinstance(gpu, str):
         if not gpu.strip():
-            raise ValueError(f"gpu must be a non-empty preset string or GPU instance, got {gpu!r}")
+            raise ValueError(
+                f"gpu must be a non-empty preset string or GPU instance, got {gpu!r}"
+            )
         dev, n_gpu = parse_device_spec(gpu.strip())
         if single_only and n_gpu != 1:
-            raise ValueError(f"{caller} expects a single-GPU preset, got multi-GPU spec {gpu!r} (n_gpu={n_gpu})")
+            raise ValueError(
+                f"{caller} expects a single-GPU preset, got multi-GPU spec {gpu!r} (n_gpu={n_gpu})"
+            )
         return dev
     if type_error_on_other and not isinstance(gpu, bool):
-        raise TypeError(f"{caller} must be a GPU instance, preset string, or None, got {type(gpu).__name__}")
+        raise TypeError(
+            f"{caller} must be a GPU instance, preset string, or None, got {type(gpu).__name__}"
+        )
     raise ValueError(f"{caller} must be a GPU instance or preset string, got {gpu!r}")

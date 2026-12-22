@@ -23,7 +23,7 @@ def test_docs_links_and_translation_parity() -> None:
     en = ROOT / "README.md"
     zh = ROOT / "README.zh-CN.md"
     contrib = ROOT / "CONTRIBUTING.md"
-    for p in (en, zh, contrib):
+    for p in (en, zh, contrib, *(ROOT / "docs").rglob("*.md")):
         assert p.is_file(), f"Missing doc: {p}"
         _check_links(p)
 
@@ -56,7 +56,12 @@ def test_docs_links_and_translation_parity() -> None:
         "证明真实 gpu",
     )
     this_file = Path(__file__).resolve()
-    for fp in list(ROOT.rglob("*.py")) + list(ROOT.rglob("*.md")) + list(ROOT.rglob("*.lean")):
+    # Check project sources, including the native kernel, rather than dependency
+    # trees, previous revisions in .temp, or vendored build products.
+    roots = [ROOT / d for d in ("proofline", "cpp", "docs", "benchmarks", "examples", "tests", "proofs", "tools", ".github")]
+    sources = [*ROOT.glob("*.md"), *(fp for folder in roots for fp in folder.rglob("*")
+                                     if fp.suffix in {".py", ".pyi", ".md", ".lean", ".cpp", ".hpp"})]
+    for fp in sources:
         content = fp.read_text(encoding="utf-8")
         assert "C:\\Users\\" not in content and "D:\\Myfile" not in content, f"Leaked path in {fp}"
         if fp.resolve() == this_file:

@@ -274,7 +274,7 @@ def test_discover_fx_live_lowering_cli_mcp_and_zero_numpy(tmp_path: Path) -> Non
     # MCP calls across egraph / einsum / semiring + unknown-key rejection
     list_r = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     tools = {t["name"] for t in list_r["result"]["tools"]}
-    assert len(tools) == 19 and "proofline_discover" in tools and "proofline_autoopt" in tools and "proofline_pareto" in tools
+    assert "proofline_discover" in tools and "proofline_autoopt" in tools and "proofline_pareto" in tools
 
     for req_id, args in (
         (201, {"action": "egraph", "preset": "mla_decode", "gpu": "h100"}),

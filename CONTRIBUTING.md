@@ -34,7 +34,7 @@ python -m proofline.measure_machine --out profiles/your-device.json
 python -m proofline.calibrate --inspect profiles/your-device.json
 ```
 
-Pass the resulting JSON directly via `proofline --gpu profiles/your-device.json` (or `--profile profiles/your-device.json`), or open a PR adding your profile under `profiles/` and [`proofline/devices.py`](proofline/devices.py).
+Pass the resulting JSON directly via `proofline --gpu profiles/your-device.json` (or `--profile profiles/your-device.json`), or open a PR adding your profile under `profiles/` and [`proofline/config/data/devices.json`](proofline/config/data/devices.json).
 
 ## Documentation & Test Invariants
 
