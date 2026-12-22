@@ -31,6 +31,7 @@ from . import distributed as distributed
 from . import edit_policy as edit_policy
 from . import emission as emission
 from . import encoding as encoding
+from . import engine as engine
 from . import equality as equality
 from . import evidence as evidence
 from . import expression as expression

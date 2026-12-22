@@ -56,7 +56,7 @@ macro(proofline_primitives context)
   endforeach()
 endmacro()
 
-foreach(context IN ITEMS foundation semantics resources performance kernels transformation planning evidence)
+foreach(context IN ITEMS foundation semantics resources performance kernels transformation planning evidence application)
   include(src/${context}/components.cmake)
 endforeach()
 include(src/infrastructure/components.cmake)

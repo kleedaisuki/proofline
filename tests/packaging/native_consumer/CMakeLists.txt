@@ -7,3 +7,9 @@ add_executable(plan main.cpp)
 target_link_libraries(plan PRIVATE proofline::kernel)
 enable_testing()
 add_test(NAME consumer.plan COMMAND plan)
+
+# A separate SDK consumer exercises composition and generated source
+# using only the installed include tree and native library.
+add_executable(study study.cpp)
+target_link_libraries(study PRIVATE proofline::engine)
+add_test(NAME consumer.study COMMAND study)
