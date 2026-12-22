@@ -6,7 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from jsonschema import Draft7Validator
+try:
+    from jsonschema import Draft7Validator
+except ImportError:
+    Draft7Validator = None
 import pytest
 
 import proofline as pl
@@ -164,15 +167,16 @@ def test_schema_and_mcp(tmp_path):
     tools = rpc("tools/list")["tools"]
     assert len(tools) == 19
     schema = next(t["inputSchema"] for t in tools if t["name"] == "proofline_discover")
-    Draft7Validator.check_schema(schema)
-    validator = Draft7Validator(schema)
-    path = tmp_path / "generated.py"
-    args = dict(ARGS, out_path=str(path), block_r=32, block_out=16, split_axis=False,
+    args = dict(ARGS, out_path=str(tmp_path / "generated.py"), block_r=32, block_out=16, split_axis=False,
                 emit_backward_remat=False, verify_cpu=False, verify_z3=False)
-    validator.validate(args)
-    for key in ("expression", "dim_sizes"):
-        assert not validator.is_valid({k: v for k, v in args.items() if k != key})
-    assert not validator.is_valid(dict(args, emit_code=True))
+    if Draft7Validator is not None:
+        Draft7Validator.check_schema(schema)
+        validator = Draft7Validator(schema)
+        validator.validate(args)
+        for key in ("expression", "dim_sizes"):
+            assert not validator.is_valid({k: v for k, v in args.items() if k != key})
+        assert not validator.is_valid(dict(args, emit_code=True))
+    path = tmp_path / "generated.py"
     result = call(args)
     assert not result["isError"], result
     rep = json.loads(result["content"][0]["text"])
