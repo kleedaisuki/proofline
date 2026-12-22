@@ -24,6 +24,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from .devices import _dtype_key, dtype_bytes
 from .custom_ops import (
     CustomModuleSpec,
     CustomOpCost,
@@ -40,7 +41,19 @@ from .custom_ops import (
 )
 
 
+_PACKED_DTYPES = {
+    "nvfp4", "mxfp4", "mxfp6", "mxfp8", "fp8", "fp8_block", "int8", "int4",
+    "w4a16", "w4a8", "w8a16", "fp16_accum",
+}
+
+
 def _parse_dtype(dtype: Any) -> torch.dtype:
+    # FakeTensor sees execution precision. Storage and throughput use the format key.
+    key = _dtype_key(dtype)
+    if key in _PACKED_DTYPES:
+        return torch.float16
+    if key == "tf32":
+        return torch.float32
     if isinstance(dtype, torch.dtype):
         return dtype
     if dtype is None:
@@ -757,6 +770,10 @@ def analyze(
     from .autodiff_bounds import dag_from_torch_module
 
     target_dtype = _parse_dtype(dtype)
+    dtype_key = _dtype_key(dtype if dtype is not None else target_dtype)
+    packed = dtype_key in _PACKED_DTYPES
+    weight_b = dtype_bytes(dtype_key)
+    act_b = {"w4a16": 2.0, "w8a16": 2.0, "w4a8": 1.0}.get(dtype_key, weight_b)
     dag = dag_from_torch_module(
         model,
         input_shape,
@@ -779,12 +796,32 @@ def analyze(
     bwd_ratios_list = ss["stage_bwd_ratios"] if len(ss["stage_bwd_ratios"]) == len(stages) else [2.0] * len(stages)
     n_stages = max(1, len(stages)) if n_kernels > 0 else 0
 
+    if packed:
+        # FP16 trace bytes. The first read of each parameter plus stage L2
+        # re-reads is the fused weight traffic. Apportion first reads across
+        # stages by their parameter operands, preserving the measured total.
+        aw, ww = act_b / 2, weight_b / 2
+        hits = ss["stage_l2_hits"]
+        unique = ss["unique_param_bytes"]
+        reads = [sum(node.attrs.get("param_root_bytes", {}).values()) for node in dag.nodes]
+        first = [max(0, r - h) for r, h in zip(reads, hits)]
+        if len(reads) != len(stages) or not sum(first):
+            first = [max(0, q - h) for (_, q), h in zip(stages, hits)]
+        scale = unique / max(1, sum(first))
+        stages = [
+            (w, q * aw + (ww - aw) * min(q, h + r * scale))
+            for (w, q), h, r in zip(stages, hits, first)
+        ]
     W_total = float(sum(w for w, _ in stages))
     Q_fused = float(sum(q for _, q in stages))
     Q_unfused = float(sum(v["bytes"] for v in per.values()))
     Q_min_io = float(ss["Q_min_io_bytes"])
 
-    f_eff = float(gpu.peak_flops(target_dtype)) if hasattr(gpu, "peak_flops") else float(gpu.F)
+    if packed:
+        Q_unfused = Q_unfused * aw + (ww - aw) * min(Q_unfused, sum(reads))
+        Q_min_io = Q_min_io * aw + (ww - aw) * min(Q_min_io, unique)
+
+    f_eff = float(gpu.peak_flops(dtype_key)) if hasattr(gpu, "peak_flops") else float(gpu.F)
     bw = float(gpu.BW)
     tau_g = float(getattr(gpu, "tau_graph", None) or 0.93e-6)
     tau_e = float(getattr(gpu, "tau_eager", None) or gpu.t)
@@ -826,8 +863,12 @@ def analyze(
     stage_l2_hits = ss["stage_l2_hits"]
     unique_param_bytes = int(ss["unique_param_bytes"])
     max_param_reuse = int(ss["max_param_reuse"])
-    repeated_param_bytes = int(sum(stage_l2_hits))
     max_stage_act_bytes = int(ss["max_stage_act_bytes"])
+    if packed:
+        stage_l2_hits = [h * ww for h in stage_l2_hits]
+        unique_param_bytes *= ww
+        max_stage_act_bytes *= aw
+    repeated_param_bytes = sum(stage_l2_hits)
 
     l2_cap = float(getattr(gpu, "sram_bytes", 0.0) or 0.0)
     l2_bw = float(getattr(gpu, "l2_bw_gbs", 0.0) or 0.0) * 1e9
@@ -857,7 +898,11 @@ def analyze(
         "runtime_caveats": caveats,
         "ok": fwd_error is None,
         "error": fwd_error,
-        "dtype": str(target_dtype).replace("torch.", ""),
+        "dtype": dtype_key if packed or dtype_key == "tf32" else str(target_dtype).replace("torch.", ""),
+        "dtype_key": dtype_key,
+        "trace_dtype": str(target_dtype).replace("torch.", ""),
+        "weight_bytes_per_elem": weight_b,
+        "act_bytes_per_elem": act_b,
         "n_ops": n_ops,
         "n_kernels": n_kernels,
         "n_view_ops": n_view_ops,
@@ -986,7 +1031,7 @@ def print_compare(
     phase: str = "both",
 ) -> list[dict[str, Any]]:
     rows = compare_models(models, input_shape, gpu, names=names, use=use, dtype=dtype)
-    dt_str = str(_parse_dtype(dtype)).replace("torch.", "")
+    dt_str = rows[0]["dtype"] if rows and "dtype" in rows[0] else _dtype_key(dtype)
     col_w = min(36, max(16, max((len(str(r["name"])) for r in rows), default=16)))
     print(gpu)
     print("input %s | dtype=%s | ranked by T_%s (lower = faster floor)" % (_format_input_spec(input_shape), dt_str, use))

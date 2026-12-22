@@ -85,7 +85,10 @@ _EXPORTS_BY_MOD: dict[str, tuple[str, ...]] = {
         "diagnose_optimization_gap", "format_autoloop_report", "prune_and_rank_candidates",
     ),
     "error_locator": ("format_error_localization_report", "locate_operator_error"),
-    "kernel_forge": ("forge_iterate", "format_forge_report", "plan_launch_strategy", "synthesize_kernel_scaffold"),
+    "kernel_forge": (
+        "forge_iterate", "format_forge_report", "plan_launch_strategy", "synthesize_kernel_scaffold",
+        "HOST_LANGS", "DEVICE_BACKENDS", "compare_host_device_stacks", "format_host_device_report",
+    ),
     "latency_bounds": ("phase_report", "print_phase_report", "trace_stages"),
     "layout_analyzer": (
         "analyze_dag_layouts", "analyze_smem_bank_conflicts", "analyze_warp_coalescing",

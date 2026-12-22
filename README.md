@@ -4,6 +4,9 @@ English · [简体中文](README.zh-CN.md)
 
 **Zero-GPU Roofline profiler & low-level GPU optimization planner for PyTorch, HuggingFace LLMs/MoEs, GGUF, and ONNX — size GPUs, rank `$/1M tok`, synthesize tile/swizzle/Split-K/Stream-K plans, audit PTX/`ptxas`, and gate PR latency regressions on CPU CI.**
 
+Proofline is a zero-GPU analytical profiler, hardware calibrator, and static PTX/SASS/NCU and code-generation planner.
+It is **not an inference runtime**. Pair it with vLLM, SGLang, llama.cpp, or 1CatRT.
+
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)

@@ -31,7 +31,7 @@ import pathlib
 import shutil
 import struct
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from .devices import GPU, GPU_PRESETS, _dtype_key, dtype_bytes
@@ -49,6 +49,22 @@ class LLMQuantSpec:
     kv_dtype: str | None = None
     group_size: int = 0
     sparse_24: bool = False
+    lm_head_dtype: str | None = None
+
+    def for_device(self, gpu: GPU) -> LLMQuantSpec:
+        if self.kv_dtype is None and not gpu.supports_bf16 and self.effective_kv_dtype == "bf16":
+            return replace(self, kv_dtype="fp16")
+        return self
+
+    def head_bytes_per_elem(self) -> float:
+        if self.lm_head_dtype is None:
+            return self.weight_bytes_per_elem()
+        return float(dtype_bytes(self.lm_head_dtype))
+
+    def software_dequant(self, gpu: GPU) -> bool:
+        if self.key in ("nvfp4", "mxfp4", "int4", "w4a16", "w4a8"):
+            return not gpu.supports_fp4
+        return self.key in ("fp8", "fp8_block", "mxfp8", "mxfp6") and not gpu.supports_fp8
 
     @property
     def key(self) -> str:
@@ -90,6 +106,8 @@ class LLMQuantSpec:
         k = self.key
         if k in ("w4a16", "w8a16"):
             return 2.0
+        if k == "w4a8":
+            return 1.0
         if k == "int4":
             return 0.5
         return float(dtype_bytes(k))
@@ -99,9 +117,9 @@ class LLMQuantSpec:
 
     def tensor_core_flops(self, gpu: GPU) -> float:
         k = self.key
-        if k in ("w4a16", "w8a16"):
+        if self.software_dequant(gpu) or k in ("w4a16", "w8a16"):
             # Weight-only quantization dequantizes into BF16/FP16 registers and executes on BF16 Tensor Cores
-            return float(gpu.peak_flops("bf16", sparse_24=self.sparse_24))
+            return float(gpu.peak_flops("bf16" if gpu.supports_bf16 else "fp16", sparse_24=self.sparse_24))
         return float(gpu.peak_flops(k, sparse_24=self.sparse_24))
 
 
@@ -155,6 +173,8 @@ class LLMConfig:
     ngram_params: int = 0
     ngram_lookup_rows_per_tok: int = 4
     mtp_params: int = 0
+    num_sliding_layers: int | None = None
+    num_full_layers: int | None = None
 
     @property
     def kv_heads(self) -> int:
@@ -227,6 +247,15 @@ class LLMConfig:
         sw = int(self.sliding_window)
         if sw <= 0 or n_full <= 0:
             return int(n_full), 0
+        sliding, full = self.num_sliding_layers, self.num_full_layers
+        if sliding is not None or full is not None:
+            if sliding is None:
+                sliding = n_full - full
+            if full is None:
+                full = n_full - sliding
+            if min(full, sliding) < 0 or full + sliding != n_full:
+                raise ValueError("Sliding and full layer counts must sum to attention depth")
+            return full, sliding
         pat = int(self.sliding_window_pattern)
         if pat >= 2:
             n_global = max(1, n_full // pat)
@@ -439,7 +468,7 @@ def _layer_param_breakdown(cfg: LLMConfig, n_tokens: int, moe_mode: str) -> tupl
 
 def analyze_llm_generation(
     cfg: LLMConfig,
-    gpu: GPU | None = None,
+    gpu: GPU | str | None = None,
     *,
     prompt_len: int = 1024,
     gen_len: int = 256,
@@ -459,8 +488,13 @@ def analyze_llm_generation(
         (`b_w` bytes/elem) + reading growing KV cache (compressed `kv_lora_rank + qk_rope_head_dim` for MLA,
         window-capped for sliding-window layers) + writing new KV slot at every step.
     """
+    if isinstance(gpu, str):
+        from .devices import parse_device_spec
+
+        # Generation models one replica. Fleet sizing belongs to analyze_serving_slo.
+        gpu, _ = parse_device_spec(gpu)
     device = gpu or GPU_PRESETS["rtx5090_measured"]
-    qspec = _coerce_quant_spec(quant)
+    qspec = _coerce_quant_spec(quant).for_device(device)
 
     b_sz = max(1, int(batch_size))
     n_img = max(0, int(num_images))
@@ -497,6 +531,7 @@ def analyze_llm_generation(
     tau_g = float(device.tau_graph)
 
     p_head = v_sz * d
+    head_delta = p_head * (qspec.head_bytes_per_elem() - b_w)
     act_mult = 5 if cfg.mlp_matrix_count == 3 else 4
     ssm_dv = int(cfg.ssm_inner_size) // max(1, int(cfg.ssm_heads)) if cfg.ssm_heads > 0 else 0
     q_ssm_state_one_way = float(b_sz * n_ssm * int(cfg.ssm_heads) * ssm_dv * int(cfg.ssm_state_size) * 4)
@@ -526,7 +561,7 @@ def analyze_llm_generation(
 
     kv_bytes_per_layer_pos = float(b_sz * kv_elems_per_layer * b_kv)
     kv_bytes_per_seq_pos = kv_bytes_per_layer_pos * float(n_full)
-    q_pre_weights = float((layers * p_read_pre + p_head) * b_w) + q_vision_weights
+    q_pre_weights = float((layers * p_read_pre + p_head) * b_w) + q_vision_weights + head_delta
     q_pre_emb = float(min(v_sz * d, b_sz * l0_compute * d) * b_a) + q_ngram_per_tok * float(b_sz * l0_compute)
     q_pre_kv_write = kv_bytes_per_seq_pos * float(l0_compute) + q_ssm_state_one_way
     q_pre_kv_cached_read = (
@@ -542,6 +577,22 @@ def analyze_llm_generation(
     t_pre_alu = (w_pre_attn_sm + w_pre_elem) / f_alu
     t_pre_mem = q_prefill_compulsory / bw
     t_pre_ser = s_prefill_stages * tau_g
+    raw_prefill_s = max(t_pre_comp, t_pre_alu, t_pre_mem, t_pre_ser)
+    # ESTIMATED: one unpack per 128-row GEMM tile. Two FP16 FLOPs per
+    # weight per row, with a 1.05x incremental cost for 4-bit (half for 8-bit).
+    # Only exposed compute time counts. Decode retains its bandwidth floor.
+    software = qspec.software_dequant(device)
+    unpack_s = 0.0
+    if software:
+        tiles = math.ceil(b_sz * l0_compute / 128)
+        # Routed experts see only their assigned rows. Charge at least one
+        # unpack per touched weight, then amortize over active token work.
+        unpacked = layers * max(p_read_pre, p_comp_pre * tiles)
+        if qspec.lm_head_dtype is None:
+            unpacked += p_head * math.ceil(b_sz * l_logits / 128)
+        tax = 1.05 if qspec.key in ("nvfp4", "mxfp4", "int4", "w4a16", "w4a8") else 0.525
+        unpack_s = unpacked * 256 * tax / f_tc
+    t_pre_comp += unpack_s
     t_prefill_s = max(t_pre_comp, t_pre_alu, t_pre_mem, t_pre_ser)
     prefill_bound_by = max(
         {"compute": max(t_pre_comp, t_pre_alu), "memory": t_pre_mem, "serial": t_pre_ser}.items(),
@@ -550,7 +601,7 @@ def analyze_llm_generation(
 
     # ---------------- Phase 2: Multi-Step KV-Cache Decode (t = 0 .. T_gen - 1) ----------------
     p_comp_dec, p_read_dec, _, d_ff_dec = _layer_param_breakdown(cfg, b_sz, moe_mode)
-    q_dec_weights_step = float((layers * p_read_dec + p_head) * b_w)
+    q_dec_weights_step = float((layers * p_read_dec + p_head) * b_w) + head_delta
     q_dec_emb_step = float(min(v_sz * d, b_sz * d) * b_a) + q_ngram_per_tok * float(b_sz) + 2.0 * q_ssm_state_one_way
     q_dec_logits_step = float(b_sz * v_sz * b_a)
     q_dec_kv_write_step = kv_bytes_per_seq_pos
@@ -621,10 +672,16 @@ def analyze_llm_generation(
     ai_shift_vs_bf16 = 2.0 / max(b_w, 1e-9)
     critical_batch_decode = ridge_ai * (b_w / 2.0)
     kv_eq_weight_seq_len = q_dec_weights_step / max(kv_bytes_per_seq_pos, 1e-12)
+    if n_sliding and kv_eq_weight_seq_len > sw:
+        # Once the window is full only global layers grow. With all-local
+        # attention the KV read may never reach the weight traffic.
+        kv_eq_weight_seq_len = (
+            (q_dec_weights_step / kv_bytes_per_layer_pos - n_sliding * sw) / n_global if n_global else None
+        )
 
     p_stored_backbone = layers * p_stored_layer + p_head + (0 if cfg.tie_word_embeddings else v_sz * d) + int(cfg.vision_params)
     p_active_per_tok = layers * p_comp_dec + p_head
-    vram_weights_gb = (p_stored_backbone * b_w) / 1e9
+    vram_weights_gb = (p_stored_backbone * b_w + head_delta) / 1e9
     host_ngram_gb = (int(cfg.ngram_params) * b_w) / 1e9
     mtp_weights_gb = (int(cfg.mtp_params) * b_w) / 1e9
     end_global_len = l0 + t_gen
@@ -642,13 +699,25 @@ def analyze_llm_generation(
         "device": device.name,
         "quant_label": qspec.label,
         "weight_fmt": qspec.key,
+        "lm_head_dtype": qspec.lm_head_dtype or qspec.key,
+        "lm_head_bytes": p_head * qspec.head_bytes_per_elem(),
+        "dequant_mode": "software" if software else "native_or_unquantized",
+        "dequant_overhead_us": (t_prefill_s - raw_prefill_s) * 1e6,
+        "dequant_overhead_note": (
+            "ESTIMATED exposed prefill cost per 128-row weight tile, anchored to ~2.05x "
+            "FP16 linear time on V100 1CatRT NVFP4. Half the incremental cost for FP8-family. "
+            "No decode surcharge (13.88 ms, 86.3% HBM2 reference)."
+        ),
+        "kv_bytes_per_sequence": kv_bytes_per_layer_pos * (n_global * end_global_len + n_sliding * end_slide_len) / b_sz,
         "kv_dtype": qspec.effective_kv_dtype,
         "batch_size": b_sz,
         "prompt_len": l0,
         "gen_len": t_gen,
         "gqa_group_size": cfg.gqa_group_size,
         "attention_mechanism": "MLA" if cfg.is_mla else ("Sliding+GQA" if sw > 0 else "GQA/MHA"),
+        # All layers write each token, but local layers evict at the window.
         "kv_bytes_per_token_total": float(n_full * kv_elems_per_layer * b_kv),
+        "kv_bytes_per_token_retained": (n_global + (n_sliding if end_global_len < sw else 0)) * kv_elems_per_layer * b_kv,
         "n_full_attn_layers": n_full,
         "n_global_attn_layers": n_global,
         "n_sliding_attn_layers": n_sliding,
@@ -668,6 +737,7 @@ def analyze_llm_generation(
         "critical_batch_size_decode": critical_batch_decode,
         "kv_equals_weight_seq_len": kv_eq_weight_seq_len,
         "TTFT_ms": t_prefill_s * 1e3,
+        "T_prefill_floor_us": raw_prefill_s * 1e6,
         "T_prefill_us": t_prefill_s * 1e6,
         "prefill_bound_by": prefill_bound_by,
         "W_prefill_GFLOP": w_prefill_total / 1e9,
@@ -970,7 +1040,7 @@ def analyze_moe_routing_bounds(
       - `parametric`: Smooth interpolation at `skew` in `[0, 1]` between uniform (`0.0`) and worst-skewed (`1.0`).
     """
     device = gpu or GPU_PRESETS["rtx5090_measured"]
-    qspec = _coerce_quant_spec(quant)
+    qspec = _coerce_quant_spec(quant).for_device(device)
     n_tok = max(1, int(n_tokens))
     e_tot = max(1, int(cfg.n_routed_experts))
     k_top = min(e_tot, max(1, int(cfg.top_k)))
@@ -1103,7 +1173,7 @@ def prove_moe_routing_bounds_z3(
     import z3
 
     device = gpu or GPU_PRESETS["rtx5090_measured"]
-    qspec = _coerce_quant_spec(quant)
+    qspec = _coerce_quant_spec(quant).for_device(device)
     rep = analyze_moe_routing_bounds(cfg, n_tokens, gpu=device, quant=qspec)
 
     n_tok = int(rep["n_tokens"])
@@ -1196,7 +1266,7 @@ def prove_llm_trajectory_z3(
     import z3
 
     device = gpu or GPU_PRESETS["rtx5090_measured"]
-    qspec = _coerce_quant_spec(quant)
+    qspec = _coerce_quant_spec(quant).for_device(device)
     rep = analyze_llm_generation(
         cfg, gpu=device, prompt_len=prompt_len, gen_len=gen_len, batch_size=batch_size, quant=qspec
     )
@@ -1224,7 +1294,7 @@ def prove_llm_trajectory_z3(
 
     solver = z3.Solver()
     t_pre_end = z3.Real("e_prefill_us")
-    t_pre_req = float(rep["T_prefill_us"])
+    t_pre_req = float(rep["T_prefill_floor_us"])
     solver.add(t_pre_end >= z3.RealVal(f"{t_pre_req:.12g}"))
 
     p_comp_dec, p_read_dec, _, d_ff_dec = _layer_param_breakdown(cfg, b_sz, "balanced_uniform")
@@ -1237,13 +1307,15 @@ def prove_llm_trajectory_z3(
     q_ngram_per_tok = float(int(cfg.ngram_lookup_rows_per_tok) * d * b_a) if cfg.ngram_params > 0 else 0.0
 
     q_fixed = float(
-        (layers * p_read_dec + p_head) * b_w
+        layers * p_read_dec * b_w + p_head * qspec.head_bytes_per_elem()
         + min(v_sz * d, b_sz * d) * b_a
         + q_ngram_per_tok * float(b_sz)
         + 2.0 * q_ssm_state_one_way
         + b_sz * v_sz * b_a
     )
-    kv_unit = float(n_full * b_sz * hkv * dh_kv_sum * b_kv)
+    kv_unit = float(b_sz * cfg.kv_elements_per_token_per_layer() * b_kv)
+    n_global, n_sliding = cfg.sliding_layer_split(n_full)
+    sw = cfg.sliding_window
     w_lin_fixed = float(2 * b_sz * (layers * p_comp_dec + p_head))
     w_elem_fixed = float(
         (2 * layers + 1) * 6 * b_sz * d
@@ -1261,9 +1333,10 @@ def prove_llm_trajectory_z3(
         raw_cached = l0 + t
         eff_cached = min(raw_cached, qsa_budget) + (raw_cached // 32) if qsa_budget > 0 else raw_cached
         s_att = min(raw_cached + 1, qsa_budget) if qsa_budget > 0 else (raw_cached + 1)
-        w_tc_t = w_lin_fixed + float(n_full * 2 * b_sz * hq * s_att * dh_kv_sum)
-        w_alu_t = float(n_full * 6 * b_sz * hq * s_att) + w_elem_fixed
-        q_t = q_fixed + kv_unit * float(eff_cached + 1)
+        positions = n_global * s_att + n_sliding * min(s_att, sw)
+        w_tc_t = w_lin_fixed + float(2 * b_sz * hq * positions * dh_kv_sum)
+        w_alu_t = float(6 * b_sz * hq * positions) + w_elem_fixed
+        q_t = q_fixed + kv_unit * (n_global * eff_cached + n_sliding * min(eff_cached, sw) + n_full)
 
         solver.add(st >= prev_end)
         solver.add(z3.RealVal(f"{f_tc_us:.12g}") * dt >= z3.RealVal(f"{w_tc_t:.12g}"))
@@ -1275,7 +1348,7 @@ def prove_llm_trajectory_z3(
     t_total = z3.Real("T_e2e_us")
     solver.add(t_total >= prev_end)
 
-    target_e2e_us = float(rep["T_e2e_total_ms"]) * 1e3
+    target_e2e_us = t_pre_req + float(rep["T_decode_total_ms"]) * 1e3
     solver.push()
     solver.add(t_total < z3.RealVal(f"{target_e2e_us * (1.0 - eps_rel):.12g}"))
     unsat = solver.check() == z3.unsat
@@ -1290,8 +1363,8 @@ def prove_llm_trajectory_z3(
         "model": cfg.name,
         "device": device.name,
         "quant_label": qspec.label,
-        "T_e2e_total_ms": rep["T_e2e_total_ms"],
-        "TTFT_ms": rep["TTFT_ms"],
+        "T_e2e_total_ms": target_e2e_us / 1e3,
+        "TTFT_ms": t_pre_req / 1e3,
         "T_decode_total_ms": rep["T_decode_total_ms"],
         "z3_refutation_unsat": unsat,
         "z3_tight_witness_sat": sat,
@@ -1313,18 +1386,18 @@ def emit_llm_trajectory_lean4_certificate(
     """Emit and optionally verify a standalone `import Std` Lean 4 certificate for an
     autoregressive `Prefill + T_gen KV-Cache Decode` latency lower bound.
     """
-    qspec = _coerce_quant_spec(quant)
+    qspec = _coerce_quant_spec(quant).for_device(gpu)
     rep = analyze_llm_generation(
         cfg, gpu=gpu, prompt_len=prompt_len, gen_len=gen_len, batch_size=batch_size, quant=qspec
     )
     l0 = int(rep["prompt_len"])
     t_gen = int(rep["gen_len"])
 
-    pre_ns = int(math.floor(float(rep["T_prefill_us"]) * 1e3))
+    pre_ns = int(math.floor(float(rep["T_prefill_floor_us"]) * 1e3))
     dec_ns = int(math.floor(float(rep["T_decode_total_ms"]) * 1e6))
     tot_ns = pre_ns + dec_ns
     kv_read_bytes = int(round(float(rep["Q_kv_read_total_MB"]) * 1e6))
-    kv_unit = int(round(2 * cfg.n_layers * batch_size * cfg.kv_heads * cfg.head_dim * qspec.kv_bytes_per_elem()))
+    kv_unit = int(round(batch_size * rep["kv_bytes_per_token_total"]))
     kv_steps_sum = t_gen * l0 + (t_gen * (t_gen - 1)) // 2
 
     lean_src = f"""/-
@@ -1341,7 +1414,7 @@ def decodeBoundNs : Nat := {dec_ns}
 def certifiedE2ENs : Nat := {tot_ns}
 def kvUnitBytes : Nat := {kv_unit}
 def kvStepTokenSum : Nat := {kv_steps_sum}
-def certifiedKVReadBytes : Nat := {kv_unit * kv_steps_sum}
+def certifiedKVReadBytes : Nat := {kv_read_bytes}
 
 theorem kv_series_identity :
     2 * kvStepTokenSum + {t_gen} = {t_gen} * (2 * {l0} + {t_gen}) := by
@@ -1954,7 +2027,7 @@ def analyze_moe_offload_placement(
     (such as `Qwen3.8-Flash-Next` 125B-A6B + 51.2B N-gram or `Qwen3.5-122B-A10B` on a 32 GB GPU + DDR5 RAM).
     """
     device = gpu or GPU_PRESETS["rtx5090_measured"]
-    qspec = _coerce_quant_spec(quant)
+    qspec = _coerce_quant_spec(quant).for_device(device)
     gib = float(1024**3)
     b_sz = max(1, int(batch_size))
     m_verify = b_sz * (1 + max(0, int(spec_tokens)))
@@ -1995,6 +2068,7 @@ def analyze_moe_offload_placement(
         always_active_bytes = float(
             layers * p_attn_layer + n_moe_layers * p_shared_moe_layer + n_dense_layers * p_dense_mlp_layer + p_emb_head
         ) * b_w
+        always_active_bytes += cfg.vocab_size * d * (qspec.head_bytes_per_elem() - b_w)
         routed_pool_bytes = float(n_moe_layers * p_routed_layer) * b_w
         ngram_bytes = float(int(cfg.ngram_params)) * b_w
         mtp_bytes = float(int(cfg.mtp_params)) * b_w
@@ -2386,10 +2460,15 @@ def load_hf_config(
     sw = _get_int(text_cfg, "sliding_window", default=0)
     sw_pat = _get_int(text_cfg, "sliding_window_pattern", default=0)
     layer_types = text_cfg.get("layer_types")
-    if isinstance(layer_types, list) and layer_types and sw > 0 and sw_pat == 0:
-        n_glob_lt = sum(1 for t in layer_types if "full" in str(t).lower() or "global" in str(t).lower())
-        if 0 < n_glob_lt < len(layer_types):
-            sw_pat = max(2, int(round(len(layer_types) / float(n_glob_lt))))
+    sliding_count = full_count = None
+    if isinstance(layer_types, list) and layer_types and all(isinstance(t, str) for t in layer_types):
+        kinds = [t.lower() for t in layer_types]
+        n_global = sum("full" in t or "global" in t for t in kinds)
+        n_local = sum("sliding" in t or "local" in t for t in kinds)
+        if n_global + n_local == len(kinds) == n_layers:
+            sliding_count, full_count = n_local, n_global
+        if sw > 0 and not sw_pat and 0 < n_global < len(kinds):
+            sw_pat = max(2, round(len(kinds) / n_global))
 
     # Hybrid Linear-Attention / SSM (Qwen3-Next / Jamba)
     fa_int = _get_int(text_cfg, "full_attention_interval", "attn_layer_period", default=1)
@@ -2449,6 +2528,8 @@ def load_hf_config(
         qk_rope_head_dim=qk_rope,
         sliding_window=sw,
         sliding_window_pattern=sw_pat,
+        num_sliding_layers=sliding_count,
+        num_full_layers=full_count,
         vision_tokens_per_image=vis_tokens,
         vision_params=vis_params,
         vision_flops_per_image=vis_flops,
@@ -2463,7 +2544,6 @@ def _scale_device_for_tp(device: GPU, tp: int) -> GPU:
     """Create an effective aggregated Tensor-Parallel device view (with simple all-reduce tax folded into latency)."""
     if tp <= 1:
         return device
-    from dataclasses import replace
 
     # TP scales compute, HBM bandwidth, and usable VRAM linearly across `tp` ranks;
     # inter-GPU sync penalty is modeled explicitly by adding collective overhead per layer.
@@ -2517,7 +2597,7 @@ def analyze_serving_slo(
         base_gpu = gpu or GPU_PRESETS["rtx5090_measured"]
         n_gpu = max(1, int(num_gpus))
 
-    qspec = _coerce_quant_spec(quant)
+    qspec = _coerce_quant_spec(quant).for_device(base_gpu)
     eff_hourly = float(hourly_usd) if hourly_usd is not None else float(base_gpu.hourly_usd)
     fleet_hourly_usd = eff_hourly * float(n_gpu)
 

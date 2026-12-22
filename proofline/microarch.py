@@ -344,12 +344,13 @@ def _stage_wave_or_mxu_efficiency(node: OpNode, device: GPU, b_elem: int) -> flo
 
 def _effective_tc_dtype(device: GPU, dtype: str) -> str:
     k = _dtype_key(dtype)
-    if k in ("bf16", "fp16") and not device.supports_bf16:
-        return "fp32"
-    if k == "fp8" and not device.supports_fp8:
-        return "bf16" if device.supports_bf16 else "fp32"
-    if k == "int4" and not device.supports_fp4:
-        return "bf16" if device.supports_bf16 else "fp32"
+    fallback = "fp16" if device.arch in ("sm70", "sm75") else "fp32"
+    if k == "bf16" and not device.supports_bf16:
+        return fallback
+    if k in ("fp8", "fp8_block", "mxfp8", "mxfp6", "w4a8") and not device.supports_fp8:
+        return "bf16" if device.supports_bf16 else fallback
+    if k in ("int4", "nvfp4", "mxfp4") and not device.supports_fp4:
+        return "bf16" if device.supports_bf16 else fallback
     return k
 
 
@@ -541,8 +542,8 @@ def evaluate_microarch_dag(
             f"Working set ({working_set_bytes/1e6:.2f} MB) fits in L2 ({l2_bytes/1e6:.1f} MB); "
             "persistent L2-resident kernels can avoid HBM traffic."
         )
-    if dt in ("bf16", "fp16") and not device.supports_bf16:
-        advice.append(f"{device.name} ({device.arch}) lacks native BF16 tensor cores; falls back to FP32/FP16.")
+    if dt == "bf16" and not device.supports_bf16:
+        advice.append(f"{device.name} ({device.arch}) lacks native BF16 tensor cores; falls back to FP16/FP32.")
     if device.supports_fp4:
         advice.append(f"{device.name} ({device.arch}) supports FP4 tensor cores for further weight/compute compression.")
 

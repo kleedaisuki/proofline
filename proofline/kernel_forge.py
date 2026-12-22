@@ -64,6 +64,119 @@ def _supports_pdl(arch: str) -> bool:
     return str(arch).lower() in ("sm90", "sm90a", "sm100", "sm100a", "sm103", "sm120", "sm120a", "sm120f")
 
 
+HOST_LANGS = ("python_eager", "python_torch_compile", "cpp_aot", "rust_aot", "cuda_graph", "pdl_graph")
+DEVICE_BACKENDS = ("cuda_cpp_cute", "triton", "rust_gpu_ptx", "cpu_c_simd", "cpu_rust_simd")
+
+
+def compare_host_device_stacks(
+    kernel_est_us: float,
+    gpu: GPU | str = "h100",
+    *,
+    num_kernels_in_chain: int = 1,
+    static_shapes: bool = True,
+    is_compute_bound: bool = True,
+    dtype: str = "bf16",
+    work_bytes: float | None = None,
+    work_flops: float | None = None,
+    stacks: Sequence[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Estimate a serial chain from ideal per-kernel GPU time and optional work per kernel.
+
+    CPU uses the AVX-512 preset. Without explicit work, infer equivalent work
+    from the selected GPU roof. Excludes compilation, capture and transfers.
+    """
+    dev = _resolve_gpu(gpu)
+    base = _strict_float(kernel_est_us, "kernel_est_us", min_val=0.0)
+    n = _strict_int(num_kernels_in_chain, "num_kernels_in_chain", min_val=1)
+    _strict_bool(static_shapes, "static_shapes")
+    _strict_bool(is_compute_bound, "is_compute_bound")
+    size = 0 if work_bytes is None else _strict_float(work_bytes, "work_bytes", min_val=0.0)
+    ops = 0 if work_flops is None else _strict_float(work_flops, "work_flops", min_val=0.0)
+    cpu = GPU_PRESETS["cpu_avx512"]
+    graph = dev.tau_graph * 1e6
+    eager = dev.eager_tau * 1e6
+    pdl = _supports_pdl(dev.arch)
+    dispatch = {
+        "python_eager": eager,
+        "python_torch_compile": eager * (0.6 if static_shapes else 1.0),
+        "cpp_aot": graph + 2.5,
+        "rust_aot": graph + 2.55,
+        "cuda_graph": graph,
+        "pdl_graph": graph,
+    }
+    efficiency = {
+        "cuda_cpp_cute": 0.93 if is_compute_bound else 0.91,
+        "triton": (0.85 if pdl else 0.89) if is_compute_bound else 0.90,
+        "rust_gpu_ptx": (0.80 if pdl else 0.88) if is_compute_bound else 0.89,
+        "cpu_c_simd": 0.84,
+        "cpu_rust_simd": 0.83,
+    }
+
+    def roof_us(device: GPU) -> float:
+        return 1e6 * max(size / device.BW, ops / device.peak_flops(dtype))
+
+    gpu_us = max(base, roof_us(dev))
+    ratio = dev.peak_flops(dtype) / cpu.peak_flops(dtype) if is_compute_bound else dev.BW / cpu.BW
+    cpu_us = roof_us(cpu) if size or ops else base * ratio
+    baseline = n * (eager + gpu_us / efficiency["cuda_cpp_cute"])
+    pairs = stacks if stacks is not None else [(h, b) for h in HOST_LANGS for b in DEVICE_BACKENDS]
+    rows = []
+    for host, backend in pairs:
+        if host not in HOST_LANGS or backend not in DEVICE_BACKENDS:
+            raise ValueError(f"Unknown host/device stack: {host!r}, {backend!r}")
+        on_cpu = backend.startswith("cpu_")
+        reason = None
+        if host in ("cuda_graph", "pdl_graph"):
+            if on_cpu or not static_shapes:
+                reason = "Graph replay requires a static GPU workload"
+            elif host == "pdl_graph" and (not pdl or n < 2):
+                reason = "PDL requires SM90+ and at least two dependent kernels"
+        tau = dispatch[host]
+        if on_cpu:
+            tau = {"python_eager": 3.0, "python_torch_compile": 1.8 if static_shapes else 3.0}.get(host, 0.1)
+        body = (cpu_us if on_cpu else gpu_us) / efficiency[backend]
+        overlap = 0.5 * min(tau, body) * (n - 1) if host == "pdl_graph" and not reason else 0.0
+        total = n * (tau + body) - overlap
+        rows.append({
+            "host_lang": host, "device_backend": backend, "feasible": reason is None, "reason": reason,
+            "dispatch_us_per_kernel": tau, "dispatch_provenance": "ESTIMATED",
+            "backend_efficiency": efficiency[backend], "efficiency_provenance": "ESTIMATED",
+            "device_us_per_kernel": body, "overlap_us": overlap,
+            "total_wall_us": total if not reason else None,
+            "speedup_vs_eager": baseline / total if not reason and total else None,
+        })
+    rows.sort(key=lambda r: r["total_wall_us"] if r["feasible"] else math.inf)
+    return _sanitize_json({
+        "kind": "host_device_stack_comparison", "device": dev.name, "arch": dev.arch,
+        "provenance": "ESTIMATED_WITH_CALIBRATION_ANCHORS",
+        "calibration_anchors": {
+            "v100_measured": {"tau_eager_us": 10.09, "tau_graph_us": 1.69},
+            "1CatRT": "Pure Rust 2024 host + AOT CUDA 12.8 SM70: 13.88 ms decode, 86.3% HBM2. "
+                      "This measures CUDA kernels, not Rust-generated PTX.",
+        },
+        "num_kernels_in_chain": n, "dtype": dtype, "rows": rows,
+        "recommended_stack": rows[0] if rows and rows[0]["feasible"] else None,
+        "rust_vs_cpp_note": "Rust and C++ AOT hosts have near-parity launch costs. CUDA/CuTe can target SM70 "
+                            "mma.sync and newer TMA, wgmma or tcgen05 where available. Rust PTX may lag ISA access. "
+                            "CPU SIMD parity assumes eliminated bounds checks and comparable restrict/LLVM noalias.",
+        "rewrite_roi_note": "Speedups use Python eager + CUDA/CuTe as baseline. Compare hosts at fixed backend "
+                            "before rewriting kernels. PDL assumes half the shorter launch/body overlaps per edge. "
+                            "CPU AVX-512 assumes resident data. Excludes transfers, compilation and capture.",
+    })
+
+
+def format_host_device_report(report: Mapping[str, Any]) -> str:
+    """Render feasible timings and explain unavailable stack combinations."""
+    lines = [f"{report['device']} ({report['arch']}) | {report['provenance']}",
+             "Host                   Backend          Wall (us)   vs eager"]
+    for row in report["rows"]:
+        timing = (f"{row['total_wall_us']:9.2f}   {row['speedup_vs_eager']:.2f}x"
+                  if row["feasible"] else row["reason"])
+        lines.append(f"{row['host_lang']:<22} {row['device_backend']:<16} {timing}")
+    lines.extend([report["rust_vs_cpp_note"], report["rewrite_roi_note"]])
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # 1. Launch-Aware Execution & Dispatch Planner
 # ---------------------------------------------------------------------------

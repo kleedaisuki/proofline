@@ -60,9 +60,12 @@ INTERCONNECT_PRESETS: dict[str, InterconnectSpec] = {
     "nvswitch_nvlink4": InterconnectSpec("nvswitch_nvlink4", "nvswitch", 450, 1.80, 1.20, True, True),
     "nvswitch_nvlink3": InterconnectSpec("nvswitch_nvlink3", "nvswitch", 300, 2.20, 1.30, False, True),
     "nvlink4_p2p": InterconnectSpec("nvlink4_p2p", "nvlink_p2p", 450, 2.00, 1.20, False, True),
+    "nvlink2_p2p": InterconnectSpec("nvlink2_p2p", "nvlink_p2p", 150.0, 2.50, 1.50),
     "amd_xgmi": InterconnectSpec("amd_xgmi", "nvlink_p2p", 448, 2.10, 1.40, False, True),
     "pcie5_p2p": InterconnectSpec("pcie5_p2p", "pcie_p2p", 56, 4.50, 2.50, ranks_per_node=4),
     "pcie4_p2p": InterconnectSpec("pcie4_p2p", "pcie_p2p", 26, 5.50, 3.00, ranks_per_node=4),
+    # Theoretical rate. V100 PCIe Gen3 x16 P2P sustained 9.91-10.16 GB/s.
+    "pcie3_p2p": InterconnectSpec("pcie3_p2p", "pcie_p2p", 12.5, 6.50, 3.50, ranks_per_node=4),
     "ib_ndr_400g": InterconnectSpec("ib_ndr_400g", "ib_rdma", 50, 3.00, 2.00),
     "tpu_ici": InterconnectSpec("tpu_ici", "ici_torus", 500, 0.60, 0.30, True, True),
 }
@@ -80,6 +83,11 @@ def infer_interconnect(gpu: GPU, interconnect: InterconnectSpec | str | None = N
         return interconnect
     if interconnect is not None:
         return _preset(interconnect)
+    if gpu.arch == "sm70":
+        bw = gpu.interconnect_bw_gbs
+        pcie = _preset("pcie3_p2p")
+        fabric = _preset("nvlink2_p2p") if bw > pcie.bw_uni_gbs else pcie
+        return replace(fabric, bw_uni_gbs=bw) if bw > 0 else fabric
     architecture = {
         "sm100": "nvswitch_nvlink5",
         "sm90": "nvswitch_nvlink4",
