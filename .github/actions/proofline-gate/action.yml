@@ -11,14 +11,22 @@ inputs:
     description: "PyTorch input shape/tensor spec (e.g. '1,256,512')"
     required: false
     default: ""
+  config:
+    description: "Optional Proofline TOML or JSON overlay, resolved relative to the workspace"
+    required: false
+    default: ""
   gpu:
-    description: "Target GPU preset or calibrated .json (e.g. 'rtx5090_measured', 'h200', '4xb200')"
+    description: "Override the single GPU preset or calibrated .json for both models"
     required: false
-    default: "rtx5090_measured"
+    default: ""
   dtype:
-    description: "Precision dtype (bf16, fp32, fp8, w4a16)"
+    description: "Override the PyTorch trace dtype (bf16, fp32, fp8, w4a16)"
     required: false
-    default: "bf16"
+    default: ""
+  quant:
+    description: "Override quantization for Hugging Face configurations or LLM presets"
+    required: false
+    default: ""
   max-regression-pct:
     description: "Fail job if primary latency floor regresses by more than this percentage"
     required: false
@@ -33,15 +41,29 @@ runs:
   steps:
     - name: Run Proofline Diff Gate
       shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        BASELINE: ${{ inputs.baseline }}
+        CANDIDATE: ${{ inputs.candidate }}
+        GPU: ${{ inputs.gpu }}
+        DTYPE: ${{ inputs.dtype }}
+        QUANT: ${{ inputs.quant }}
+        INPUT_SPEC: ${{ inputs.input-spec }}
+        HTML_REPORT: ${{ inputs.html-report }}
+        THRESHOLD: ${{ inputs.max-regression-pct }}
       run: |
-        ARGS=(diff "${{ inputs.baseline }}" "${{ inputs.candidate }}" --gpu "${{ inputs.gpu }}" --dtype "${{ inputs.dtype }}" --markdown --fail-on-regression "${{ inputs.max-regression-pct }}")
-        if [ -n "${{ inputs.input-spec }}" ]; then
-          ARGS+=(--input "${{ inputs.input-spec }}")
-        fi
-        if [ -n "${{ inputs.html-report }}" ]; then
-          ARGS+=(--html "${{ inputs.html-report }}")
-        fi
-        python -m proofline.cli "${ARGS[@]}" | tee proofline_diff.md
+        args=()
+        if [[ -n "$CONFIG" ]]; then args+=(--config "$CONFIG"); fi
+        args+=(diff "$BASELINE" "$CANDIDATE" --markdown --fail-on-regression "$THRESHOLD")
+        if [[ -n "$GPU" ]]; then args+=(--gpu "$GPU"); fi
+        if [[ -n "$DTYPE" ]]; then args+=(--dtype "$DTYPE"); fi
+        if [[ -n "$QUANT" ]]; then args+=(--quant "$QUANT"); fi
+        if [[ -n "$INPUT_SPEC" ]]; then args+=(--input "$INPUT_SPEC"); fi
+        if [[ -n "$HTML_REPORT" ]]; then args+=(--html "$HTML_REPORT"); fi
+        # Preserve failing and unevaluable comparisons in the job summary.
+        status=0
+        python -m proofline.cli "${args[@]}" | tee proofline_diff.md || status=$?
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           cat proofline_diff.md >> "$GITHUB_STEP_SUMMARY"
         fi
+        exit "$status"

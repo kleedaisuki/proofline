@@ -6,32 +6,105 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_call:
+    inputs:
+      archive-sdist:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: "3"
+  PYTHONDONTWRITEBYTECODE: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  native:
+    name: C++ kernel / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test without Python
+        run: |
+          cmake -S . -B build/native -DBUILD_TESTING=ON -DPROOFLINE_BUILD_PYTHON=OFF -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build/native --config Debug
+          ctest --test-dir build/native -C Debug --output-on-failure --no-tests=error
+      - name: Link an external CMake consumer to the installed kernel
+        run: |
+          cmake --install build/native --config Debug --prefix "${{ runner.temp }}/kernel"
+          cmake -S tests/packaging/native_consumer -B build/consumer -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="${{ runner.temp }}/kernel"
+          cmake --build build/consumer --config Debug
+          ctest --test-dir build/consumer -C Debug --output-on-failure --no-tests=error
+
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Exercise all supported bytecode variants, including 3.14+ borrowed
+        # locals and deferred annotations in the measurement frontend.
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install Proofline (CPU PyTorch + formal extras)
         run: |
           python -m pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dev]"
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e ".[dev]"
       - name: Run pytest suite
+        run: python -m pytest -p no:cacheprovider -v tests
+      - name: Check lazy API declarations
+        run: python tools/api_stubs.py --check
+      - name: Verify zero-NumPy core compatibility
+        if: matrix.python-version == '3.11'
         env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: pytest -p no:cacheprovider -v tests
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: |
+          python -E -s -X utf8 -B -c "import sys, pytest; sys.modules['numpy'] = None; raise SystemExit(pytest.main(['-p', 'no:cacheprovider', '-v', 'tests/test_core_bounds.py', 'tests/test_readme_links.py']))"
       - name: Verify CLI quickstart
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           proofline --list-gpus
           proofline --model examples/quickstart_models.py:mlp_block examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --dtype bf16 --formal-z3
+      - name: Check the reusable gate
+        if: matrix.python-version == '3.13'
+        uses: ./.github/actions/proofline-gate
+        with:
+          config: examples/workloads.toml
+          baseline: "@projection"
+          candidate: "@narrow"
+
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Build sdist, then build wheel from that sdist
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Run from an isolated wheel installation
+        run: |
+          python -m venv "${RUNNER_TEMP}/wheel-env"
+          "${RUNNER_TEMP}/wheel-env/bin/python" -m pip install --no-deps dist/*.whl
+          "${RUNNER_TEMP}/wheel-env/bin/python" -I tests/packaging/check_wheel.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.archive-sdist
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
