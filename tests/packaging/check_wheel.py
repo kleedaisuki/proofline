@@ -17,6 +17,7 @@ from typing import Any
 
 import proofline
 from proofline import GPU, GPU_PRESETS, Cost, _native, score
+from proofline._native import emission, engine, profile
 from proofline.config import use_config
 from proofline.hardware import devices
 
@@ -36,7 +37,8 @@ def run_cli(directory: Path, *args: str) -> dict[str, Any]:
         raise RuntimeError(
             f"proofline {args!r} failed ({proc.returncode}): {proc.stderr}"
         )
-    return json.loads(proc.stdout)
+    payload: dict[str, Any] = json.loads(proc.stdout)
+    return payload
 
 
 def main() -> None:
@@ -60,7 +62,11 @@ def main() -> None:
     sources: Path = Path(__file__).resolve().parents[2] / "proofline"
     assert (installed / "py.typed").is_file()
     entry: Path
-    for entry in [*sources.rglob("*.pyi"), *(sources / "config").rglob("*.json")]:
+    for entry in [
+        *sources.rglob("*.pyi"),
+        *(sources / "config").rglob("*.json"),
+        *(sources / "skills").rglob("*.md"),
+    ]:
         relative: Path = entry.relative_to(sources)
         assert (installed / relative).read_bytes() == entry.read_bytes(), relative
     assets: Path = Path("presentation/assets")
@@ -68,10 +74,38 @@ def main() -> None:
         if asset.suffix in {".js", ".css"}:
             assert (installed / assets / asset.name).read_bytes() == asset.read_bytes()
 
+    # Compilation from native IR must work in the dependency-free environment
+    # used by wheel builders. The emitters package their runtime as source.
+    study: proofline.Engine = proofline.Engine("h100", "fp32")
+    revision: str = study.native.target.revision()
+    assert revision == profile.builtin_target("h100").revision()
+    assert set(profile.builtin_targets()) == set(GPU_PRESETS)
+    kernel: emission.KernelProgram = emission.KernelProgram(
+        "pointwise", 1, [("relu", [0], None), ("mul", [0, 1], None)]
+    )
+    workload: engine.Workload = engine.Workload([], 0.0, 0.0, 1, 8, 4)
+    for backend in ("triton", "cuda"):
+        artifact: engine.Compilation = study.native.compile(
+            [("unit", kernel, 0)], [workload], backend, "fp32", "exact", "hybrid", True
+        )
+        assert artifact.target_revision == revision and artifact.decisions[0].variants
+        assert "dispatch_unit" in artifact.source
+        compile(artifact.source, f"wheel-{backend}.py", "exec")
+
     # Cross the Python/native boundary twice with the same data, by API and CLI.
     h100: GPU = GPU_PRESETS["h100"]
     with TemporaryDirectory() as td:
         work: Path = Path(td)
+        # A shell agent discovers tasks without a checkout, model or extra installation.
+        index: dict[str, Any] = run_cli(work, "skill", "--list")
+        compile_topic: str = next(
+            row["path"] for row in index["topics"] if row["topic"] == "compile"
+        )
+        page: dict[str, Any] = run_cli(work, "skill", compile_topic)
+        assert page["version"] == package.version
+        assert page["markdown"] == (
+            installed / "skills/proofline" / compile_topic
+        ).read_text(encoding="utf-8")
         config: Path = work / "machine.toml"
         config.write_text(
             f"[catalogs.devices.h100]\nBW = {h100.BW / 2}\n"
@@ -98,6 +132,9 @@ def main() -> None:
             work, "fit", "llama3-8b", "--gpu", "h100", "--html", html.name
         )
         assert report["fits_vram"] and report["vram_weights_GiB"] > 0
+        assert (
+            study.fit("llama3-8b").slo["vram_weights_GiB"] == report["vram_weights_GiB"]
+        )
         document: str = html.read_text(encoding="utf-8")
         assert "<style>" in document and "<script>" in document
     assert GPU_PRESETS["h100"] == h100

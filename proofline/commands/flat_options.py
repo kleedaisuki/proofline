@@ -35,6 +35,7 @@ def parse_args(raw_argv: list[str]) -> argparse.Namespace:
         ),
         description=(
             "Zero-GPU PyTorch, LLM, GGUF, and ONNX Roofline profiler & low-level GPU optimization planner. "
+            + "Agents: run 'proofline skill', then 'proofline skill TOPIC' for one workflow. "
             + "Subcommands: "
             + " | ".join(sorted(KNOWN_SUBCOMMANDS))
         ),

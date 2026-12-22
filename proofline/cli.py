@@ -52,6 +52,11 @@ def _main_impl(argv: list[str] | None = None) -> None:
     options: argparse.Namespace
     remaining: list[str]
     options, remaining = parser.parse_known_args(argv)
+    if remaining and remaining[0].casefold() == "skill":
+        # The installed guide must be available even when the agent is
+        # diagnosing a broken project configuration.
+        run_subcommand(["skill", *remaining[1:]])
+        return
     with use_config(invocation_config(options.config)):
         if not run_subcommand(remaining):
             from proofline.commands.legacy import run_legacy
