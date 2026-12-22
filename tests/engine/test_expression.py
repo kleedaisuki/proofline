@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import MappingProxyType
 
 import pytest
@@ -116,3 +118,36 @@ def test_batches_report_bad_row_and_preserve_constant_shape() -> None:
     assert large.evaluate_many([range(20), range(21)]) == [19 * 7, 19 * 7]
     with pytest.raises(TypeError):
         large.evaluate(3)  # type: ignore[arg-type]
+
+
+def test_native_default_contraction_matches_packaged_model() -> None:
+    from proofline._native.compiler import default_contraction
+
+    path: Path = (
+        Path(__file__).resolve().parents[2] / "proofline/config/data/work_models.json"
+    )
+    rule: dict = json.loads(path.read_text(encoding="utf-8"))["contraction"]
+    native: Expression = default_contraction()
+    packaged: Expression = compile_expression(rule["work"], rule["inputs"])
+    assert native.names == packaged.names
+    frames: list[tuple[float, float, float]] = [
+        (macs, factor, adds)
+        for macs in (0, 1, 257, 2**38)
+        for factor in (1, 2, 4)
+        for adds in (0, 64, 4096)
+    ]
+    assert native.evaluate_many(frames) == packaged.evaluate_many(frames)
+
+
+def test_native_short_circuit_preserves_python_syntax_and_diagnostics() -> None:
+    source: str = "max(1, α) if β and 0 < α <= 10 < 1 / γ else 0x10"
+    expr: Expression = compile_expression(source, ("α", "β", "γ"))
+    assert expr.source == source
+    assert expr.evaluate_many([(0, 1, 0), (12, 1, 0), (1, 0, 0), (3, 1, 0.01)]) == [
+        16,
+        16,
+        16,
+        3,
+    ]
+    with pytest.raises(ValueError, match="line 1 column 5: unknown function 'foo'"):
+        compile_expression("1 + foo(1)")

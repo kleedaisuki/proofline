@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from proofline._native.resource_study import MachineSample
 from proofline.config import ConfigError, Configuration, current_config, use_config
 from proofline.config.documents import Rows, inherit_rows, read_table, table
 
@@ -92,12 +93,11 @@ def _selectors(name: str, values: Any) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True, slots=True)
-class Context:
-    device: str | None
-    dtype: str | None
-    values: Axis
-    case: str | None = None
+class Samples:
+    machine_fields: tuple[str, ...] = ()
+    machines: tuple[MachineSample, ...] = ()
     case_fields: tuple[str, ...] = ()
+    cases: tuple[tuple[str, Axis], ...] = ()
 
 
 def _fields(gpu: GPU, count: int, precision: NumericFormat) -> dict[str, float]:
@@ -122,14 +122,14 @@ def _fields(gpu: GPU, count: int, precision: NumericFormat) -> dict[str, float]:
     }
 
 
-def _machines(data: Table) -> tuple[tuple[str, ...], tuple[Context, ...]]:
+def _machines(data: Table) -> Samples:
     from proofline.hardware.devices import parse_device_spec
     from proofline.hardware.formats import format_spec
 
     defaults: Table = current_config().settings("analysis")
     devices: tuple[str, ...] = _selectors("device", data.get("device", defaults["gpu"]))
     dtypes: tuple[str, ...] = _selectors("dtype", data.get("dtype", defaults["dtype"]))
-    contexts: list[Context] = []
+    contexts: list[MachineSample] = []
     fields: dict[str, float] = {}
     name: str
     for name in devices:
@@ -145,11 +145,11 @@ def _machines(data: Table) -> tuple[tuple[str, ...], tuple[Context, ...]]:
             if precision is None:
                 raise ConfigError(f"program.dtype: unknown numeric format {dtype!r}")
             fields = _fields(gpu, count, precision)
-            contexts.append(Context(name, precision.name, tuple(fields.values())))
-    return tuple(fields), tuple(contexts)
+            contexts.append(MachineSample(name, precision.name, tuple(fields.values())))
+    return Samples(tuple(fields), tuple(contexts))
 
 
-def contexts(data: Table) -> tuple[tuple[str, ...], tuple[Context, ...]]:
+def contexts(data: Table) -> Samples:
     """Correlated values share a row. Independent sweeps use input axes instead."""
     if "cases" not in data:
         return _machines(data)
@@ -168,11 +168,10 @@ def contexts(data: Table) -> tuple[tuple[str, ...], tuple[Context, ...]]:
 
     # A study may have no tensor hardware at all. In that case even a machine
     # selected by the surrounding application is irrelevant to its formulas.
-    prefix: tuple[str, ...] = ()
-    hardware: tuple[Context, ...] = (Context(None, None, ()),)
+    hardware: Samples = Samples()
     if "device" in data or "dtype" in data:
-        prefix, hardware = _machines(data)
-        duplicates: set[str] = set(fields).intersection(prefix)
+        hardware = _machines(data)
+        duplicates: set[str] = set(fields).intersection(hardware.machine_fields)
         if duplicates:
             raise ConfigError(
                 f"program.cases: device already supplies {sorted(duplicates)}"
@@ -189,8 +188,6 @@ def contexts(data: Table) -> tuple[tuple[str, ...], tuple[Context, ...]]:
                 f"missing {sorted(expected - row.keys())}, extra {sorted(row.keys() - expected)}"
             )
         values[name] = tuple(_number(row[k], f"{path}.{k}") for k in fields)
-    return (*prefix, *fields), tuple(
-        Context(machine.device, machine.dtype, machine.values + case, label, fields)
-        for machine in hardware
-        for label, case in values.items()
+    return Samples(
+        hardware.machine_fields, hardware.machines, fields, tuple(values.items())
     )
