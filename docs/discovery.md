@@ -7,6 +7,40 @@ names nor a list of supported networks appears in the contraction kernel.
 Related systems: [precision planning](precision.md), [indexed reductions and
 checkpoint selection](monoids.md), [configuration precedence](configuration.md).
 
+## Native transformation boundary (2026-12-22)
+
+The [equality search](../cpp/include/proofline/transformation/equality.hpp)
+accepts a source-ordered tensor expression, a snapshot of compiled cost and
+amplification formulas, a target and a numerical budget. Labels and optional
+Python witnesses stay with the host. A native request owns the private
+[equivalence classes](../cpp/src/transformation/equivalence.cpp), rewrite
+budget, merges, and extraction. In each round it collects equations before
+restoring congruence, following the [rebuilding principle](https://arxiv.org/abs/2004.03082).
+A selected DAG has fresh, topological value IDs. The extraction freezes
+the chosen node for each dependency so shared terms are charged once and
+the host evaluates the same DAG that was priced.
+
+The [extractor](../cpp/src/transformation/equality.cpp) compares stable
+choices by the wall time returned by the [kernel launch
+planner](../cpp/include/proofline/kernels/dispatch.hpp), then work. It retains
+a best local DAG per class, a heuristic for shared expressions rather than
+a global minimum proof (see also [e-boost](https://arxiv.org/abs/2508.13020)).
+When every feasible expression exceeds the numerical budget the result
+preserves the original expression and its failing stability verdict. The
+editable Python `TensorEGraph` remains compatible for callers constructing
+individual equivalence classes. Normal discovery submits one request and
+releases the GIL for search; the renderer formats class counts, reasons and
+expression text.
+
+The [scan application](../cpp/include/proofline/transformation/scans.hpp)
+prices serial launch regimes, a Blelloch scan and chunked implementations in
+one request. Chunks preserve configured order for ties. An input shorter
+than the smallest chunk still gets a single padded block. A candidate that
+exceeds the scratch budget remains visible in the report but cannot beat
+a feasible algorithm. Checkpoint selection uses the same native boundary;
+[the host](../proofline/discovery/monoid_synth.py) maps result indices back
+to user-defined boundary names.
+
 ## Describe a new operation in a project
 
 Save this as `projection.toml`, then run
@@ -71,8 +105,8 @@ scope. Reading `proofline.EGRAPH_PRESETS` returns the names in that scope.
   parity or exceeds the configured promotion ratio. Partial traces are
   rejected before comparing costs. [Scan recipes](../proofline/config/data/recurrence_costs.json)
   give the work, traffic, scratch bytes and additional microseconds of each
-  recurrence scheme. The configured chunk sweep uses batched native expression
-  evaluation and the same Roofline mechanism as the other plans.
+  recurrence scheme. The configured chunk sweep uses the native scan planner
+  with the same Roofline and launch models as the other plans.
 
 ## Calling discovery from Python
 
@@ -110,8 +144,13 @@ Free-form expressions have a separate `max_expression_nodes` budget.
 
 For `proofline discover einsum 'ijk,jr,kr->ir' --dims i=256,j=256,k=256,r=64`,
 the [Python front end](../proofline/discovery/contractions.py) parses the index
-language, chooses the search policy and checks the certificates. The
-[C++ search](../cpp/src/discovery.cpp) represents the live axes of a subset
+language, resolves the target and renders exact rational prices. The
+[native projection study](../cpp/include/proofline/transformation/projection_study.hpp)
+assembles one shared set of axis projections and atomic widths, verifies the
+asymptotic and capped LP certificates, prices memory levels, balances tiles
+and optionally plans all three contraction paths. The optional Z3 check
+remains independent. The
+[C++ search](../cpp/src/transformation/discovery.cpp) represents the live axes of a subset
 by the intersection of its own indices with the union of the complement and
 the requested output. Their volume is independent of the order of earlier
 contractions. One pass over binary splits therefore suffices for two separate
@@ -136,12 +175,32 @@ a fraction-free dictionary of nonbasic columns, with one common denominator.
 Pivots exchange original variable IDs so Bland's tie rule remains independent
 of dictionary layout. Checked word arithmetic releases the GIL; if a product
 needs more headroom the *same C++ template* is instantiated with an
-arbitrary-precision integer adapter under the GIL. The caller verifies packing,
+arbitrary-precision integer adapter under the GIL. The study verifies packing,
 covering and equality of objective values using exact integers. For capped
 tiles the certificate is exact for the outward-rounded log capacities
 (millionths of a bit); physical tile alignment is a subsequent heuristic.
 
-## Reproduce the comparison
+## Native application replay
+
+Against `6b2409a`, run the discovery benchmark below with
+`PYTHONHASHSEED=0`. The 2026-12-22 replay (Linux x86-64, CPython 3.13.5,
+GCC 14, candidate -O1, modeled H100) produced the same selected plans,
+costs and witnesses across 118 reports. Only two diagnostic lists differed:
+`mla_output` ordering and the representative of a same-time rejected
+`mla_decode` product. Native candidate traversal follows insertion order
+rather than the Python hash order of alternatives.
+
+With numeric witnesses disabled, seven warmed groups of ten API calls
+(median process CPU microseconds per call) measured `lora_linear` 2614→565,
+`mla_decode` 6045→890, and `softmax_scale_absorb` 6621→586. The same setup
+for `discover_egraph_from_expr("A@B@C@D@E@F", tensors, "h100", verify_numeric=False)`
+with six 64×64 variables measured 9387→913. These local host observations
+include parsing, policy dispatch, native planning and report construction;
+accelerator execution is outside the measurement. See the [integration
+cases](../tests/discovery/test_native_studies.py) for shared-term costing,
+budget failures and projection/scan edge cases.
+
+## Reproduce the earlier contraction comparison
 
 2026-12-22, Linux x86-64, CPython 3.13.5, GCC 14 Release, pybind11 3.1,
 modeled H100 BF16. From a checkout containing the built extension,

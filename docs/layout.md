@@ -2,12 +2,65 @@
 
 The [native layout kernel](../cpp/include/proofline/layout.hpp) receives a physical tile,
 a bank geometry and a bit permutation. It knows neither architecture names nor the
-relative preference of padding versus XOR. [Python](../proofline/scheduling/banks.py)
-requests the original measurement, searches padding in increasing storage order,
-and tests the ordered swizzle candidates in the [layout catalog](../proofline/config/data/layout.json).
-For a column repair, the worse of row and column accesses determines the score.
-Equal scores retain the earlier candidate. Each candidate must preserve vector
-contiguity, be an involution and fit the original allocation.
+relative preference of padding versus XOR. The kernel implementation context
+owns [repair_banks](../cpp/include/proofline/kernels/bank_repair.hpp). This
+application returns the baseline and both independent repair choices. It
+steps through naturally aligned strides in increasing storage order over
+one bank period and compares CuTe permutations by worst conflict degree.
+A column repair prices both row and column accesses. Exact ties retain the
+earlier policy entry. Each permutation must preserve vector contiguity,
+be an involution and fit the original allocation. A misaligned baseline
+receives only a padding proposal.
+
+The [Python adapter](../proofline/scheduling/banks.py) supplies the ordered
+[layout catalog](../proofline/config/data/layout.json), maps the selected
+index back to its label and renders hints with the original dimensions.
+When a physical allocation or a candidate padded stride exceeds 64-bit
+addressing, the adapter preserves a full period of warp origins and the
+tail residue using a common period for the competing bit permutations.
+[Symbolic extent scenarios](../tests/scheduling/test_bank_repair.py)
+exercise the resulting byte counts around and beyond the word boundary.
+GEMM scheduling uses a separate aligned-block preference: its preferred
+layout is a launch policy, not the general diagnostic minimum.
+
+## From physical views to a graph decision
+
+The [layout study](../cpp/include/proofline/transformation/layout_study.hpp)
+separates three questions. R describes a view and projects its legal vector
+width and warp footprint. T decides which observed copies a change might
+remove. The [Python adapter](../proofline/scheduling/layout_analyzer.py)
+interns shape and stride tuples, submits the graph in one call, then
+renders the decisions using the original tensor dimensions and node IDs.
+An embedded C++ caller can use `layouts::Views::describe` to intern views
+within a study, `layouts::inspect` on each primary input and
+`layouts::analyze` on the resulting nodes. See the
+[standalone study](../cpp/tests/transformation/layout_study.cpp).
+
+For channels-last propagation the planner traverses **two graphs** from
+the same convolutions. Rank-four, non-GEMM descendants identify potentially
+affected normalizations. The stricter graph follows only shape-preserving
+source edges. A `copy_(dst, src)` can be connected through its destination
+without moving the convolution result. Traces provide sorted dependency
+IDs for scheduling and ordered `input_parents` for operand roles. Source
+attribution consults the latter when available, and requires the edge to
+exist in the former. Older records with just a parent list retain their
+positional convention. Each traversal visits a node at most once.
+
+Attention credits a matching rank-four materialization only with explicit
+Q/K/V provenance and a direct edge. Unknown roles appear separately;
+an explicit occurrence wins regardless of consumer order. The study keeps
+copy risks, charged traffic and conditional savings distinct. This matches
+the distinction between [PyTorch channels-last propagation](https://docs.pytorch.org/tutorials/intermediate/memory_format_tutorial.html)
+and a global [layout assignment problem](https://arxiv.org/abs/2608.21555):
+local copy elimination can introduce another conversion downstream.
+
+For symbolic values beyond a signed word the adapter preserves exact
+identities and layout class. It reduces large magnitudes only for access
+calculations, keeping sign, a full warp of elements and residues modulo
+the common vector, 16-byte and sector periods. Thus distinct shapes with
+identical alignment stay distinct in the graph. The
+[integration examples](../tests/scheduling/test_layout_study.py) exercise
+both source orders and a symbolic width larger than 2⁸⁴.
 
 ## Change policy without recompiling
 
@@ -50,6 +103,30 @@ See the [CUDA Best Practices Guide](https://docs.nvidia.com/cuda/cuda-c-best-pra
 and [CuTe bit mapping](https://github.com/NVIDIA/cutlass/blob/main/include/cute/swizzle.hpp).
 
 ## CPU cost of planning
+
+### Graph studies vs. `6b2409a`
+
+2026-12-22, CPython 3.13.5, Linux x86-64 KVM, GCC 14.2 incremental
+candidate (`-O1 -DNDEBUG`), release reference. The same captured FP32
+graphs and H100 profile were loaded into two separate processes pinned
+to CPU 5. After one warmup, each pair alternated process order for 40
+complete calls per side with the cyclic GC disabled. Times are medians
+of 13 process-CPU samples in microseconds per call; speed ratios are
+medians of paired ratios. Other build jobs were active on the host.
+
+| Pretraced model | Reference | Native study + adapter | Paired speed ratio |
+|---|---:|---:|---:|
+| 25 nodes: 8 × Conv2d(64,64,3,padding=1), GroupNorm(8,64), SiLU, then permute to NHWC and contiguous; input (2,64,56,56) | 1496 | 692 | 2.25× |
+| 24 nodes: 8 × transpose(1,2), contiguous, self-SDPA, transpose back, residual add; input (4,128,16,64) | 1565 | 634 | 2.08× |
+
+Across 906 complete graph comparisons (seed 631452; missing fields,
+reordered nodes, duplicate consumers, large symbolic offsets, H100,
+MI300X and Apple M4) and 222 threshold and stride boundary examples,
+the serialized reports or error details matched after JSON key sorting.
+The ordered-copy regression above exercises a separate correction to source
+attribution when dependency and operand order disagree.
+
+### Single queries vs. `29fd769`
 
 2026-12-22, Linux x86-64 QEMU guest, CPython 3.13.5, one pinned logical CPU.
 Median of seven `timeit.repeat` samples after one warm-up, comparing commit

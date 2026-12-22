@@ -8,6 +8,11 @@ wheel built from the sdist in an isolated environment.
 
 ## Reproduce the packaging check
 
+This fork distributes its binaries on [GitHub Releases](https://github.com/kleedaisuki/proofline/releases).
+The [PyPI distribution named proofline](https://pypi.org/project/proofline/)
+belongs to a different project. Use the versioned GitHub install command
+in the [quickstart](../README.md#native-engine-and-editable-workloads).
+
 Run from the checkout using Python 3.13 and a C++23 compiler. Use a fresh output
 directory so that each glob selects just the artifact built in this invocation.
 
@@ -27,7 +32,11 @@ against their type stubs, compares all packaged policy and schema files, validat
 the configuration, solves a TOML resource graph and renders an HTML
 serving report. The CLI runs outside the checkout; the check compares its
 packaged JavaScript and CSS with the source distribution. The deliberately
-minimal install exercises the torch-free serving path; Python 3.10 also needs
+minimal install exercises the torch-free serving path, reads a pinned native
+resource revision and generates both Triton and CUDA dispatch modules from
+the typed kernel IR. The installation check compiles the generated Python
+syntax; device execution is covered separately by the
+[backend journeys](../tests/specialization). Python 3.10 also needs
 `tomli`. For normal use, install the wheel with its declared dependencies.
 
 ## Release matrix and promotion
@@ -52,7 +61,8 @@ Update the matrix and its matching installation smoke test together.
 1. Choose a tag matching `v<project.version>`. A manual run on that tag with
    `publish_to_pypi` unset produces the `python-package-distributions` artifact
    for inspection. Its contents are the sdist and repaired wheels.
-2. The GitHub Release event attaches these distributions to that release.
+2. The GitHub Release event adds missing distributions. A tester may already
+   have installed an attached wheel, so keep its bytes stable for that tag.
 3. Only a manual run with `publish_to_pypi` enabled invokes the separate
    [trusted publisher](https://docs.pypi.org/trusted-publishers/using-a-publisher/)
    job. The repository, workflow, `pypi` environment and project name must match

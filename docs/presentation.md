@@ -5,6 +5,32 @@ public functions are still exported by `proofline.reporting` and
 `proofline.ecosystem`. The same [configuration snapshot](configuration.md)
 controls these outputs in Python, the CLI and MCP.
 
+## Native comparison contract
+
+The [performance context](../cpp/include/proofline/performance/comparison.hpp)
+owns metric selection, qualification, label collisions and gate decisions.
+C++ consumers submit a typed comparison request; a missing field is
+`std::nullopt` and an invalid reading is `Reading{}`. Optional trace errors
+disqualify both sides. The application returns the exact signed changes,
+indices in request order and an explicit gate reason. Its signed ratios
+use unsigned little-endian magnitudes, so implementations can compare
+percentages by cross multiplication even for adjacent unbounded counters.
+A rounded binary64 view of the result is presentation data only.
+
+```cpp
+using namespace proofline::performance;
+ComparisonRequest request;
+request.metrics = {{"tokens", "Throughput", 1, true, 400, 395}};
+request.limit_pct = 1;
+const ComparisonResult result = compare(request);
+// regression = 1.25%, ordering = +1, passed = false
+```
+
+[Python](../proofline/presentation/comparison.py) binds a policy to metric
+definitions, projects report fields and renders native results. The CLI,
+MCP and Python API all use the same gate; rendering a rounded number never
+changes the decision.
+
 ## Interpreting a comparison
 
 A partial forward execution yields evidence about a prefix. A prefix is not an

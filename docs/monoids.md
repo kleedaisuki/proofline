@@ -1,10 +1,13 @@
 # Indexed reductions: sweep shapes and compare checkpoints
 
-The Python front end parses and rewrites named-index expressions, selects candidate
+The Python front end parses and rewrites named-index expressions, binds candidate
 boundaries, emits source and performs optional symbolic and CPU checks. The C++23
-[traffic and checkpoint kernels](../cpp/src/monoids.cpp) operate on axis projections,
+[traffic and checkpoint kernels](../cpp/src/transformation/monoids.cpp) operate on axis projections,
 dimensions, transfer multiplicities and machine rates. They receive no expression
-names, preset IDs, Torch objects or target-specific heuristics.
+names, preset IDs, Torch objects or target-specific heuristics. The
+[checkpoint application](../cpp/include/proofline/transformation/scans.hpp)
+selects the least-time cut in configured order and reports its speed and
+traffic ratios against the designated reference boundary.
 
 ## One expression, many shapes
 

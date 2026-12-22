@@ -126,10 +126,55 @@ and 3.15.2 on Linux x86-64 on 2026-12-22.
 | [Probe](../proofline/experiments/measurement/probe.py) | Check initial mutation and output behavior on isolated targets; compare against an FP32 reference where applicable. |
 | [Collector](../proofline/experiments/measurement/timing.py) | Own timed clones, order, RNG alignment, cache perturbation and retained history. Warmup and the post-warmup check precede timed samples. |
 | [Native statistics](../cpp/include/proofline/statistics.hpp) | Resample adjacent AB/BA observations as a unit. Compute block-weighted order statistics from presorted observations and retain exact median operands. |
-| [Inference and policy](../proofline/experiments/measurement/statistics.py) | Apply the exact sign test, rational regression thresholds, evidence labeling and paired decisions. |
+| [Observation adapter](../proofline/experiments/measurement/statistics.py) | Preserve bench.v2's seeded draws and rational quantiles. Derive a typed pair for native assessment and separately format the wire record. |
+| [Paired study](../cpp/include/proofline/evidence/paired.hpp) | Determine timing exclusions, parity, exact block signs and significance, conflicting metrics, regression gates and workload-scoped evidence tiers. |
 | [Replay](../proofline/experiments/measurement/validation.py) | Independently reconstruct environment, sample protocol, inference, workload binding and parity from persisted evidence, then apply the same decision function. |
-| [Error localization](../proofline/experiments/error_locator.py) | Capture layer outputs, compare identity-preserving trees and run controlled substitutions. [Native parity](../cpp/include/proofline/parity.hpp) and [witness scans](../cpp/include/proofline/witness.hpp) consume contiguous buffers. Ambiguous comparisons retain exact arithmetic. |
-| [Optimization sessions](../proofline/experiments/autoloop.py) | Bind and resume experiments. Python chooses accepted models and actions; C++ computes [residual fits and candidate dominance](../cpp/include/proofline/calibration.hpp) and [live memory](../cpp/include/proofline/liveness.hpp). |
+| [Error localization](../proofline/experiments/error_locator.py) | Capture layer outputs, compare identity-preserving trees and run controlled substitutions. [Native parity](../cpp/include/proofline/parity.hpp) and [witness scans](../cpp/include/proofline/witness.hpp) consume contiguous buffers. |
+| [Diagnosis](../cpp/include/proofline/evidence/diagnosis.hpp) | Plan the intervention budget by invocation, test [direct versus upstream effects](../cpp/include/proofline/evidence/intervention.hpp) and choose the primary witness. |
+| [Optimization sessions](../proofline/experiments/autoloop.py) | Bind and resume experiments. The [native session rules](../cpp/include/proofline/evidence/autoloop.hpp) own shortlisting, drift-capped paired promotion and stopping; [residual selection](../cpp/include/proofline/evidence/residual.hpp) compares identity, median and affine models on held-out observations. |
+
+## Native evidence boundary (2026-12-22)
+
+`evidence::paired::assess_pair(Study)` consumes prepared observations. The
+producer and replay reader submit the same typed facts; replay derives them
+from raw samples rather than trusting verdict fields. An isolated pair can
+support a speedup estimate yet bind only the baseline of a proposed plan.
+The consumer's tier records this restriction separately from the original
+experiment. A missing timing estimate and a short but valid measurement are
+different cases: the latter still supports a point comparison.
+
+The sign test compares each AB/BA block using the exact residual of an
+ordered two-term sum, halving both sums first if both overflow. Ties stay
+outside the binomial tail. The native accumulator uses integer coefficients
+and rounds the final dyadic probability once. For a rational regression
+observation `r` and any binary64 limit `t`, `r <= t` exactly when the least
+binary64 number at or above `r` is at most `t`. Carry that ceiling for the
+point and interval gates and the nearest value for display. See the
+[boundary scenarios](../tests/experiments/test_paired_decisions.py).
+
+The residual model is a snapshot of a sample revision. A new measurement
+invalidates the cached fit; a previously acquired result retains its
+coefficients and observed range. Session persistence records samples and
+fit policy, rebuilding the native snapshot upon restoration.
+
+### Error localization
+
+A module path is not a unique intervention target: the same layer can run
+many times. `diagnosis::ProbePlan` accepts aligned invocation rows and returns
+indices into that snapshot. Its substitution budget includes failed or
+unobserved attempts. An amplifier with a small incoming discrepancy can pass
+a tolerance check yet magnify earlier error. If a probe attributes the effect
+to its inputs, the plan uses remaining probes on earlier discrepancies,
+including those below tolerance. Resolving every earlier hooked discrepancy
+is a prerequisite for attributing the error to an unhooked operation.
+
+Only the host holds modules, tensors and hook handles. It reports bypass,
+input substitution, output substitution and quantized-reference observations
+to the [intervention rules](../cpp/include/proofline/evidence/intervention.hpp).
+The [native cases](../cpp/tests/evidence/diagnosis.cpp) exercise backtracking,
+evidence precedence and thresholds immediately before display rounding.
+
+### Timing protocol
 
 The report schema fixes statistical semantics. In `proofline.bench.v2`, inference
 requires at least six balanced blocks (12 paired trials). A nonzero sign on each
@@ -161,6 +206,28 @@ For the broader rationale behind recording replication units and effect estimate
 see Kalibera and Jones, [Rigorous Benchmarking in Reasonable Time](https://kar.kent.ac.uk/33611/).
 AB/BA pairing controls local order effects; different processes or hardware can
 still introduce variability outside the measured sample.
+
+## Evidence migration replay (2026-12-22)
+
+Compared with `6b2409a` on Linux x86-64, CPython 3.13.5, GCC 14.2
+(`-O1 -DNDEBUG`). The Python and native decisions agreed on 500 paired
+histories (1–63 pairs, 86 resamples per eligible history), including exact
+and rounded thresholds. Separate checks compared 10,000 positive binary64
+blocks against exact rational sums and 286 binomial tails against Python
+integer combinations. The [paired scenarios](../tests/experiments/test_paired_decisions.py)
+retain difficult boundaries. Diagnosis replay compared 12,000 combinations
+of deterministic and unstable replays, finite and nonfinite errors and
+static evidence; 1,500 layer hierarchies matched the previous probe order
+and localization. Another 50,000 intervention scores agreed at protocol
+precision, including the unrounded attribution decision.
+
+For the generated lognormal histories described below, nine alternating
+pairs comparing the old and new inference adapters over the **same**
+bootstrap engine yielded median process CPU times of 3.79 → 3.44 ms
+(12 pairs), 7.86 → 8.78 ms (30), 71.08 → 68.94 ms (300) and
+228.22 → 198.55 ms (1,200). Shared-host variability and identical bootstrap
+work support interpreting these as integration costs rather than an overall
+speedup claim.
 
 ## Host-side comparison, 2026-12-22
 

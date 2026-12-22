@@ -11,10 +11,22 @@ python -m pip install -e ".[dev]"
 ```
 
 Build with Python 3.10+ and a C++23 compiler. The editable install links Python to
-the checkout. Reinstall after changing C++ or pybind11 sources. Keep policies in
-[configuration data](proofline/config/data), I/O and selection in Python and
-reusable calculations in the [kernel](cpp/include/proofline).
-See the [architecture guide](docs/architecture.md) for a map of these boundaries.
+the checkout. Reinstall after changing C++ or pybind11 sources. Use the
+[domain map](docs/domain-map.md) to find the owner of a decision. Keep workload
+facts and tunable policy in [configuration data](proofline/config/data), rules
+and selection in the owning [native context](cpp/include/proofline), and
+framework objects, source editing and presentation in the host.
+See the [architecture guide](docs/architecture.md) for worked examples.
+
+To add a native use case, declare its types in
+`cpp/include/proofline/<context>/<name>.hpp`, implement the operation in
+`cpp/src/<context>/<name>.cpp`, and exercise it in `cpp/tests/<context>/<name>.cpp`.
+Register it once with `proofline_service(<context> <name>)` in the context's
+`components.cmake`. A host-facing operation supplies
+`cpp/python/<context>/<name>.cpp` and `proofline/_native/<name>.pyi`.
+The [binding registry](tools/native_registry.py) derives activation order
+from the stubs. Use `NO_BINDING` for a native-only service. Keep existing
+installed header paths stable when moving implementation files.
 
 Run the C++ tests independently with CMake 3.23+ and Ninja, then the Python journeys:
 
@@ -29,6 +41,12 @@ Public Python names live in [the export map](proofline/_api.py). Importing a dom
 loads its handlers on demand. After changing the map or the native modules, run
 `python tools/api_stubs.py` to refresh IDE declarations. The installed package ships
 the declarations; the generator runs only during development.
+
+For clangd, activate the development environment, install `pybind11>=3`
+there and run `cmake --preset dev` followed by `cmake --build --preset dev`.
+The checked-in [clangd configuration](.clangd) reads the generated
+`build/dev/compile_commands.json`. The build also supplies the generated
+catalogs and binding registry referenced by the translation units.
 
 ## Optional: Verifying Lean 4 Proofs Locally
 

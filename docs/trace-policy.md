@@ -5,6 +5,37 @@ rules to that path; the [expression VM](expressions.md) evaluates the arithmetic
 Changing a rule affects the next trace in that configuration, not a graph
 already captured under a different convention.
 
+## Which operation produced a tensor?
+
+During one dispatch trace the host owns tensor handles, view extents and
+role flags. [TraceAccess](../cpp/include/proofline/semantics/access.hpp)
+owns the producer and outstanding readers of each storage root. A view
+inherits its storage root. A read observes the latest writer even when
+the view was created before that write. A subsequent write depends on all
+readers since the last write (a write-after-read hazard). Only the latest
+writers of externally visible storage are reported as final mutations.
+The FakeTensor and meta attempts have separate sessions.
+
+In `torch.add(source, 1, out=x)` the destination is `x`, not `source`.
+The dispatch and FX adapters consult the same [ATen schema](../proofline/semantics/overload.py).
+The traced node records `write_inputs` as indices in the flattened tensor
+operands, including tensor-list writes that return no tensors. Its
+`input_parents` retain operand occurrences, while `parents` also includes
+ordering constraints. The [dispatch examples](../tests/semantics/test_semantic_dispatch.py)
+exercise read/write aliases, multiple destinations and random draws.
+
+An isolated 2026-12-22 comparison substituted this ledger into the live
+frontend versus the 6b2409a Python ledger with other dependencies shared
+(CPython 3.13, Linux x86-64 VM, logical CPU 11). Each pair captured a
+BF16 1 × 256 × 512 meta input, alternating order for 40 warm pairs.
+Baseline/new process CPU time per capture, median [Q1, Q3], was
+0.982 [0.924, 1.056] for six consecutive
+[TransformerBlocks](../examples/quickstart_models.py) and
+0.985 [0.776, 1.227] for 24 repetitions of read, in-place scale by 0.5
+through a flattened view and reread. The benefit is tracking real write
+destinations and sharing a native dependency contract; the intervals span
+parity. These figures isolate capture and exclude later stage accounting.
+
 ## Reproduce a scenario
 
 Save this as `proofline.toml` in the working directory:
@@ -112,14 +143,14 @@ uses the graph-wide default; a numeric value specializes it. See
 
 ## Exact attention domains
 
-The [integer kernel](../cpp/src/operators.cpp) counts a matrix band as the
+The [integer kernel](../cpp/src/performance/operators.cpp) counts a matrix band as the
 diagonal plus two strict triangular regions. Each region is a rectangle plus
 an arithmetic progression. Rotating by 180 degrees exchanges left and right
 widths to handle the [FlashAttention bottom-right anchor](https://github.com/Dao-AILab/flash-attention/blob/main/README.md#23-2023-08).
 This keeps rectangular masks exact without iterating over sequence positions.
 The kernel measures active pairs, not tile utilization or achieved throughput.
 
-The [native test](../cpp/tests/operators.cpp) compares every matrix up to
+The [native test](../cpp/tests/performance/operators.cpp) compares every matrix up to
 13 × 13 and half-widths −1 through 15 against explicit enumeration and checks
 64-bit overflow. The [Python tests](../tests/graph/test_trace_policy.py) exercise
 catalog overrides, nested contexts, invalid work and custom handlers.

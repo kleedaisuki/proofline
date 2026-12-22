@@ -126,10 +126,21 @@ may use `traffic = "batch*m*(k*act_bytes + 3*n*out_bytes) + k*n*weight_bytes"` u
 `[catalogs.precision_costs.gemm]`. Such an override changes the performance model;
 it does not change the tensor implementation or validate numerical equivalence.
 
-The [C++ kernel](../cpp/src/precision.cpp) evaluates all recipe frames together,
+The [rounding evidence adapter](../proofline/discovery/accuracy_model.py) evaluates
+each distinct bound query once within an operator study. A recipe that needs the
+same reference format, accumulation and operand range reuses the result. The
+[native noise model](../cpp/include/proofline/transformation/precision_noise.hpp)
+applies the variance tape, operand outlier amplification, algebraic conditioning
+and sparse/low-rank truncation to the batch. Its statistical envelope and the
+original rounding evidence have distinct meanings.
+
+The [C++ kernel](../cpp/src/transformation/precision.cpp) evaluates all recipe frames together,
 selects the maximum resource time, and applies the configured conversion overhead.
-The Python planner excludes overflow risks and displays the first recipe for exact
-objective ties on the native Pareto frontier. The FP32 DAG sweep separately batches
+The [precision selection application](../cpp/include/proofline/transformation/precision_selection.hpp)
+receives a latency and optional active error for every recipe. An absent error marks a
+cliff. It filters those rows, preserves the first recipe on exact ties, and answers
+the whole budget vector by searching the same frontier used for presentation. The
+FP32 DAG sweep separately batches
 formats against a single lowering of the traced graph, retaining the relative tiled
 traffic multiplier while scaling activation and parameter bytes independently.
 
@@ -138,13 +149,54 @@ multiple-choice knapsack problem uses **one candidate per layer** with cumulativ
 weighted error constrained by the user budget. The native solver keeps the fastest
 state for each rounded error bucket and checks the unrounded accumulated error against
 the budget (relative tolerance 1e-12). Buckets bound search resolution: the resulting
-allocation is a proposal, not a proof of global optimality. The Python planner
-accounts for boundary casts in its reported time and can verify and tighten the
-proposal on the real CPU module. Unlike [cross-layer bit-budget allocation](https://openreview.net/pdf?id=zacNmuCMI5),
+allocation is a proposal, not a proof of global optimality. The native session
+charges boundary casts after the knapsack solve and can request verification of the
+composed assignment on the real CPU module. Unlike [cross-layer bit-budget allocation](https://openreview.net/pdf?id=zacNmuCMI5),
 this planner optimizes modeled latency under an error budget. The batch interface
 amortizes [pybind11 STL conversion](https://pybind11.readthedocs.io/en/stable/advanced/cast/stl.html)
 across all budgets; the native search stores predecessor links rather than copying
 paths at each candidate transition.
+
+## Host feedback and decision ownership (2026-12-22)
+
+The [PyTorch adapter](../proofline/discovery/accuracy_pareto.py) owns live modules,
+weights, inputs and per-trial metrics. It submits calibrated rows once per model.
+One row represents a shared layer with costs aggregated over its calls. The
+[native session](../cpp/src/transformation/precision_selection.cpp) owns the search:
+
+1. Construct uniform assignments for recipes available on every layer. Compare
+   them using the published six-significant-digit effective error and latency in
+   microseconds rounded to four decimal places, preserving historical tie order.
+2. Try the mixed assignment for each budget. A measured uniform baseline can
+   also satisfy a budget when the additive error model finds no candidate.
+3. If enabled, tighten failed trials by moving one layer toward lower error.
+   The next move has the largest estimated error drop per added microsecond
+   among the nearest strictly more accurate options at each layer.
+4. Compare the total including casts with the best admissible uniform baseline.
+   When switching back to that baseline, replay the actual returned assignment.
+   Final feasibility uses the unrounded measured RMS when verification is enabled.
+
+The same session is usable directly in C++ without PyTorch. With verification
+disabled the constructor completes the study. Otherwise, `pending()` returns the
+session-local trial ID and original option index per layer; `observe(id, rms)`
+accepts one matching observation (`std::nullopt` for overflow). Once complete,
+`uniforms()` and `allocations()` retain the IDs needed to recover the detailed
+observations. See the [cast and overflow scenarios](../cpp/tests/transformation/precision_selection.cpp).
+This separates host measurements from the policy for using them, much as
+[HAWQ-V3](https://proceedings.mlr.press/v139/yao21a.html) separates precision
+selection and deployment, but retains Proofline's bucketed objective and empirical
+feedback protocol rather than solving an integer linear program.
+
+**Replay (2026-12-22).** Against the pre-refactor 2.2.0 CPython 3.13 Linux wheel,
+`analyze_operator_pareto("gemm", "h100", m=128, k=4096, n=1024)` evaluated
+21 recipes with 3 distinct rounding queries instead of 20 calls. Median warm
+process CPU time on one pinned vCPU was 3.58 ms vs 6.53 ms per invocation
+(nine batches of 30, CPython 3.13.5, GCC 14 integration build with -O1; this
+is a host-side observation, not GPU timing). Against the 6b2409a checkout,
+39 full JSON reports matched: all nine built-in families under typical,
+worst-case and empirical RMS modes, and twelve CPU module runs with 1/3/7
+linear-ReLU layers of width 20, input [8,20], seed 55, covering verification,
+tightening and casting switches.
 
 ## Focused differential run (2026-12-22)
 

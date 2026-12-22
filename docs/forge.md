@@ -5,6 +5,25 @@ The compiler lowers user policy to numeric problems. The same
 MCP and Python API. The C++ layer receives rates, costs, numeric search bounds
 and samples, never device names or Python callbacks.
 
+## Native launch application
+
+The [dispatch service](../cpp/include/proofline/kernels/dispatch.hpp) receives
+a resolved launch target and calibration policy. `plan_launch` owns the six
+execution regimes, including capture and synchronization eligibility, the
+shared-memory and register union of a persistent kernel, and the return on
+launch versus inner-kernel optimization. It ranks feasible estimates at the
+published nanosecond resolution in protocol order. `compare_stacks` compares
+host/backend implementations of the same chain, respecting static-shape,
+CPU and dependent-launch restrictions. Its stable order indexes the input
+catalog, including infeasible rows. The [adapter](../proofline/compiler/forge/launches.py)
+supplies names, diagnostics and source snippets; it reuses the native stack
+catalog within one configuration snapshot.
+
+Initial replay preparation and steady-state launch are different costs.
+[CUDA Graphs](https://developer.nvidia.com/blog/getting-started-with-cuda-graphs/)
+amortize dispatch across a kernel sequence. The launch comparison estimates
+the repeated chain only; it excludes compilation, capture and data transfers.
+
 ## Override a host, backend and search domain
 
 Save this as `launch.toml`:
@@ -66,6 +85,20 @@ These are estimates; local measurements should inform overrides since graph
 replay can vary with GPU, toolkit and chain structure
 ([NVIDIA graph launch measurements](https://developer.nvidia.com/blog/constant-time-launch-for-straight-line-cuda-graphs-and-other-performance-enhancements/)).
 
+## Choosing an operator portfolio
+
+The [native selector](../cpp/include/proofline/kernels/portfolio.hpp) receives
+one batch of candidates, their configuration signatures and the target's
+occupancy limits. Only feasible candidates claim a signature. A constrained
+precision search reserves slots for error-feasible recipes, then returns all
+retained candidates in predicted time, shared memory and input order. Source
+text and launch metadata stay with the caller; decisions refer to input rows.
+The [timing models](../cpp/include/proofline/kernels/timing_features.hpp)
+decompose each family into compute, DRAM, cache and launch microseconds.
+For alternative GEMM schedules the same allocation model prices occupancy
+before applying wave, pipeline and spill penalties. Neighbor trials reuse
+the selector with calibrated times.
+
 ## Ownership and measurement
 
 The Python API and command frontends read the same effective settings at each
@@ -100,16 +133,16 @@ family dimensions with their device and stopping criteria. Sessions created
 before workload defaults were configurable recover omitted dimensions from the
 packaged defaults, so a change of project does not alter a saved workload.
 
-- [Forge](../proofline/compiler/forge) owns eligibility (shape, synchronization,
-  registers and shared memory), priorities, report rendering and code emitters.
-  The native chain evaluator computes exposed costs for every candidate in one
-  call; each boundary contributes `max(step, recurring_dispatch - body) + drain`.
-- [Lowering](../proofline/compiler/lowering) separates FX patterns, partitioning,
-  mixed precision, kernel and module emitters, traffic estimation and CPU parity.
-- [Tuning](../proofline/compiler/tuning) owns proposals, parity, persistence and
-  the decision between median and four-factor calibration. Ladder order controls
-  neighboring proposals. Launch and tuning configuration is read from the active
-  snapshot; use the same file when resuming an experiment. A calibrator captures
+- [Launch](../cpp/include/proofline/kernels/dispatch.hpp) owns regime eligibility
+  and priority. The chain evaluator computes all exposed costs in one call; each
+  boundary contributes `max(step, recurring_dispatch - body) + drain`.
+- [Lowering](../proofline/compiler/lowering) translates FX patterns into typed
+  requests and renders kernel and module source.
+- [Native tuning](../cpp/include/proofline/kernels/tuning.hpp) owns proposals,
+  promotion and the decision between median and four-factor calibration. Ladder
+  order controls neighboring proposals. The JSON checkpoint pins the tuning
+  catalog, including ladder values and solver parameters. Use the same launch
+  configuration when resuming. A standalone calibrator captures
   its bounds and convergence criteria at construction and persists them in
   `to_dict()`. C++ prices GEMM neighbors and fits
   `max(a·compute, b·DRAM + c·L2) + d·dispatch` by coordinate descent. Each
@@ -149,3 +182,87 @@ print(median(repeat(lambda: cal.loo_mape(samples), repeat=5, number=1)))
 The synthetic data checks portability and relative execution cost, not GPU
 prediction accuracy. See [policy journeys](../tests/compiler/test_launch_policy.py)
 for catalog isolation, invalid ladder diagnostics and factor recovery.
+
+## Keyed tuning sessions
+
+As of 2026-12-22, a host can execute a whole worker batch with one checkpoint
+commit. The design separates candidate ranking from execution, as in the
+[Optuna ask-and-tell interface](https://optuna.readthedocs.io/en/stable/reference/generated/optuna.study.Study.html).
+It uses [model-guided neighborhood search](https://www.usenix.org/conference/osdi20/presentation/zheng)
+with Proofline's calibrated analytical estimates, rather than a learned tree model.
+
+```bash
+proofline autoopt init --state gemm.json --family gemm --gpu h100 --max-rounds 12
+proofline autoopt next --state gemm.json --batch-size 3 --json
+proofline autoopt harness --state gemm.json --out measure.py
+proofline autoopt observe --state gemm.json --observations results.json --json
+```
+
+The same `next` and `observe` actions are available via `proofline_autoopt` on
+MCP. Each proposed candidate includes a `trial_key` with session ID, candidate
+ID and implementation revision. The revision identifies the workload,
+target, dtype, backend, configuration and source. Bind an implementation
+matching that candidate; the harness times callables supplied by the worker.
+Pass `trial_key=trial["trial_key"]` to `measure.benchmark_candidate` and write
+a JSON array of those returned objects to `results.json` (or use `-` for stdin).
+A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
+Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
+`ncu_csv`, `bench_report` and `error_report`.
+
+```python
+from proofline import OperatorOptSession
+
+session = OperatorOptSession.load("gemm.json")
+trials = session.next_batch(3)
+# run_on_worker returns a keyed observation as described above.
+observations = [run_on_worker(trial) for trial in trials]
+if observations:
+    result = session.observe(observations)
+    print(result["accepted"], result["status"]["stop_status"])
+```
+
+Use one coordinator per state file and fan out its batch to workers.
+Proposals are repeatable reads rather than exclusive reservations. Commit
+observations in the intended order: promotion, patience and mutation IDs
+follow acceptance order. The original `propose` remains an exploratory
+preview. `next` also honors the stop condition and remaining budget.
+In-flight measurements can complete after the stopping decision.
+`record_trial` retains strict single-record behavior. `observe` acknowledges
+matching retries with their original round, including after reload. A
+conflicting measurement, different evidence or stale identity rejects
+the whole batch before the state file changes. Pre-keyed session files
+acquire an identity on first proposal or successful update.
+
+The [session](../cpp/include/proofline/kernels/tuning.hpp) consumes native
+candidates and observations only. Replay an accepted observation log to
+restore it. The [JSON adapter](../proofline/compiler/tuning/observations.py)
+uses the saved forecast and outstanding candidates as a read projection;
+requesting a batch avoids recomputing leave-one-out fits for prior trials.
+[Refinement](../cpp/include/proofline/kernels/refinement.hpp) orders PTX,
+numerical, launch and microarchitecture findings and emits explicit schedule
+moves. The adapter maps those decisions to source and report messages.
+Parity failures from diagnostics override an optimistic worker flag;
+failed trials never win. See the [native replay](../cpp/tests/kernels/tuning.cpp)
+and [transport and checkpoint scenarios](../tests/compiler/test_tuning_dispatch.py).
+
+## Kernel applicability and launch geometry
+
+The [native kernel contract](../cpp/include/proofline/kernels/codegen.hpp)
+separates *can this region run?* from the transformation planner's *which
+regions are worth specializing?* The frontend supplies typed operand facts
+and opcode/literal projections. The resulting guard records numerical
+eligibility, target capability, indexing limits and inclusive launch buckets.
+The standalone dispatch adapter checks live tensor facts and reads the
+same buckets used for fixed shapes. Pointwise kernels bucket by element
+count, reductions by row width, and products by flattened left-hand rows
+when the right operand is shared. A bucket is a launch choice, not a
+prediction of measured speed.
+
+The single-block row specialization follows the [masked power-of-two
+tile](https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html)
+pattern for widths through 8192; the older FX row emitter uses the same
+geometry through 4096 and handles larger widths in two passes. FX product
+emission reads the typed native GEMM winner directly. Its configured
+launch fallback, FP8 scale-column ownership and schedule are resolved before
+rendering. Repeated projections reuse immutable launches scoped to the
+configuration that supplied the ISA and search policy.

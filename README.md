@@ -4,14 +4,30 @@ English · [简体中文](README.zh-CN.md)
 
 **Describe a workload, change the machine or the schedule, and compare the resulting costs on a CPU.**
 Proofline is an analytical profiler and optimization planner for PyTorch, Hugging Face, GGUF and ONNX.
-Its C++23 kernel evaluates models. Python chooses policies, traces programs and presents the results.
+Its C++23 engine analyzes workloads, selects transformations and emits specialized kernels.
+Python connects live framework objects to the engine and publishes editable model source.
 Use vLLM, SGLang, llama.cpp or 1CatRT to run inference.
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/kleedaisuki/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kleedaisuki/proofline/actions/workflows/ci.yml)
 
+**Working with a coding agent?** Ask it to run `proofline skill`, then read
+one workflow such as `proofline skill compile` or `proofline skill fit`.
+The [skill](proofline/skills/proofline/SKILL.md) ships with the CLI.
+`proofline skill --list` lists the available topics.
+
 ## Native engine and editable workloads
+
+Install this fork's [v2.3.0 release](https://github.com/kleedaisuki/proofline/releases/tag/v2.3.0)
+in a fresh environment. The exact version and GitHub source distinguish
+this project from the unrelated package of the same name on PyPI.
+
+```bash
+python -m pip install --find-links https://github.com/kleedaisuki/proofline/releases/expanded_assets/v2.3.0 "proofline==2.3.0"
+proofline skill
+proofline check llama3-8b --gpu h100 --json
+```
 
 From a checkout, install once with Python 3.10+ and a C++23 compiler. Pip supplies the
 CMake build backend and pybind11. The native kernel runs on a CPU.
@@ -40,6 +56,53 @@ Estimates are conditional on the trace, machine and cost model. PyTorch analysis
 selected factory and executes a forward path on virtual tensors. On an incomplete trace,
 `check` exits 1 with diagnostics and `diff` withholds the comparison. Inspect
 `trace_assumptions` for data-dependent branches and inferred operations.
+
+## From a PyTorch model to editable code
+
+The [example](examples/source_export.py) branches on the sign of a tensor sum.
+An estimate describes the sampled path. The exported program keeps **both**
+branches. The positive branch can fuse pointwise operations into a Triton
+kernel. The negative branch can change the order of two matrix products:
+for a 256×16 input, 4,194,304 FLOPs become 262,144. A runtime guard checks
+the actual operands before using a specialization.
+
+```python
+import proofline as pl
+from examples.source_export import DynamicProjection
+
+model = DynamicProjection().eval()
+program = pl.capture(model, (256, 16), target="h100")
+print(program.region.assumptions, program.estimate().binding)
+plan = program.optimize(backend="triton", semantics="algebraic", specialize="hybrid")
+print(plan.plan_id, plan.explain()["decisions"])
+optimized = plan.compile()
+assert optimized.up is model.up
+plan.export("build/projection", patch="build/projection.patch")
+```
+
+To produce the same artifacts from the shell, choose the CLI route instead:
+
+```bash
+proofline compile examples/source_export.py:DynamicProjection \
+  --gpu h100 --input 256,16 --dtype fp32 --backend triton \
+  --semantics algebraic --specialize hybrid \
+  --output build/projection --emit-patch build/projection.patch
+git apply --check build/projection.patch
+python build/projection/validation.py --device cpu
+```
+
+The package imports independently of Proofline. It includes a manifest,
+validation and paired benchmarking scripts. Use `--backend cuda` for CUDA
+source or `--backend python` for portable rewrites. The default `exact`
+policy preserves operation order for products; `algebraic` opts into
+reassociation and its possible floating-point differences. For training,
+the [checkpoint example](docs/source-export.md) shows how a saved-activation
+budget selects blocks for recomputation.
+
+See [source export](docs/source-export.md), [guarded specialization](docs/specialization.md)
+and the [seven domain boundaries](docs/domain-map.md). A native application
+can link [`proofline::engine`](docs/architecture.md#c-without-python) and
+generate kernels from typed programs without initializing Python.
 
 ## Quickstart
 
@@ -162,7 +225,7 @@ print(round(report["W_GFLOP"], 1))
 
 ## Task Commands & Frontends
 
-Proofline provides 22 [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
+Proofline provides 23 [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
 
 | Command | Purpose | Supported Targets |
 | --- | --- | --- |
@@ -179,6 +242,7 @@ Proofline provides 22 [task commands](docs/commands.md) and retains the legacy `
 | `proofline forge <launch\|scaffold\|iterate>` | Launch-aware executable kernel synthesizer & closed-loop refinement engine: prices 6 launch/dispatch regimes (eager Triton, C++ AOT, CUDA Graph, Hopper/Blackwell PDL, grouped single-launch, persistent megakernel), emits AST-verified Triton/CUDA scaffolds with solved tiles + launch wrappers, and maps PTX/`ptxas`/SASS/NCU/parity evidence to priority-ordered kernel mutations | `gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel` + PTX/SASS/NCU/bench evidence |
 | `proofline autoopt <plan\|init\|propose\|record\|harness\|status\|export>` | Assisted autonomous operator optimizer: chains algorithmic discovery, 4-gate zero-GPU pruning (AST, SMEM/reg occupancy, stability, Pareto), runnable L2-flushed paired benchmark + FP32 parity harness, online LOO residual calibration, evidence-driven Triton/CUDA kernel mutation (`ptxas`/SASS/NCU/parity), and 4-state stopping oracle | Operator families (`gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel`), Einsum equations, E-Graph presets/exprs, or recurrences |
 | `proofline blueprint <target> --input SHAPE` | Zero-GPU heuristic multi-kernel fusion planner: 2D SRAM Halo tiles, Min-Cut L2 coarse edges, FlashAttention/FlashDecoding (`Br, Bc, split_kv, GQA`), Eval Static Cache (`Cached 2D FFT`), `--backward` joint Fwd+Bwd `dX`/`dW` separation & Checkmate rematerialization, `--html` interactive report, Mermaid & paired `torch.autograd.Function` prompt | Traceable PyTorch `nn.Module` (`file.py:Class`) |
+| `proofline compile <target> --output DIR` | [Editable PyTorch package and Git patch](docs/source-export.md), guarded Triton/CUDA variants, validation and benchmark scripts | Python file, module factory or @recipe |
 | `proofline optimize <target> --input SHAPE` | Multi-layer low-level GPU optimization planner (`--depth graph\|kernel\|warp\|instruction`): tensor stride/16B vectorization & 32B warp coalescing, 32-bank SMEM padding & CuTe XOR swizzle, competitive GEMM/1x1-Conv + Attention/Reduction schedules, inter-kernel boundary & persistent megakernel analyzer (`P0..P4`), register-cliff occupancy, `--html` visualizer, `--z3`, `--emit-triton`, plus `--ptx` / `--ptxas-log` / `--ncu-csv` / `--sass` / `--inductor-cache` / `--from-trace` reconciliation | Traceable PyTorch `nn.Module` (`file.py:Class`) |
 | `proofline schedule <family>` | Direct zero-GPU low-level schedule solver for `attention` (FA/GQA/MLA/Paged-KV/split-KV + SFU `exp2` ratio), `moe` (Grouped GEMM routing skew), `reduction` (RMSNorm/LayerNorm/Softmax/CE persistent vs 2-pass crossover), or `gemm` | Standalone operator shape & routing specs |
 | `proofline bench <A> <B> --input SHAPE` | Optional paired idle-GPU (or CPU) benchmark: pre-timing same-dtype + FP32 numerical parity gate, `2x L2` flush, interleaved A/B-B/A 95% bootstrap CI (`--fail-on-regression PCT`) | Any two materialized PyTorch modules/callables |
@@ -303,7 +367,7 @@ proofline calibrate --submit profiles/my-gpu.json
 
 - **Zero-GPU GitHub Actions PR Regression Gate** ([`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)): Runs on standard free CPU runners in seconds, posts a Markdown delta table to `$GITHUB_STEP_SUMMARY`, and exits non-zero when latency floor regresses beyond `max-regression-pct`.
 - **Single-File Offline HTML Reports (`--html report.html`)**: Supported on `check`, `fit`, `diff`, `optimize`, `blueprint`, and `cluster` — zero external CDN dependencies, embedding interactive SVG Log-Log Roofline scatter plots, AI-cluster latency ladders, register-occupancy cliff curves, 32-bank SMEM naive vs. CuTe XOR-swizzle grids, Sequential-vs-Persistent-Megakernel boundary timelines, counterfactual Pareto bars, fused kernel timelines, and hardware/cluster reconciliation tables.
-- **[MCP server](docs/mcp.md)**: `proofline mcp` exposes 20 tools over stdio, including `proofline_pareto` and `proofline_solve`. The transport shares the CLI’s application and configuration layers.
+- **[MCP server](docs/mcp.md)**: `proofline mcp` exposes 21 tools over stdio, including `proofline_compile`, `proofline_pareto` and `proofline_solve`. The transport shares the CLI’s application and configuration layers.
 - **Assisted Autonomous Operator Optimizer (`proofline autoopt`, `proofline_autoopt` MCP, v2.2.0)**: Closes the end-to-end operator optimization loop for coding agents and CLI workflows (`proofline/compiler/op_autoopt.py`, zero NumPy required) — chaining algorithmic discovery (`family`, `einsum`, `egraph`, `semiring`) into a multi-candidate portfolio pruned by 4 zero-GPU gates (AST validity, SMEM/register occupancy, numerical stability, Pareto/dedup), emitting a runnable L2-flushed interleaved paired benchmark + FP32 parity harness (`emit_operator_bench_harness`), translating `ptxas`/SASS/NCU/PTX/`locate-error` evidence into concrete mutated Triton/CUDA configs & re-synthesized scaffolds (`mutate_kernel_from_evidence`), and persisting multi-round online LOO-calibrated sessions with parity-before-speedup promotion and a 4-state stopping oracle (`OperatorOptSession`: `STOP_NEAR_MODEL_FLOOR`, `STOP_DIMINISHING_RETURNS`, `STOP_BUDGET_REACHED`, `CONTINUE`).
 - **Algorithmic Discovery & Multi-Level HBL I/O Bounds (`proofline discover`, `proofline_discover` MCP, v2.2.0)**: Sits upstream of `proofline forge` to find mathematically faster exact algorithms before writing kernels (`proofline/discovery/alg_discover.py`, zero NumPy required) — combining a pure-Python **DAG-aware Tensor E-Graph equality saturation engine** (`discover_egraph_rewrites` & arbitrary expression parser `discover_egraph_from_expr`: deduplicating shared subexpressions across MLA weight absorption, LoRA/distributive factoring, RMSNorm/LayerNorm affine absorption, Softmax scale absorption, Kronecker-vec, and Woodbury solves, guarded by a **numerical condition-number & FP16/BF16 stability gate** that rejects high-order Winograd, catastrophic one-pass variance, and sub-crossover Strassen), an **exact rational Shearer/HBL multi-level Red-Blue Pebble I/O lower-bound, AI ceiling, Einsum contraction & kernel synthesis solver** (`solve_einsum_and_hbl_io` / `synthesize_einsum_kernel`: primal/dual-certified Register/SMEM/L2 bounds, GPU ridge classification, runnable `run_optimal_einsum` + HBL-tiled Triton kernel, and FlashAttention `O(N^2 d^2 / M)` derivation via `atomic_dims`), **semiring recurrence parallelization, executable Blelloch scan & online monoids** (`analyze_semiring_and_recurrence` / `detect_recurrence_semiring_in_module`: Blelloch $O(\log T)$ scan vs. Chunkwise SSD Dual with optimal chunk size $C^*$ + AST-verified Triton/PyTorch scaffold, automatic FX nonlinear-blocker detection, plus explicit nonlinear falsification), and **multi-consumer live PyTorch FX algebraic lowering** with CPU FP32 parity witnesses (`discover_fx_rewrites`: shared Norm→QKV/Gate+Up absorption, MLA Q/K & V/O absorption, scale absorption, FLOP-beneficial linear chain collapse, and residual identity folding).
 - **Launch-Aware Executable Kernel Forge (`proofline forge`, `proofline_forge` MCP, v2.2.0)**: Prices inner-kernel FLOP/HBM bounds jointly with 6 real dispatch regimes (`eager_triton_python`, `eager_cpp_aot_launcher`, `cuda_graph_capture`, Hopper/Blackwell `pdl_cuda_graph_chain`, `grouped_single_launch`, and `persistent_megakernel`), synthesizes AST-verified runnable Triton & CUDA/CuTe scaffolds with solved tiles and launch wrappers (`synthesize_kernel_scaffold`), and closes the loop from static PTX, `ptxas`, SASS, NCU, numerical parity (`locate-error`), and `bench` evidence into priority-ordered kernel/launch mutations (`forge_iterate`).

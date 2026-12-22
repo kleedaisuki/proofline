@@ -7,6 +7,65 @@ combines it with precision, cache, workload and machine parameters. The C++23
 [inference kernel](../cpp/include/proofline/inference.hpp) receives numbers and a
 routing rule; it has no model-name dispatch or hardware catalog.
 
+## Native deployment study
+
+[Workload planning](domain-map.md) owns the population, economic objective,
+SLOs, placement and launch decisions. The resource profile owns physical
+capacity and throughput. A rental price belongs to an offer rather than to
+the identity of that profile: varying the tariff must change the unit cost
+without changing the work or the selected batch.
+
+The [standalone C++ SDK](../cpp/include/proofline/planning/catalog.hpp) is a
+consumer of the same installed library as the Python bindings. Bundled model
+shapes, serving policies, format conventions, sweep definitions and per-device
+prices are generated at build time from the package catalogs. This path
+needs no Python runtime, model weights, JSON parser or GPU.
+
+```cpp
+#include <proofline/planning/catalog.hpp>
+#include <proofline/resources/catalog.hpp>
+#include <array>
+#include <iostream>
+
+int main() {
+    namespace d = proofline::planning::deployment;
+    const auto offers = std::array{
+        d::builtin_offer("h100", "w4a16"),
+        d::builtin_offer("h200", "w4a16"),
+    };
+    const auto result = d::builtin_fit(
+        "llama3-8b", "h100", 1, "w4a16", d::builtin_scenario(), offers
+    );
+    const auto& choice = result.recommendation.primary;
+    std::cout << choice.meets_slo() << " " << result.launch.batch << " "
+              << choice.objective.tokens_per_second << '\n';
+
+    // Reprice a deployment on an independently supplied physical profile.
+    const auto& profile = proofline::resources::builtin_target("h100");
+    const auto repriced = d::fit(profile, d::builtin_model("llama3-8b"), 1,
+                                 "w4a16", 1.40);
+    std::cout << repriced.recommendation.primary.objective.usd_per_million << '\n';
+}
+```
+
+The [native example](../cpp/tests/planning/catalog.cpp) and
+[Python counterpart](../tests/serving/test_deployment.py) use 4,096 prompt and
+512 output tokens. With the bundled H100 profile, both choose batch 111,
+5,475.5 modeled output tokens/s and $0.142 per million output tokens. These
+are cost-model results. Results for different operating assumptions should
+carry their corresponding profile and scenario.
+
+Use a [Study](../cpp/include/proofline/planning/deployment.hpp) directly for
+a custom model, rate table or search policy. `assess` handles one offer;
+`compare` retains original offer IDs, including duplicates, while ranking;
+`sweep` preserves format order. `fit` evaluates all three in one request.
+[Encoding](../cpp/include/proofline/planning/encoding.hpp) combines device
+capabilities with group metadata, sparsity, unpacking and the effective KV
+format. Python resolves arbitrary configuration overlays and invokes the
+same service. [Launch planning](../cpp/include/proofline/planning/launch_plan.hpp)
+consumes a typed recommendation, optionally evaluating tiered expert placement.
+Only the edge renderer formats commands and notes.
+
 ## Try a mixed-window deployment
 
 Save this [configuration](configuration.md) as `study.toml`:
@@ -164,25 +223,26 @@ inherit all their dimensions. Legacy module imports and older serialized
 
 ## Mechanisms and interpretation
 
-- [Decode integration](../cpp/src/inference.cpp) counts previous cache reads
+- [Decode integration](../cpp/src/planning/inference.cpp) counts previous cache reads
   separately from attention on the current token. Between changes of window,
   sparse budget, and resource bottleneck, the work and time curves are affine.
   Their exact real-arithmetic sums follow from the two endpoints. The kernel
   bisects at changes, grouping compressed reads by residue class or compression
   bucket. With a fixed limiter and dense context the cost is constant in the
   number of generated tokens. The formal backend can request the complete
-  step stream. [Native tests](../cpp/tests/inference.cpp) replay it against
+  step stream. [Native tests](../cpp/tests/planning/inference.cpp) replay it against
   integrated estimates, including zero decode steps and mixed windows.
-- [Serving search](../proofline/serving/economics.py) chooses candidate tensor
-  parallel degrees, submits each batch grid in one native call, and refines the
-  SLO boundary. The optional prefill/decode split uses the two integer neighbors
+- [Native serving search](../cpp/src/planning/deployment.cpp) chooses candidate
+  tensor parallel degrees, prices all grids, and refines the SLO boundary
+  within the same call. The [report adapter](../proofline/serving/economics.py)
+  preserves the UI schema. The optional prefill/decode split uses the two integer neighbors
   of the intersection of ingress and egress capacity. Equal decode capacities
   within eight floating-point ULPs favor lower latency, then smaller batches.
   This avoids a large batch being chosen solely by summation roundoff.
   [DistServe](https://arxiv.org/abs/2401.09670) motivates separate latency
   objectives; this solver estimates steady-state resource limits, not production
   queueing or an empirical throughput guarantee.
-- [Expert routing](../cpp/src/routing.cpp) constructs balanced, collapsed and
+- [Expert routing](../cpp/src/planning/routing.cpp) constructs balanced, collapsed and
   skewed load witnesses. Pass `loads=[8, 3, 0, 0, 5]` to
   `analyze_moe_routing_bounds(MoELayerConfig(n_routed_experts=5, top_k=2), 8, ...)`
   to evaluate a measured histogram as an additional `observed` scenario.
@@ -217,3 +277,27 @@ input economics above. Other aggregate results agreed at relative tolerance
 dequantization explanation. Fourteen otherwise tied split-decode
 plans selected a smaller batch and lower TPOT with the same reported
 throughput and cost. See [policy and workload tests](../tests/serving/test_inference.py).
+
+
+### Application migration evidence (2026-12-22, baseline 6b2409a)
+
+On a Linux x86-64 CPU host, CPython 3.13 and GCC 14, the migrated serving
+path replayed 768 seeded workload/device/precision combinations and three
+complete fit requests with matching JSON fields. A separate C++ catalog
+probe compared all 7 bundled models × 38 hardware presets × BF16, FP8 and
+W4A16 at four devices with the Python SDK: all 798 agreed on TP, DP, KV
+capacity, billed fleet price, rounded goodput and unit price. The host SDK
+continues to accept runtime overrides; the catalog probe uses defaults.
+
+For the single-replica path, 512 seeded scenarios (seed 434890) varied
+built-in models, devices, batch, prompt and generation lengths. Both
+`analyze_llm_generation` and three-way quantization sweeps (W4A16 group
+metadata, FP8 with an explicit BF16 cache and a BF16 reference in varying order)
+matched the baseline JSON byte-for-byte. The Python projection caches
+invariant attention metadata per model and matrix-count policy, leaving
+activation/weight packing and relative speedups in the native service.
+On the shared development host, eight alternating process pairs each took
+the median of 12 samples of 50 calls using process CPU time. DeepSeek-V3,
+B200, 4096 prompt / 512 output gave 53.4 → 46.9 µs for single generation and
+300.8 → 181.6 µs for the default precision sweep (paired median 1.09× and
+1.60× respectively). This is analyzer overhead, not model serving time.

@@ -71,16 +71,78 @@ The GEMM certificate reads the same problem, family policy and register cap, wit
 
 ## Kernel contracts
 
-[Python lowering](../proofline/scheduling/gemm_domain.py) derives legal axes from a typed policy and architecture, selects the shared-memory permutation, and prices the hardware channels. The [binding](../cpp/python/schedule.cpp) submits all axes in one call and releases the GIL over [native enumeration](../cpp/src/schedule.cpp). The kernel sees numerical descriptors, never device names or configuration file paths.
+[GemmPlanner](../cpp/include/proofline/kernels/gemm_search.hpp) prepares a
+typed target, search policy and bank policy once per hardware/precision
+combination. [The Python adapter](../proofline/scheduling/gemm_domain.py)
+projects the resolved capability profile and scoped catalog; it retains
+report labels and the exact device snapshot. The native planner owns
+instruction alignment, shared-memory permutation and bank audits, legal
+launch strategies, masked tile retention and reference tiles. A request
+binds dimensions, register budget, allowed decompositions and selection
+mode. The same planner supplies both code generation and the user API.
+Search returns a typed ranking and optional dominance witness, so the emitter
+can inspect a tile directly without rendering a report. The [binding](../cpp/python/kernels/gemm_search.cpp)
+releases the GIL during preparation and batch search.
 
 - [Triton-style grouped launch order](https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html) has at most two partial groups and a contiguous middle in one wave. Counting distinct row and column tiles takes constant time per sampled wave, including the last short group.
 - [Stream-K](https://arxiv.org/abs/2301.03598) partitions the linear K-iteration space rather than output tiles. Each boundary inside a tile contributes exactly one fixup buffer. Aligned boundaries contribute none. Split-K instead writes a complete FP32 workspace in its first stage and writes the output in the reduction stage.
 - For recommendations, each (M tile, N tile, mode, split) signature retains its best launch while the engine enumerates K, stages and warps. Equal costs retain the original winning row's ordinal. Storage scales with displayed signatures, not the full product. For [certificates](../proofline/scheduling/certificate.py) the engine returns every feasible row before presentation filtering; Z3 uses the exact binary64 ratios.
 - [Spatial planning](../proofline/scheduling/spatial.py) asks the graph for the halo and register estimate once per distinct clipped footprint. The kernel checks [occupancy](../cpp/include/proofline/occupancy.hpp), scores the full grid, and computes the [Pareto frontier](../cpp/include/proofline/pareto.hpp) over latency, halo ratio and negative occupancy. The graph's per-node coordinate maps remain in Python.
 
-## Evidence (2026-12-22)
+## Standalone C++ clients
 
-[Independent native oracles](../cpp/tests/schedule.cpp) enumerate work owners and address sets explicitly, and compare the compact top-K selector with a complete stable sort. [Python journeys](../tests/scheduling/test_gemm_native.py) exercise a TOML overlay through CLI, Python and Z3, invalid policy diagnostics, concurrent cache isolation, caller mutations, and spatial provenance.
+The [native catalog adapter](../cpp/include/proofline/kernels/kernel_catalog.hpp)
+binds the installed resource, schedule, launch and layout defaults at build
+time. A single planner can be shared across independent shapes and threads.
+
+```cpp
+#include <proofline/kernels/kernel_catalog.hpp>
+
+int main() {
+    const auto& target = proofline::resources::builtin_target("h100");
+    const auto planner = proofline::kernels::builtin_gemm(target, "bf16");
+    const proofline::kernels::GemmRequest work{
+        .m = 192, .n = 2304, .k = 5120, .batch = 1, .max_registers = 255, .top_k = 3
+    };
+    const auto execution = planner.search(work);
+    const auto launch = proofline::kernels::builtin_launch(target, {.kernel_us = 1.0, .count = 5});
+    return execution.ranking.selected && launch.recommended().wall_us > 0 ? 0 : 1;
+}
+```
+
+`execution.ranking.candidates` lists the shortlist followed by representatives
+of alternative strategies. An empty set indicates that the declared domain has
+no feasible point. `planner.feasibility(work, constraints)` always evaluates
+the full legal domain; the caller supplies the lower bound and target
+(in microseconds) and the minimum occupancy (percent). Native selection
+prioritizes latency then occupancy. The Z3 adapter uses the same full
+enumeration, materializing only the schedule of its selected witness.
+
+## Domain migration checks (2026-12-22, baseline 6b2409a)
+
+Linux x86-64, CPython 3.13.5, GCC 14.2 development build. Compared the
+standalone preset integration against the same checkout's Python adapter on
+38 target records × 8 formats (FP32, FP16, BF16, FP8, INT8, TF32, W4A16 and
+the float16 alias) × three shapes M={1,192,4096}, N=2304, K=5120. With
+batch=1, top_k=3 and a 255-register cap, all 912 results matched on attempts,
+feasible count, winning tile M/N/K, warps, stages, split and three-decimal
+latency. The five-kernel launch estimate at one microsecond per kernel
+also matched. [SDK regression](../cpp/tests/kernels/kernel_catalog.cpp).
+
+Avoiding a complete Python report per candidate matters for exhaustive
+feasibility. Within the same development build (-O1), changing only the
+proof path from the previous report-based adapter to the native witness,
+all 120 static-fallback reports matched (Z3 absent). Median CPU time per
+call after warming the first six requests went from 49.00 to 1.16 ms.
+For request i=0…119, use M=16+7i, N=2304, K=5120, BF16, minimum occupancy
+25(i mod 3) percent. Cycle H100, V100, B200, measured RTX 5090, A100,
+CPU AVX-512, with targets respectively unrestricted, nextafter(1,0),
+10, 40, 1, 100 µs. This measures host-side enumeration and report
+materialization; symbolic solving is separate.
+
+## Earlier comparison (2026-12-22)
+
+[Independent native oracles](../cpp/tests/kernels/schedule.cpp) enumerate work owners and address sets explicitly, and compare the compact top-K selector with a complete stable sort. [Python journeys](../tests/scheduling/test_gemm_native.py) exercise a TOML overlay through CLI, Python and Z3, invalid policy diagnostics, concurrent cache isolation, caller mutations, and spatial provenance.
 
 Against checkout `29fd769`, all 104 default reports in a mixed CPU sweep matched after sorted-key JSON serialization. On the same Linux x86-64 QEMU host with CPython 3.13.5 and GCC 14 Release, the median CPU cost per sweep changed from **1,191.74 ms to 61.12 ms**. This measures the host planner, not the proposed GPU kernels. See the [benchmark driver](performance.md) for paired CLI, GEMM cache-hit and changing-shape measurements.
 

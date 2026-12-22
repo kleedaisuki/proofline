@@ -5,6 +5,36 @@ can identify a model, a hardware or search policy, or a program for the native
 interpreter. Command handlers own presentation. A catalog, rather than a
 specific CLI invocation or prompt, can pin the workload a team compares in CI.
 
+## Let an agent use the installed CLI
+
+Give a shell agent one instruction: **Run `proofline skill`, then use
+`proofline skill TOPIC` to read just the guide relevant to this task.**
+The command reads [SKILL.md](../proofline/skills/proofline/SKILL.md)
+and references shipped with the active installation. It also works in a
+project whose configuration needs repair, without loading a model or starting
+an MCP server.
+
+```bash
+proofline skill
+proofline skill compile
+proofline skill references/dispatch.md
+proofline skill --list --json
+proofline skill replay --path
+```
+
+By default stdout contains a single Markdown page. `--list` returns titles
+and topic names. With `--json`, read `name`, `version` and either `topics`
+or a single `topic`, `path` and `markdown`. Each relative `path` works as
+an argument to the same command. For tools with a local file reader,
+`--path` returns the absolute path of the selected installed page.
+Use `proofline VERB --help` for option syntax and defaults.
+
+The [Agent Skills format](https://agentskills.io/specification) keeps the
+entry and references readable as files as well as over stdout. Following
+the focused-task approach evaluated in [SkillsBench](https://arxiv.org/abs/2602.12670),
+the entry routes by user goal; the [CLI journeys](../tests/commands/test_skill.py)
+exercise linked examples. Keep specialist procedures in their own pages.
+
 ## Run a whole experiment from one file
 
 From the repository root, after installation:
@@ -66,7 +96,7 @@ fail_on_regression = 5.0
   `args = [24, 48]`, `params = { bias = false }`. The catalog decoder checks the
   syntax without importing model code. Execution imports the selected Python
   module and calls its factory, so use trusted model code.
-- Explicit Python files are executed afresh for each load. The [file loader](../proofline/commands/models.py)
+- Explicit Python files are executed afresh for each load. The [file loader](../proofline/host/models.py)
   registers the module during execution, as in the
   [Python import recipe](https://docs.python.org/3/library/importlib.html#importing-a-source-file-directly).
   This supports dataclass decorators with postponed annotations. If the file
@@ -78,6 +108,11 @@ fail_on_regression = 5.0
   If a diff specifies a common input it applies to both sides. Otherwise each
   target contributes its own input. For paired live benchmark commands, supply
   an explicit common `--input`.
+- A named Python control uses `name=@<JSON scalar>`, for example
+  `--input 'x=8,16:float32;enabled=@true;route=@"positive";repeat=@2;residual=@null'`.
+  This distinguishes a tensor of shape `(2,)` from the integer `2`. A recipe or
+  MCP `input_spec` uses the same grammar. The value selects one invocation;
+  [exported control flow](source-export.md) can take other routes at runtime.
 - Use `extends` to specialize a parent; use a direct string in `target` rather
   than another `@` reference. Existing direct target strings continue to work.
 - Use `--dtype` for traced PyTorch operators and `--quant` for LLM generation.
@@ -202,3 +237,89 @@ Device, model, quantization label, batch and sequence sizes, prefill and decode
 work, first-token, per-token and total latency estimates, VRAM and fit status
 matched (float tolerance `1e-9` absolute and relative). This measures
 startup and report generation, not GPU inference throughput.
+
+## Export editable code
+
+`compile` writes source rather than running the full analysis report. Select
+a package (`--emit-source` or `--output`), a project diff (`--emit-patch`) or
+both. For a model defined in a Python file, for example:
+
+```bash
+proofline compile examples/quickstart_models.py:conv_block --input 1,64,32,32 --dtype fp32 --backend triton --output build/block --emit-patch build/block.patch
+```
+
+The [source export guide](source-export.md) describes the generated files,
+the reference execution path and how to replay a checkpoint. Inspect the
+per-site decisions in `optimization.json` or add `--json` to print the
+manifest with output paths. An unchanged file can yield an empty patch.
+
+To keep the model and execution contract with the project, save this
+example as `compile.toml` and run
+`proofline compile --config compile.toml --output build/block`:
+
+```toml
+[defaults.compile]
+target = "examples/quickstart_models.py:conv_block"
+input = "1,64,32,32"
+gpu = "h100"
+dtype = "fp32"
+backend = "triton"
+semantics = "exact"
+mode = "inference"
+specialize = "aot"
+dynamic = true
+```
+
+A target may also be an `@recipe`. Omitted device and dtype inherit analysis
+defaults. CLI flags override the snapshot; `--profile` reads a JSON workload
+profile. The MCP tool `proofline_compile` requires a target, accepts
+`input_spec` and the same export settings, and writes to `emit_source` or
+`emit_patch` on the server host. Pass `profile` as a JSON object in MCP.
+
+`optimize` accepts the same export flags with its usual target, device and
+dtype policy. An export-only invocation can rewrite regions inside branches
+even when whole-model analysis would fail. Requesting analysis options such
+as `--depth`, `--emit-triton` or `--html` in the same command runs the original
+analysis too; the JSON report then includes the export under `source_export`.
+Both outputs share the same model instance, input signature and device
+snapshot. A selector such as `package/model.py:Main` resolves imports from
+the surrounding package in either mode, including `from .layers import Block`.
+Publication follows successful analysis. `--emit-triton` requests an
+analytical autotuning scaffold; `--backend triton` selects the backend for
+the generated source. The blueprint's `--recompute` policy and the source
+planner's `--objective` apply to their respective representations.
+
+### Activation budgets for training exports
+
+Use `--train` (equivalently `--mode training`) to select a training contract.
+Request activation checkpoint planning with `--objective memory` or
+`--objective training-throughput`, or supply a training activation budget.
+For example:
+
+```bash
+proofline compile model.py:Network --input 8,1024,4096 --train --objective training-throughput --memory-budget 24GiB --output build/train
+```
+
+`--memory-budget` accepts decimal or binary byte units. A bare number,
+`--memory-budget-mb`, `defaults.compile.memory_budget_mb` and the MCP field
+`memory_budget_mb` all use decimal MB (24 GiB = 25,769.803776 MB).
+The default objective is `latency`. A budget applies to activations, not
+total GPU allocation.
+
+For a combined backward analysis and export, set one activation budget:
+
+```bash
+proofline optimize examples/source_export.py:TrainingStack --input 64,32 --gpu h100 --dtype fp32 --backward --depth graph --memory-budget 150KB --output build/train --json
+```
+
+The backward blueprint and the published checkpoint plan both receive
+0.15 MB. The report records the limit in `execution_contract.memory_budget_mb`
+and `source_export.memory_budget_mb`. The two planners can choose different
+recomputation boundaries: the blueprint works on graph values, while source
+export rewrites replayable blocks. The legacy `--mem-budget-mb 0.15` also
+requests backward analysis and sets this shared limit when used with
+`--backward`. Explicit options override `defaults.compile.memory_budget_mb`;
+when both spellings are present their values must agree. Backward analysis
+accepts positive limits; source-only planning also accepts zero to inspect
+the minimum achievable footprint. Analysis-only invocations keep the
+original `--backward --mem-budget-mb` contract.

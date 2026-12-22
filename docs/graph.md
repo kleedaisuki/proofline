@@ -9,6 +9,103 @@ objects. The [C++ graph plan](../cpp/include/proofline/graph.hpp) snapshots
 only numerical costs; the Python frontend retains names, tensors and optional
 proof inputs. There is no PyTorch dependency in the analytical frontend.
 
+## Program semantics versus scoring
+
+The [program semantics context](domain-map.md) supplies a second projection
+for transformations. Its [native Region](../cpp/include/proofline/semantics/region.hpp)
+owns value identity, use counts, output visibility, storage versions and
+effect boundaries. Decisions about grouping and target feasibility belong
+to consumers. A numeric cost plan alone cannot answer whether replacing a
+shared intermediate would change a caller's output.
+
+```python
+from proofline.graph.analytical import dag_from_op
+from proofline.semantics import Region, capture_dag
+
+program: Region = capture_dag(dag_from_op("gemm", M=8, K=8, N=16))
+assert program.outputs == [0] and program.live() == [0]
+```
+
+- `capture_dag` accepts a complete trace or an editable cost DAG. Missing
+  exit declarations imply graph sinks; explicit empty exits keep effects
+  only. A sliced graph passed to `capture_nodes` treats omitted parents as
+  external inputs. Both use [prepare_region](../cpp/src/semantics/region.cpp).
+  Retain the original path assumptions when interpreting a trace.
+- `capture_fx` loads [the FX adapter](../proofline/semantics/fx.py) on
+  demand. IDs are graph ordinals including placeholders and the output
+  instruction. Inputs preserve operand occurrences, e.g. `x + x` uses
+  `x` twice, whereas `users` records the consuming operation once.
+  Shape facts come from available metadata; a missing shape differs
+  from a scalar. The snapshot keeps source identities, not torch objects.
+- Views, potentially aliasing reshapes and tied state share a conservative
+  storage identity. Reading a value after a write through another alias
+  observes a new `input_versions` entry. A result can be observable through
+  a returned alias even when the result itself is absent from the outputs.
+  The [dispatch ledger](../cpp/include/proofline/semantics/access.hpp)
+  records the actual read/write constraints during live tracing.
+- Program order across writes, RNG, training state, hooks and opaque calls
+  constrains a schedule. The native `dependencies` query inserts effect
+  fences only among active operations and keeps control edges out of data
+  use counts. The analytical `DependencyScope::Dataflow` projects data edges
+  alone to price hypothetical fusion; executable lowering uses the default
+  `Execution` scope. See [MLIR's effects rationale](https://mlir.llvm.org/docs/Rationale/SideEffectsAndSpeculation/)
+  and [PyTorch's description of tracing assumptions](https://docs.pytorch.org/docs/main/user_guide/torch_compiler/compile/programming_model.non_strict_tracing_model.html).
+
+Replay the [adapter scenarios](../tests/semantics) and
+[native effect scheduling example](../cpp/tests/semantics/region.cpp).
+
+## Native performance application
+
+[Analysis](../cpp/include/proofline/performance/analysis.hpp) consumes prepared
+data rather than framework objects. Choose the projection that matches the
+question:
+
+| Input | Application | Preserved distinctions |
+|---|---|---|
+| A graph cost plan | `analyze` or `sweep` | Critical paths, training phase, tiled I/O and a diagnostic-only near-tie policy. |
+| A captured stage trace | `check` or `check_targets` | Eager dispatch, stage fusion, repeated parameter traffic and completion. |
+| A collection of captures | `check_models` | A stable metric ranking, with incomplete captures last and excluded from the reference. |
+
+`dag_target` and `stage_target` project the same immutable
+[resource profile](../cpp/include/proofline/resources/profile.hpp). The
+[native example](../cpp/tests/performance/analysis.cpp) runs independently
+of PyTorch. The legacy graph and stage kernels accept directly specified
+rates as well.
+
+For PyTorch, the host records stage input reads, byte ranges, strided view
+identities and returned storage. [Native accounting](../cpp/include/proofline/performance/stage_traffic.hpp)
+takes one batch. Within a stage it charges each contiguous parameter byte
+once, and charges an escaped activation write at the producer. Across
+stages it unions disjoint parameter ranges; only the intersection with
+earlier stages is potential cache reuse. Strided views use equal signatures
+as evidence of reuse. Cache residency is evaluated later, for each target.
+A custom operator's declared reads are a floor at the operator boundary:
+a later fused epilogue may add more traffic.
+
+## From a check to a recommendation
+
+`proofline check ... --advise` and `diagnose` pass the original successful
+[typed stage check](../proofline/graph/stage_checks.py) to the graph
+advisor. The separately traced canonical graph is a counterfactual, not a
+second observation of the original latency. A failed stage capture stops
+the workflow before advice or certification.
+
+The [native recommendation service](../cpp/include/proofline/transformation/advice.hpp)
+groups sibling projections by the captured input identity. Only the remaining
+narrow matrix products enter [target-specific scheduling](scheduling.md);
+repeated dimensions share a search within the request. With no planner, native
+callers get the analytical wave-recovery fallback. The Python adapter supplies
+the configured GEMM planner, maps stable IDs to names and renders suggestions.
+
+The [gradient study](../cpp/include/proofline/transformation/gradient_advice.hpp)
+compares matched store-all and rematerialization plans. A zero time gain can
+still carry a memory or determinism benefit, unlike an absent recommendation.
+Graph and [GGUF recommendations](../cpp/include/proofline/transformation/gguf_advice.hpp)
+share a [stable ranking](../cpp/include/proofline/transformation/waterfall.hpp).
+Savings for individual ideas may overlap. The chart reports shares of
+headroom rather than a promise that applying all suggestions adds up to
+a measured speedup.
+
 ## Replay a model
 
 ```python
@@ -16,7 +113,7 @@ from typing import Any
 from torch import nn
 from proofline import (
     CompiledDAG, GPU_PRESETS, PartialTrace, Phase, compile_dag,
-    report_from_dag, trace_torch_module,
+    reports_from_dag, trace_torch_module,
 )
 from proofline.graph.trace import TraceResult
 
@@ -31,11 +128,14 @@ reports: list[dict[str, Any]] = plan.sweep(
 )
 print([(r["device"], r["binding"], r["T_abs_floor_us"]) for r in reports])
 print(plan.estimate(GPU_PRESETS["h100"], "train_remat").floor)  # seconds
-print(report_from_dag(trace, GPU_PRESETS["h100"])["T_stage_fwd_us"])
+checks: list[dict[str, Any]] = reports_from_dag(trace, [GPU_PRESETS["h100"], GPU_PRESETS["h200"]])
+print([row["T_stage_fwd_us"] for row in checks])
 ```
 
 The first two queries price a fixed graph. The third replays its captured
-stage summary, including parameter reuse. A plan survives changes to the
+stage summary, including parameter reuse. `reports_from_dag` is the batched
+counterpart of `report_from_dag`: results retain input order and repeated
+targets. Both can display partial-prefix diagnostics. A plan survives changes to the
 Python graph and can be evaluated concurrently. The pybind boundary copies
 costs before [releasing the GIL](https://pybind11.readthedocs.io/en/stable/advanced/misc.html#global-interpreter-lock-gil).
 This split follows the instantiate/replay pattern of
@@ -130,7 +230,60 @@ Memory hierarchy ceilings are distinct (see
 [Nsight Compute](https://docs.nvidia.com/nsight-compute/ComputeTriage/)).
 Hot fractions and stage ratios are configurable model assumptions.
 
+## Stage replay measurement (2026-12-22)
+
+This compares two **current** host APIs on the same captured stages, separately
+from historical DAG benchmarks. On this Linux x86-64 CPU guest, CPython
+3.13.5, CPU PyTorch 2.16.0 and GCC 14.2 at `-O1`, the full 24-device
+loop took a median 1.923 ms of process CPU time per sweep versus 0.610 ms
+for one `reports_from_dag` batch. The median of paired ratios was 3.37×.
+These are analyzer costs, not modeled GPU latencies. A scalar loop repeats
+host data projection and metadata preparation; the batch shares those steps
+and returns independently editable report collections.
+
+Reproduce with one OpenMP and MKL thread, using the imports above and the following:
+
+```python
+from statistics import median
+from time import process_time_ns
+from proofline import GPU, report_from_dag
+
+stack: nn.Module = nn.Sequential(*[
+    nn.Sequential(nn.Linear(512, 2048, device="meta"), nn.GELU(),
+                  nn.Linear(2048, 512, device="meta"))
+    for _ in range(24)
+])
+captured: TraceResult = trace_torch_module(stack, (8, 256, 512), dtype="bf16")
+targets: list[GPU] = [GPU_PRESETS[k] for k in ("v100", "h100", "h200", "rtx5090_measured")] * 6
+reference: list[dict[str, Any]] = [report_from_dag(captured, gpu) for gpu in targets]
+assert reference[0]["n_kernels"] == 72 and reference[0]["n_stages"] == 48
+assert reports_from_dag(captured, targets) == reference
+
+pairs: list[tuple[int, int]] = []
+for i in range(24):
+    times: list[int] = [0, 0]
+    for batch in (i % 2, (i + 1) % 2):
+        start: int = process_time_ns()
+        for _ in range(20):
+            if batch:
+                reports_from_dag(captured, targets)
+            else:
+                [report_from_dag(captured, gpu) for gpu in targets]
+        times[batch] = (process_time_ns() - start) // 20
+    pairs.append((times[0], times[1]))
+print(median(a / b for a, b in pairs))
+```
+
 ## Define a new graph family
+
+An [OperatorRecipe](../cpp/include/proofline/performance/recipes.hpp) binds
+named assignments and stage formulas once into positional tapes.
+`variables(inputs)` evaluates aggregates without expanding stages;
+`instantiate(inputs)` expands repeats, joins, gradients and tiled-I/O costs
+in native code. `RecipeGraph::compile()` produces a graph plan. The
+(template, iteration) origin pairs let Python reconstruct editable records
+and labels. `AttentionAccounting` binds the same named work convention for
+traced and inferred calls.
 
 An entry in [graph_ops](../proofline/config/data/graph_ops.json) can describe
 either an aggregate cost (`let.work`, `let.traffic`, optional `let.steps`) or
@@ -195,4 +348,4 @@ report fields across 1,110 reports (64 seeded graph shapes, nine analytical
 cases and the 24-layer model), plus 2,136 stage report values across BF16,
 FP32, W4A16 and INT4. Numeric comparisons used absolute and relative tolerances
 of `1e-12`. See [the integrated benchmark](performance.md) and
-[native graph tests](../cpp/tests/graph.cpp) for related workloads.
+[native graph tests](../cpp/tests/performance/graph.cpp) for related workloads.

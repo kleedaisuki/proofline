@@ -18,6 +18,98 @@ The C++ [hardware](../cpp/include/proofline/hardware.hpp),
 these inputs. They contain no GPU preset table. Architecture and instruction
 names are model inputs, not evidence that a CUDA compiler accepts an instruction.
 
+## Published physical profile (2026-12-22)
+
+The resource context publishes two complementary views. A
+[ResourceProfile](../cpp/include/proofline/resources/profile.hpp) resolves
+equipment capacities, timings and throughput channels for a particular format
+policy. The [effective architecture](../cpp/include/proofline/resources/capability.hpp)
+selects an ISA template, resolves instruction eligibility and applies the
+device's shared-memory and register carveouts. This split allows a fitted
+throughput model to describe devices with only partial ISA information. For
+example, SM occupancy consumes a [register count and a shared-memory
+budget](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/02-basics/writing-cuda-kernels.html);
+a [hierarchical Roofline study](https://arxiv.org/abs/2009.05257) needs
+rates for the relevant precision and memory level. Separate inputs keep a
+per-format measurement distinct from instruction availability.
+
+```python
+from dataclasses import replace
+from proofline import GPU_PRESETS, compile_microarch, dag_from_op
+
+device = GPU_PRESETS["h100"]
+profile = device.resource_profile()
+print(profile.source, profile.revision(), profile.peak_flops("bf16"))
+
+repriced = replace(device, hourly_usd=1.25)
+assert repriced.resource_profile().revision() == profile.revision()
+plan = compile_microarch(dag_from_op("gemm", M=256, N=1024, K=768))
+rows = plan.sweep([device, GPU_PRESETS["v100"]], dtype="bf16")
+print([(row["effective_tc_dtype"], row["dominant_wall"]) for row in rows])
+```
+
+The Python device is the public input record. A profile pins resolved facts
+in C++: capacities are bytes, bandwidths bytes/s and delays seconds. A profile
+survives a policy scope change. Calling `device.resource_profile()` in the
+new scope uses the new policy. The format spelling accepted by a native
+profile is a normalized format name or alias. The Python `GPU.peak_flops`
+adapter also handles PyTorch dtype objects. Catalog and standalone profile
+sources describe the origin of the input record; individual fields can still
+be assumptions or inherited defaults.
+
+The revision is a stable diagnostic tag for physical properties and effective
+format rates, including sparse variants and storage widths. Display labels,
+source and rental prices do not affect it. Preserve the active architecture,
+workload and execution policy alongside it to reproduce an analysis. A match
+of physical revisions alone does not establish experimental comparability.
+
+C++ clients can use [builtin_target](../cpp/include/proofline/resources/catalog.hpp)
+or supply a `Device` and `FormatPolicy`. For ISA resolution use
+`match_architecture(device, listed).resolve(device, specification)` with a
+`DeviceArchitecture` and the selected `ArchitectureTemplate`; use the
+returned `limits(regfile_per_sm_kb)` and
+`isa.lookup(spelling, canonical_format)` for occupancy and matrix instruction
+queries. Both views keep economic decisions in the deployment context.
+
+The standalone [built-in architecture resolver](../cpp/include/proofline/resources/architecture.hpp)
+loads the relevant shipped ISA lazily. Its build-time projection follows
+parent records, including individual instruction overrides and aliases. The
+same resolver accepts a modified physical profile to model a different
+carveout while retaining the shipped ISA.
+
+```cpp
+#include <proofline/resources/architecture.hpp>
+#include <proofline/resources/catalog.hpp>
+
+using namespace proofline::resources;
+
+const ResourceProfile& gpu = builtin_target("h100");
+const BuiltinArchitecture arch = builtin_architecture(gpu);
+const proofline::occupancy::Limits limits = arch.limits(gpu);
+const Instruction bf16 = arch.isa.lookup("bf16", "bf16");
+```
+
+The performance context consumes these facts using
+[model_stages](../cpp/include/proofline/performance/stage_fusion.hpp) and
+[compare_hardware](../cpp/include/proofline/performance/silicon.hpp).
+The former computes analytical stages, stage work by execution unit and the
+original-node to stage map. The Python projection keeps observable tensor
+outputs distinct even when their producers share one stage. This is a cost
+model, not permission to rewrite a program. The latter evaluates a whole
+target batch and selects each dominant wall. `CompiledMicroarch.sweep`
+replays a fixed graph, whereas `compare_hardware(model, ...)` captures a
+separate graph per target to preserve target-specific tile traffic.
+
+See the [physical profile and projection journeys](../tests/hardware/test_effective_profiles.py)
+and [capability tests](../tests/hardware/test_capability.py). A local CPU
+comparison against 6b2409a used all shipped devices, GEMM M=256 N=1024 K=768,
+FP32, FP4, BF16, FP8, INT8 and FP16 in forward and train modes. The 456
+microarchitecture reports and dense/sparse rate queries retained their
+serialized values. A separate native/Python projection comparison covered
+38 shipped profiles × BF16, FP32, FP8, INT4, NVFP4 and W4A16. All 228
+pairs agreed on architecture, vendor, warp/CTA limits, shared-memory size
+and bank geometry, async and matrix features, DRAM latency and MMA shape.
+
 ## Example: compare a hypothetical chip against a measured baseline
 
 Save this overlay as `study.toml`. The values are illustrative.

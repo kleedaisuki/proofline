@@ -184,7 +184,7 @@ are on parallel paths.
 | `latency_s` | Maximum of the two lower bounds above. |
 | `serial_s` | Sum of modeled stage durations, a separate serial reference. |
 
-The [C++ plan](../cpp/src/program.cpp) evaluates all contexts and the Cartesian
+The [C++ plan](../cpp/src/performance/program.cpp) evaluates all contexts and the Cartesian
 product with the last input axis varying fastest. JSON contains zero-based case
 IDs. `frontier` lists the IDs of all nondominated feasible rows, in enumeration
 order. A row is dominated when another is at least as good on every objective
@@ -223,3 +223,39 @@ The [checkpoint differential](../tests/engine/test_resource_programs.py)
 generates 512 dependency graphs and checks 36,864 candidate records against
 direct resource arithmetic, including shuffled stage declarations, duplicate
 objectives, early exclusions and replay of the nondominated cases.
+
+## Native application contract
+
+The [resource study](../cpp/include/proofline/performance/resource_study.hpp)
+is the performance context's native use case. Python resolves configuration,
+machine profiles and inherited case rows and translates formula syntax into
+symbolic instruction tapes. The study orders the definitions, stages and
+metrics, binds the tapes to those columns, links named objectives and crosses
+machine samples with the case rows. A document containing only cases has no
+machine requirement. Calling `solve` with named overrides replaces only the
+specified axes for that invocation.
+
+The [C++ example](../cpp/tests/performance/resource_study.cpp) builds a
+two-machine study with two correlated service levels. It uses first-use
+expression symbols rather than precomputed slot numbers. The same API works
+in a standalone consumer linking `proofline::kernel`:
+
+```cpp
+#include <proofline/performance/resource_study.hpp>
+
+using namespace proofline::performance;
+
+StudyResult best_copy(ResourceProgram description) {
+    const ResourceStudy study(std::move(description));
+    return study.solve({{"bytes", {4096, 8192}}}, true);
+}
+```
+
+A result retains its schema after the study is destroyed. For each
+`record` in `result.points().rows`, use `result.scenario(record.id)` to
+recover the machine, precision and case. A frontier can omit arbitrary
+rows, so the position of a witness in the returned vector is distinct from
+its candidate ID. Resolve a column once with `result.layout().slot("latency_s")`.
+When that slot lies beyond a row's frame, a failed requirement skipped
+the measurement. The original positional `program::Plan` API remains
+available when a caller already has an ordered numerical model.

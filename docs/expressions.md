@@ -15,6 +15,39 @@ assert work.evaluate_many([(0, 9), (17, 9)]) == [9.0, 18.0]
 
 The ordered names fix column positions. A caller supplies the complete declared frame; trailing columns are ignored so that subsequent solver steps can extend it. An expression's identity depends on both its source and this order. The compiler caches immutable tapes by that pair, never by data values. Use `expression_names` for dependencies: it includes both branches, even when a particular input takes only one. Function names do not count as dependencies.
 
+## Native symbolic construction
+
+The [C++ formula API](../cpp/include/proofline/formula.hpp) constructs the
+same arithmetic tree using ordinary expressions. The following example
+avoids a division on an idle link. Both branches are compiled, and only the
+selected branch runs at evaluation. Symbols use first-occurrence order;
+`bind` can reorder them to match an existing frame.
+
+```cpp
+#include <proofline/formula.hpp>
+#include <array>
+#include <cassert>
+
+int main() {
+    using namespace proofline::expression;
+    const Formula bytes = input("bytes");
+    const Formula rate = input("rate");
+    const Expression cost = choose(rate > 0, ceildiv(bytes, 16) / rate, 0).compile();
+    assert(cost.evaluate(std::array{2., 17.}) == 1.);
+    assert(cost.evaluate(std::array{0., 17.}) == 0.);
+}
+```
+
+Use `Formula::call("sqrt", {bytes})` for named functions,
+`Formula::compare({"<", "<="}, {0, bytes, 4096})` for a chained
+comparison, and `floor_divide` for Python floor division. C++ arithmetic on
+two plain numbers happens before symbolic construction; use `Formula(1) / 2`
+for binary64 division. [Resource studies](program.md) bind compiled formulas
+to named slots. Matrix-chain planners and `RewritePolicy{}` use
+`compiler::default_contraction()`, tested against the shipped
+[contraction model](../proofline/config/data/work_models.json).
+A caller can supply a replacement expression for a different counting policy.
+
 ## Semantics
 
 | Syntax | Result |
@@ -30,9 +63,9 @@ Scalars use finite binary64 throughout, including integer literals. Integers abo
 
 ## Execution
 
-[The frontend](../proofline/engine/expression.py) emits positional loads, scalar operations and forward control flow. [The C++ assembler](../cpp/src/expression.cpp) checks branch targets and stack heights at all joins once, then publishes an immutable tape. Native callers share the tape and supply `std::span<const double>` frames. The [binding](../cpp/python/expression.cpp) packs batch inputs into contiguous storage, releases the GIL for evaluation and returns values in row order. The batch error index starts at zero.
+[The frontend](../proofline/engine/expression.py) parses Python syntax and submits one normalized tree. [The shared native formula compiler](../cpp/src/foundation/formula.cpp) emits positional loads, scalar operations and forward control flow. [The C++ assembler](../cpp/src/foundation/expression.cpp) checks branch targets and stack heights at all joins once, then publishes an immutable tape. Native callers share the tape and supply `std::span<const double>` frames. The [binding](../cpp/python/foundation/expression.cpp) packs batch inputs into contiguous storage, releases the GIL for evaluation and returns values in row order. The batch error index starts at zero.
 
-See [expression tests](../tests/engine/test_expression.py) and [assembler tests](../cpp/tests/expression.cpp).
+See [expression tests](../tests/engine/test_expression.py) and [assembler tests](../cpp/tests/foundation/expression.cpp).
 
 ## Batch measurement
 

@@ -4,13 +4,26 @@
 
 **描述工作负载，替换硬件或调度方案，在 CPU 上比较成本。**
 Proofline 面向 PyTorch、Hugging Face、GGUF 和 ONNX 做性能分析与优化规划。
-C++23 内核负责求解，Python 负责策略选择、模型追踪和结果展示。实际推理可以交给 vLLM、SGLang、llama.cpp 或 1CatRT。
+C++23 引擎负责性能建模、变换选择和特化算子生成，Python 负责对接框架对象、追踪模型、发布源码和展示结果。实际推理可以交给 vLLM、SGLang、llama.cpp 或 1CatRT。
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![CI](https://github.com/kleedaisuki/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kleedaisuki/proofline/actions/workflows/ci.yml)
 
+**给编程智能体（agent）使用：** 让它先运行 `proofline skill`，再按任务读取一页，
+例如 `proofline skill compile` 生成源码，或 `proofline skill fit` 规划部署。
+[技能文件](proofline/skills/proofline/SKILL.md)随 CLI 交付，`proofline skill --list` 列出全部主题。
+
 ## 原生引擎与可编辑工作负载
+
+在新环境中安装本仓库的 [v2.3.0 发布版](https://github.com/kleedaisuki/proofline/releases/tag/v2.3.0)。
+下面的命令指定 GitHub 下载地址和版本号，便于区分 PyPI 上的另一个同名项目。
+
+```bash
+python -m pip install --find-links https://github.com/kleedaisuki/proofline/releases/expanded_assets/v2.3.0 "proofline==2.3.0"
+proofline skill
+proofline check llama3-8b --gpu h100 --json
+```
 
 在仓库根目录，用 Python 3.10+ 和支持 C++23 的编译器安装。pip 会准备 CMake 构建后端和 pybind11。以下命令都能在 CPU 上运行：
 
@@ -33,6 +46,44 @@ proofline solve examples/checkpoint.toml
 配置优先级从低到高为：随包默认值 → 当前目录下的 `proofline.toml` → `PROOFLINE_CONFIG` 指向的文件 → `--config` 指定的配置 → 显式命令参数。详见[配置与继承](docs/configuration.md)、[求解语言](docs/program.md)、[架构与 API 导航](docs/architecture.md)及[分析器性能实测](docs/performance.md)。
 
 估算结果取决于追踪路径、硬件参数和成本模型。PyTorch 前端会导入指定工厂，在虚拟张量上执行前向路径。追踪中断时，`check` 给出失败原因并返回退出码 1，`diff` 将该次比较标为无法评估。可从 `trace_assumptions` 查看数据依赖分支与推断算子的假设。
+
+## 从 PyTorch 模型生成可编辑源码
+
+[示例模型](examples/source_export.py)按张量求和的正负选择计算路径。估算描述采样路径，
+导出的源码保留**两个分支**。正分支把逐元素操作融合成 Triton 算子，负分支按输入形状选择矩阵乘法的结合顺序。
+在 256×16 的输入上，后者将计算量从 4,194,304 降到 262,144 FLOPs。运行时守卫（runtime guard）会根据实际参数选择特化实现或原始表达式。
+
+```python
+import proofline as pl
+from examples.source_export import DynamicProjection
+
+model = DynamicProjection().eval()
+program = pl.capture(model, (256, 16), target="h100")
+print(program.region.assumptions, program.estimate().binding)
+plan = program.optimize(backend="triton", semantics="algebraic", specialize="hybrid")
+print(plan.plan_id, plan.explain()["decisions"])
+optimized = plan.compile()
+assert optimized.up is model.up
+plan.export("build/projection", patch="build/projection.patch")
+```
+
+同样的源码包和补丁也可以直接从命令行生成：
+
+```bash
+proofline compile examples/source_export.py:DynamicProjection \
+  --gpu h100 --input 256,16 --dtype fp32 --backend triton \
+  --semantics algebraic --specialize hybrid \
+  --output build/projection --emit-patch build/projection.patch
+git apply --check build/projection.patch
+python build/projection/validation.py --device cpu
+```
+
+导出的包可独立于 Proofline 使用，自带优化清单、验证脚本和配对基准测试。选择 `--backend cuda` 生成 CUDA 源码，
+选择 `--backend python` 生成可移植的 PyTorch 改写。默认 `exact` 策略保留矩阵乘法顺序；
+`algebraic` 允许重新结合以及相应的浮点误差。用于训练时，可以按[检查点示例](docs/source-export.md)设置保存激活的内存预算，由规划器选择重计算的块。
+
+参阅[源码导出](docs/source-export.md)、[带守卫的特化与动态分派](docs/specialization.md)和[七个界限上下文](docs/domain-map.md)。
+C++ 应用可以直接链接 [`proofline::engine`](docs/architecture.md#c-without-python)，在纯原生环境中从类型化程序生成算子。
 
 ## 快速上手
 
@@ -153,7 +204,7 @@ print(round(report["W_GFLOP"], 1))
 
 ## 命令入口与多格式前端
 
-Proofline 提供 22 个[任务命令](docs/commands.md)，保留历史 `--model` / `--llm` 语法：
+Proofline 提供 23 个[任务命令](docs/commands.md)，保留历史 `--model` / `--llm` 语法：
 
 | 子命令 | 用途 | 支持对象 |
 | --- | --- | --- |
@@ -170,6 +221,7 @@ Proofline 提供 22 个[任务命令](docs/commands.md)，保留历史 `--model`
 | `proofline forge <launch\|scaffold\|iterate>` | 计入启动开销的可执行 Kernel 合成与闭环改核引擎：对比 6 档启动模式（Eager Triton、C++ AOT、CUDA Graph、Hopper/Blackwell PDL、Grouped 单次启动、持久 Megakernel），输出经 AST 校验的 Triton/CUDA 可运行骨架与启动封装，并将 PTX/`ptxas`/SASS/NCU/数值门禁证据映射为优先级改核动作 | `gemm`、`attention`、`reduction`、`moe`、`fused_mlp`、`recurrent_megakernel` 与硬件/数值证据 |
 | `proofline autoopt <plan\|init\|propose\|record\|harness\|status\|export>` | 辅助自动算子优化引擎：串联理论算法发现、4 道零 GPU 硬门禁剪枝（AST、SMEM/寄存器 Occupancy、数值稳定性、Pareto 去重）、可执行 L2 清缓存配对实测 + FP32 数值门禁脚本、在线 LOO 残差校准、基于 `ptxas`/SASS/NCU/数值证据的实体改核与四态停止神谕 | 算子族（`gemm`/`attention`/`reduction`/`moe`/`fused_mlp`/`recurrent_megakernel`）、Einsum 方程、E-Graph 预设/表达式或递推规格 |
 | `proofline blueprint <target> --input SHAPE` | 零 GPU 启发式融合蓝图规划器：2D SRAM Halo 分块、Min-Cut L2 粗尺度割边、FlashAttention/FlashDecoding（`Br, Bc, split_kv, GQA`）、Eval 静态缓存（`Cached 2D FFT`）、`--backward` 前反向联合 `dX`/`dW` 拆解与激活重计算、`--html` 交互报告、Mermaid 拓扑与成对 `torch.autograd.Function` 任务单 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
+| `proofline compile <target> --output DIR` | [可编辑 PyTorch 源码包与 Git 补丁](docs/source-export.md)、带守卫的 Triton/CUDA 变体、验证与基准脚本 | Python 源文件、模块工厂或 @配方 |
 | `proofline optimize <target> --input SHAPE` | 分层底层 GPU 优化规划器（`--depth graph\|kernel\|warp\|instruction`）：张量步长/16B 向量化与 32B Warp 合并、32-bank SMEM 填充与 CuTe XOR Swizzle、GEMM/1x1-Conv + Attention/归约调度搜索、跨核边界与持久 Megakernel 分析（`P0..P4`）、寄存器悬崖 Occupancy、`--html` 交互图表、`--z3`、`--emit-triton`，以及 `--ptx` / `--ptxas-log` / `--ncu-csv` / `--sass` / `--inductor-cache` / `--from-trace` 对账 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
 | `proofline schedule <family>` | 独立零 GPU 底层调度求解器：支持 `attention`（FA/GQA/MLA/Paged-KV/split-KV + SFU `exp2` 占比）、`moe`（Grouped GEMM 路由偏斜）、`reduction`（RMSNorm/LayerNorm/Softmax/CE 持久驻留与两趟归约拐点）与 `gemm` | 独立算子形状与路由分布参数 |
 | `proofline bench <A> <B> --input SHAPE` | 可选配对空卡（或 CPU）实测门禁：测前同精度与 FP32 数值对拍、`2x L2` 缓存刷新、交替 A/B-B/A 95% Bootstrap 置信区间（`--fail-on-regression PCT`） | 任意两个已实例化 PyTorch 模型/函数 |
@@ -292,7 +344,7 @@ proofline calibrate --submit profiles/my-gpu.json
 
 - **零 GPU GitHub Actions PR 性能回归门禁**（[`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)）：在免费 CPU runner 上几秒跑完基线与候选分支对比，自动输出 Markdown 表格至 `$GITHUB_STEP_SUMMARY`，延迟下界退化超过 `max-regression-pct` 即返回非零退出码。
 - **单文件离线交互式 HTML 报告（`--html report.html`）**：已覆盖 `check`、`fit`、`diff`、`optimize`、`blueprint` 与 `cluster`，零外部 CDN 依赖，内嵌对数 Roofline 散点图、AI 集群延迟天梯、寄存器 Occupancy 悬崖曲线、32-bank SMEM 朴素 vs. CuTe XOR Swizzle 可视化、顺序核 vs. 持久 Megakernel 边界时间轴、反事实 Pareto 柱状图、核函数资源条与硬件/集群证据对账表。
-- **[MCP 服务](docs/mcp.md)**：`proofline mcp` 通过标准输入输出提供 20 个工具，包含 `proofline_pareto` 和 `proofline_solve`。工具调用和命令行使用相同的配置与应用层。
+- **[MCP 服务](docs/mcp.md)**：`proofline mcp` 通过标准输入输出提供 21 个工具，包含 `proofline_compile`、 `proofline_pareto` 和 `proofline_solve`。工具调用和命令行使用相同的配置与应用层。
 - **辅助自动算子优化引擎（`proofline autoopt`、`proofline_autoopt` MCP，v2.2.0）**：面向编码代理与 CLI 工作流闭合端到端算子自动优化循环（`proofline/compiler/op_autoopt.py`，核心零 NumPy 依赖）——把理论算法发现（`family`/`einsum`/`egraph`/`semiring`）串联成多候选组合，上卡前经 4 道硬门禁剪枝（AST 合法性、SMEM/寄存器 Occupancy、数值稳定性、Pareto 去重），一键输出可运行的 L2 清缓存交替配对实测与 FP32 数值门禁脚本（`emit_operator_bench_harness`），根据 `ptxas`/SASS/NCU/PTX/`locate-error` 实测证据具体改写 Triton/CUDA 调度参数并重新合成骨架（`mutate_kernel_from_evidence`），在 JSON 持久化多轮会话中执行在线 LOO 残差校准、先数值通过再晋级加速与四态停止神谕（`OperatorOptSession`：`STOP_NEAR_MODEL_FLOOR`、`STOP_DIMINISHING_RETURNS`、`STOP_BUDGET_REACHED`、`CONTINUE`）。
 - **理论级算法发现与多级 HBL I/O 下界（`proofline discover`、`proofline_discover` MCP，v2.2.0）**：位于 `proofline forge` 上游，在写核之前先寻找复杂度更优的数学等价算法（`proofline/discovery/alg_discover.py`，核心零 NumPy 依赖）——内置纯 Python **DAG 感知张量 E-Graph 等价饱和引擎**（`discover_egraph_rewrites` 与任意表达式解析器 `discover_egraph_from_expr`：按规范等价类去重共享子表达式，自动发现 MLA 权重吸收、LoRA 与分配律折叠、RMSNorm/LayerNorm 仿射权重吸收、Softmax 缩放吸收、Kronecker-vec 与 Woodbury 低秩求逆，并由**数值条件数与 FP16/BF16 稳定性门禁**自动拦截高阶 Winograd、单遍方差大数相消与跨界前 Strassen）、**精确有理数 Shearer/HBL 多级红蓝石子 I/O 下界、算术强度上限与 Einsum 核合成求解器**（`solve_einsum_and_hbl_io` / `synthesize_einsum_kernel`：原对偶强对偶证明 Register/SMEM/L2 三级流量下界与 GPU 脊点归类，导出 FlashAttention `O(N^2 d^2 / M)` 并直接输出可运行 `run_optimal_einsum` 与 HBL 分块 Triton 核）、**半环结合律、可执行 Blelloch 扫描与 FX 自动检测**（`analyze_semiring_and_recurrence` / `detect_recurrence_semiring_in_module`：对比串行、Blelloch $O(\log T)$ 扫描与 Chunkwise SSD 分块矩阵乘对偶并求解最优块长 $C^*$ 与 AST 校验骨架，自动扫描 FX 递推图定位非线性阻断节点并如实证伪），以及面向真实 PyTorch 模型的 **多消费者 FX 自动改图与 CPU FP32 数值见证**（`discover_fx_rewrites`：支持共享 Norm→QKV/SwiGLU 吸收、MLA Q/K 与 V/O 吸收、缩放因子吸收、低秩瓶颈保护的连续线性链折叠与残差恒等折叠）。
 - **计入启动开销的可执行 Kernel Forge（`proofline forge`、`proofline_forge` MCP，v2.2.0）**：把核内算力/显存下界与 6 档真实启动模式联合计价（`eager_triton_python`、`eager_cpp_aot_launcher`、`cuda_graph_capture`、Hopper/Blackwell `pdl_cuda_graph_chain`、`grouped_single_launch` 与 `persistent_megakernel`），直接输出经 AST 校验的 Triton/CUDA 可运行骨架与启动封装（`synthesize_kernel_scaffold`），并打通静态 PTX、`ptxas`、SASS、NCU、数值误差定位（`locate-error`）与配对实测闭环，按优先级给出下一轮精确改核指令（`forge_iterate`）。

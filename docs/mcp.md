@@ -38,6 +38,22 @@ The client receives `result.content[0].text` as a JSON string on a successful ca
 
 This program requests only compute, so the latency is the work divided by the configured throughput. Add memory and dispatch demands explicitly when modeling those resources. To compare machines in one call, put `"device": ["rpc_device", "h100"]` alongside `inputs` and `stages`. An explicit device affects just this request. The next request inherits the active session defaults again.
 
+## Publish optimized source on the server
+
+With the checkout as the server's working directory, submit a trusted
+factory selector and either or both output destinations:
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"proofline_compile","arguments":{"target":"examples/source_export.py:DynamicProjection","input_spec":"256,16","gpu":"h100","dtype":"fp32","backend":"triton","semantics":"algebraic","specialize":"hybrid","emit_source":"build/mcp_projection","emit_patch":"build/mcp_projection.patch"}}}
+```
+
+The reply includes the plan ID, per-site decisions and artifact paths.
+Paths belong to the server filesystem. The `profile` field takes a JSON
+object with shape observations and costs. For training, set `mode` to
+`training`, `objective` to `training-throughput` and `memory_budget_mb` to
+a saved-activation budget in decimal MB. Follow the [replay guide](source-export.md)
+to compare actual outputs and performance.
+
 ## Using catalogs and diagnosing errors
 
 - Discover tools and their input schemas through `tools/list`. Schemas are built in the active configuration: for example, `proofline_check` advertises the configured default GPU, and `proofline_pareto` exposes the configured precision-cost families. Tool-specific defaults can override general analysis settings. Explicit arguments take precedence.

@@ -72,27 +72,92 @@ The explicit `overlap_efficiency` keyword on
   canonical trace supplies algebraic alternatives. An incomplete path remains
   diagnostic data; it cannot enter ranking. Diagnostic and optimizer entry
   points avoid replaying the raw path to obtain a second copy of its costs.
-* [Schedules](../proofline/compiler/plans/schedules.py) assigns each occurrence
-  to a unique solved signature. The [manifest](../proofline/compiler/plans/manifest.py)
-  checks coverage; [certification](../proofline/compiler/plans/certification.py)
-  reconciles claims with numerical and execution-scope constraints. The
-  [frontier](../proofline/compiler/plans/frontier.py) compares matched candidates.
+* [Kernel signature planning](../cpp/include/proofline/kernels/schedule_signatures.hpp)
+  owns eligibility, grouping, epilogues and coverage. The K adapter captures the
+  operation facts and work ledger in one pass, calls the configured solver for
+  each distinct signature and maps the answer back to every original instance.
+  A dimension tuple can have several schedules because epilogues differ.
+* [Blueprint capture](../proofline/compiler/plans/comparison.py) converts
+  incoming measurements to a typed offer. [Operation coverage](../cpp/include/proofline/transformation/op_coverage.hpp)
+  accounts for cached and executed work once. [Training bounds](../cpp/include/proofline/transformation/step_bounds.hpp)
+  distinguish exact times from rounded observations. For a live, nonempty
+  manifest, the same validated partition and phase supply both pricing and
+  publication. Reopening an editable report rechecks its actual contents.
+* [Whole-program selection](../cpp/include/proofline/transformation/selection.hpp)
+  owns the baseline, effort/latency frontiers and headroom. It consumes
+  [budget and speedup assessments](../cpp/include/proofline/transformation/assessment.hpp)
+  and the [persistent kernel assessment](../cpp/include/proofline/transformation/persistence.hpp).
+  [Python rendering](../proofline/compiler/plans/frontier.py) translates that
+  decision to the established plan IDs, units and presentation precision.
   [Evidence](../proofline/compiler/plans/provenance.py) attaches compiled and
   measured observations independently.
-* The [C++ kernel](../cpp/include/proofline/pipeline.hpp) accepts dense
-  predecessor lists, per-stage output sizes and consumer limits, an on-chip
-  capacity and a global traffic budget. The [Python ledger](../proofline/compiler/plans/ledger.py)
-  chooses predecessor priority, accounts for stores, and converts released
-  traffic into recoverable time. A producer with several consumers occupies the
-  **maximum** demanded prefix at each intervening boundary, while each consumer
-  separately debits the budget. A lazy range tree tracks concurrent occupancy.
-  Whole-byte batches use unsigned 64-bit arithmetic with the GIL released.
-  For larger or fractional values, the binding instantiates the same algorithm
-  over exact Python arithmetic while holding the GIL.
+* The [stage ledger](../cpp/include/proofline/kernels/stage_demands.hpp)
+  derives CTA counts, weights, reads, active times and wave tails. The
+  [boundary service](../cpp/include/proofline/kernels/boundaries.hpp) owns
+  predecessor priorities, store conservation, reverse readiness, overlap,
+  latency sensitivity and recommendation class. It reuses the graph's
+  compulsory traffic equation and the [range tree](../cpp/include/proofline/pipeline.hpp):
+  a producer occupies the **maximum** demanded prefix across its consumers,
+  while each reload separately debits the budget. The [resource wall](../cpp/include/proofline/kernels/resource_wall.hpp)
+  uses the shared contraction test to decide whether kernel claims may
+  replace estimates, then checks footprint, dual residency and occupancy.
+  Native callers can submit a complete prepared chain to
+  `plan_persistent_chain`. The [Python adapter](../proofline/compiler/plans/ledger.py)
+  supplies framework semantics and instantiates the same ledger over
+  host Fraction arithmetic while holding the GIL, preserving exact signed
+  gains on extreme inputs. Standalone whole-byte grants retain their
+  GIL-released unsigned 64-bit path.
 * [Tests](../tests/compiler/test_pipeline_residency.py) compare both numeric
   paths against direct per-time-slot accounting, including fan-out, fractional
   values and traffic exceeding 64 bits. They also exercise policy isolation,
   failed traces and the number of real forward evaluations.
+
+## Native whole-plan comparison
+
+The C++ entry point accepts typed costs, a common scope and optional
+implementation evidence. For an inference-only graph with no custom offer:
+
+```cpp
+#include <proofline/transformation/selection.hpp>
+
+using namespace proofline::transformation;
+SelectionRequest request{};
+request.scope.floor_us = request.scope.forward_floor_us = 10.;
+request.estimates.eager = {100., 60.};      // microseconds, decimal MB
+request.estimates.canonical = {70., 30.};
+const PlanSelection result = select_execution_plan(request);
+// result.frontier: {PlanKind::Baseline, PlanKind::Compiled}
+```
+
+Every candidate owns a matched latency/traffic pair. An unverified layout
+saving does not change the baseline, so a tie favors the lower effort.
+The unconstrained frontier ignores activation budget only; the primary
+frontier requires certification. A training step with no complete manifest
+uses `TrainingProxy`, explicitly excluded from comparative speedups. A
+persistent implementation keeps its separate sequential reference. See the
+[native examples](../cpp/tests/transformation/selection.cpp) for complete,
+partial and over-budget steps.
+
+## Choosing checkpoint regions
+
+[Checkpoint planning](../cpp/include/proofline/transformation/checkpoints.hpp)
+handles independent training regions with additive retained bytes. Count
+shared storage once as a fixed charge, and supply both retained sizes and
+the estimated recomputation time of each region. Ineligible regions keep
+their original cost. For identical savings, the cheapest prefix suffices;
+otherwise a sparse dynamic program merges the two Pareto curves obtained
+by using or skipping each region. A dominated partial solution can be
+discarded because both solutions have the same possible continuations.
+The size of this frontier, rather than a byte-indexed dense table, controls
+memory use. The problem can still have exponentially many nondominated
+subsets. An infeasible budget returns the smallest achievable activation
+size together with its witness and an explicit infeasibility status.
+
+These choices concern retained activations, not total device memory or
+general DAG rematerialization. [Checkmate](https://arxiv.org/abs/1910.02653)
+describes the broader scheduling problem. The [checkpointing runtime](https://docs.pytorch.org/docs/stable/checkpoint.html)
+owns recomputation and RNG behavior; effect and alias assumptions belong to
+the [source transformation](source-export.md).
 
 ## CPU comparison (2026-12-22)
 

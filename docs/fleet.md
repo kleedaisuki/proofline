@@ -120,25 +120,41 @@ with use_config("training.toml"):  # the document above
 
 ## Boundary and interpretation
 
-- Python resolves catalog entries, validates resource and divisibility
-  constraints, and enumerates legal candidates. C++ accepts dimensioned numeric
-  requests and typed operations. [Cluster training](../proofline/fleet/cluster_training.py)
-  sends a batch to the [pipeline kernel](../cpp/src/fleet/pipeline.cpp) with the
-  GIL released, then ranks results using the historical decimal tie-breakers.
-  The same evaluation path prices a single layout, the whole search, and the
-  winner's one-variable sensitivity experiments.
-- [Service curves](../cpp/src/fleet/service.cpp) share the same tiered
-  [collective mechanism](../cpp/src/fleet.cpp). Python selects the route,
-  candidate batches and prefill/decode split. The [queue kernel](../cpp/src/fleet/queue.cpp)
-  integrates the maximum-depth survival function over gaps between observed
-  depths in one pass over the sorted support. Memory use is independent of the
-  largest depth. Queue and tail estimates remain conditional on the supplied
-  arrival and service distributions.
-- The [distributed](../cpp/src/distributed.cpp) and [training](../cpp/src/training.cpp)
-  kernels handle per-replica communication, pipeline pricing and concurrent
-  resource conservation. Prefix aggregation prices a packing sweep through P
-  jobs in O(P) work. Actual scheduling and resource sharing depend on the
-  platform, including [CUDA MPS](https://docs.nvidia.com/deploy/mps/latest/architecture.html).
+Python resolves configuration, imports model metadata, captures PyTorch
+module costs at requested batch shapes and renders the selected outcomes.
+The native workload-planning context owns searches and their selection
+criteria. Its services consume typed facts rather than other reports:
+
+- [ClusterTraining](../cpp/include/proofline/planning/cluster_training.hpp)
+  snapshots model, fabric, budget, recovery policy and tariff. One evaluation
+  path handles a single layout, a batch of candidate layouts, the top-K
+  frontier and one-variable sensitivity experiments. Ties use the original
+  grid order and historical reporting precision.
+- [Cluster serving](../cpp/include/proofline/planning/cluster_serving.hpp)
+  resolves placement, KV capacity, request distributions, batch selection,
+  prefill/decode split, network congestion and economics in one native study.
+  The [queue kernel](../cpp/src/planning/fleet/queue.cpp) integrates maximum-depth
+  survival over the sorted support, with memory independent of the largest
+  depth. Queue and tail estimates remain conditional on the input distribution.
+  The colocated and split strategies share the same target and links; account
+  for KV transfer along with independent latency limits, as motivated by
+  [DistServe](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin).
+- [Parallel search](../cpp/include/proofline/planning/parallel.hpp) publishes
+  the required batch shapes and consumes a prepared model or module profiles.
+  The evaluation and recommendation paths share layout arithmetic, protocol
+  selection, overlap, resource budgets and trajectory accounting. Latency
+  objectives keep TTFT, TPOT and end-to-end time distinct.
+- [Saturation and packing](../cpp/include/proofline/planning/saturation.hpp)
+  price updates, saved activations, optimizer state and concurrent jobs.
+  The step profile distinguishes rematerialization assumptions from observed
+  gradients. A prefix scan prices through P jobs in O(P) work. Actual resource
+  sharing depends on the platform, including
+  [CUDA MPS](https://docs.nvidia.com/deploy/mps/latest/architecture.html).
+- [Post-training](../cpp/include/proofline/planning/post_training.hpp) accepts
+  an architecture or captured module costs and evaluates LoRA, GRPO and
+  diffusion scenarios. These are separate workloads, with the same prepared
+  physical resource and model conventions used by
+  [deployment](serving.md#native-deployment-study).
 - Distinguish application payload and physical bus traffic when calibrating
   with [NCCL tests](https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md).
   The overlap and activation multipliers are tunable analytical approximations,
@@ -178,3 +194,18 @@ are significant. A separate pinned comparison of 24 alternating pairs of
 1,000 calls (five operations, ranks 2 through 8,192, varying payloads on
 `h100_8gpu_ib_ndr_oversub2x`) was close: 25.47 vs 25.89 µs per call. The native
 batch paths avoid building intermediate collective dictionaries during search.
+
+
+### Native application migration, baseline 6b2409a (2026-12-22)
+
+Linux x86-64, CPython 3.13, GCC 14 shared development build. Differential
+replays covered 80 cluster training reports, 500 cluster serving scenarios,
+72 training/packing workloads, 481 distributed analyses or recommendations,
+and 28 post-training workloads. Distributed floating-point comparisons used
+relative and absolute tolerances of 1e-12; the other report fields matched.
+The scenarios exercised dense prefixes in MoE models, non-power-of-two
+fleets, different ZeRO stages, checkpoint policies and shared-process packing.
+See the executable [training](../tests/fleet/test_training_study.py),
+[serving](../tests/fleet/test_serving_application.py),
+[distributed](../tests/fleet/test_distributed_native.py) and
+[saturation](../tests/fleet/test_saturation_service.py) journeys.
