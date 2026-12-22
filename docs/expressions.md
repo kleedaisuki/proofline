@@ -1,0 +1,77 @@
+# Numeric formulas
+
+A formula in a configuration is **data**. The Python frontend recognizes a subset of [Python expression syntax](https://docs.python.org/3/reference/expressions.html); it never evaluates Python source. A compiled formula can be bound to a native solver program, or used directly:
+
+```python
+from proofline.engine import Expression, compile_expression, expression_names
+
+formula: str = "max(1, ceildiv(rows, 16)) * cols"
+assert expression_names(formula) == {"rows", "cols"}
+work: Expression = compile_expression(formula, ("rows", "cols"))
+assert work({"rows": 17, "cols": 9}) == 18.0
+assert work.evaluate((17, 9)) == 18.0
+assert work.evaluate_many([(0, 9), (17, 9)]) == [9.0, 18.0]
+```
+
+The ordered names fix column positions. A caller supplies the complete declared frame; trailing columns are ignored so that subsequent solver steps can extend it. An expression's identity depends on both its source and this order. The compiler caches immutable tapes by that pair, never by data values. Use `expression_names` for dependencies: it includes both branches, even when a particular input takes only one. Function names do not count as dependencies.
+
+## Semantics
+
+| Syntax | Result |
+| --- | --- |
+| `+`, `-`, `*`, `/`, `//`, `%`, `**`, parentheses | Arithmetic; remainder takes the divisor's sign. |
+| `abs(x)`, `ceil(x)`, `floor(x)`, `round(x)` | Unary functions. Rounding ties go to the even integer. |
+| `exp(x)`, `log(x)`, `log2(x)`, `sqrt(x)`, `pow(x,y)` | Real arithmetic. `log` is the natural logarithm. |
+| `min(a,...)`, `max(a,...)`, `ceildiv(a,b)` | One or more scalar operands for min/max. Ceiling division is `-(-a // b)`. |
+| `<`, `<=`, `==`, `!=`, `>=`, `>`, `not`, `True`, `False` | Numeric truth values 1 and 0, including chained comparisons. |
+| `x and y`, `x or y`, `a if condition else b` | Python-style short-circuit evaluation; only the selected operand is evaluated. Zero is false. |
+
+Scalars use finite binary64 throughout, including integer literals. Integers above 2⁵³ may round. Use specialized integer kernels for exact counts beyond this range. Values carry no physical unit; units are determined by the calling configuration. Division by zero, non-finite arithmetic and out-of-domain math raise errors at the operation, before min/max could hide an invalid intermediate. A zero denominator that is deliberately handled by the model can use `bytes / rate if rate else 0`.
+
+## Execution
+
+[The frontend](../proofline/engine/expression.py) emits positional loads, scalar operations and forward control flow. [The C++ assembler](../cpp/src/expression.cpp) checks branch targets and stack heights at all joins once, then publishes an immutable tape. Native callers share the tape and supply `std::span<const double>` frames. The [binding](../cpp/python/expression.cpp) packs batch inputs into contiguous storage, releases the GIL for evaluation and returns values in row order. The batch error index starts at zero.
+
+See [expression tests](../tests/engine/test_expression.py) and [assembler tests](../cpp/tests/expression.cpp).
+
+## Batch measurement
+
+On 2026-12-22, a Linux x86-64 development VM with CPython 3.13.5, pybind11 3.1.0, GCC 14 `-O2` and the expression-only native extension produced the medians below. These are elapsed host times for one sweep, including tuple conversion and constructing the list of outputs. Other compilations were active; use the script for local comparisons rather than treating wall-clock values as portable thresholds.
+
+| 131,072 tile scores | Median of 9 runs |
+| --- | ---: |
+| Arithmetic written directly as a Python list comprehension | 116.44 ms |
+| One call to `evaluate` per row | 124.69 ms |
+| One call to `evaluate_many` | 71.48 ms |
+
+The experiment motivates batching configuration sweeps, while individual calls are mainly for convenience. Program solvers can keep intermediate values native throughout the search.
+
+```python
+import math
+from itertools import product
+from statistics import median
+from timeit import repeat
+from proofline.engine import Expression, compile_expression
+
+rows: list[tuple[int, int, int, int, int]] = list(product(
+    range(1, 1025), (256, 512, 1024, 2048), (64, 128, 256, 512), (64, 128), (16, 32, 64, 128)
+))
+score: Expression = compile_expression(
+    "ceildiv(m,t) * ceildiv(n,r) * max(2*t*r*k / 1e14, 2*((t+r)*k+t*r) / 1.5e12)",
+    ("m", "n", "k", "t", "r"),
+)
+
+def direct() -> list[float]:
+    return [math.ceil(m/t)*math.ceil(n/r)*max(2*t*r*k/1e14, 2*((t+r)*k+t*r)/1.5e12)
+            for m, n, k, t, r in rows]
+
+def scalar() -> list[float]:
+    return [score.evaluate(row) for row in rows]
+
+def batch() -> list[float]:
+    return score.evaluate_many(rows)
+
+assert direct() == scalar() == batch()
+for run in (direct, scalar, batch):
+    print(run.__name__, median(repeat(run, number=1, repeat=9)))
+```

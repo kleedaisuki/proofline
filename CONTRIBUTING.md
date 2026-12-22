@@ -5,16 +5,30 @@ Thanks for helping improve Proofline!
 ## Local Development Setup
 
 ```bash
-git clone https://github.com/kongtou20070406/proofline.git
+git clone https://github.com/kleedaisuki/proofline.git
 cd proofline
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
 ```
 
-All core tests run strictly on CPU (`FakeTensorMode` / `meta` tensors) with zero GPU required:
+Build with Python 3.10+ and a C++23 compiler. The editable install links Python to
+the checkout. Reinstall after changing C++ or pybind11 sources. Keep policies in
+[configuration data](proofline/config/data), I/O and selection in Python and
+reusable calculations in the [kernel](cpp/include/proofline).
+See the [architecture guide](docs/architecture.md) for a map of these boundaries.
+
+Run the C++ tests independently with CMake 3.23+ and Ninja, then the Python journeys:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 pytest -p no:cacheprovider tests
+cmake --preset kernel
+cmake --build --preset kernel
+ctest --preset kernel
+python -m pytest -p no:cacheprovider tests
 ```
+
+Public Python names live in [the export map](proofline/_api.py). Importing a domain
+loads its handlers on demand. After changing the map or the native modules, run
+`python tools/api_stubs.py` to refresh IDE declarations. The installed package ships
+the declarations; the generator runs only during development.
 
 ## Optional: Verifying Lean 4 Proofs Locally
 
@@ -34,7 +48,12 @@ python -m proofline.measure_machine --out profiles/your-device.json
 python -m proofline.calibrate --inspect profiles/your-device.json
 ```
 
-Pass the resulting JSON directly via `proofline --gpu profiles/your-device.json` (or `--profile profiles/your-device.json`), or open a PR adding your profile under `profiles/` and [`proofline/config/data/devices.json`](proofline/config/data/devices.json).
+Pass the resulting JSON directly via `--gpu profiles/your-device.json`. To add a
+named machine, extend the [device catalog](proofline/config/data/devices.json) or
+write a local [configuration overlay](docs/hardware.md). Keep public measured profiles
+in `profiles/` and their bundled copies in `proofline/profiles/` identical.
+Run `proofline config validate` and check the effective values with
+`proofline config show --catalog devices --entry NAME`.
 
 ## Documentation & Test Invariants
 

@@ -2,6 +2,38 @@
 
 All notable changes to Proofline are documented here.
 
+## Unreleased — native engine
+
+### Installation and migration
+
+- Install a platform wheel or run `python -m pip install -e .` from the checkout
+  with Python 3.10+ and a C++23 compiler. Reinstall after editing native sources.
+  The [standalone CMake target](docs/architecture.md#c-without-python) also
+  supports C++ consumers independently of Python.
+- Python modules are organized by domain. Existing public imports and saved
+  record identities remain available. Edit presets through [scoped overlays](docs/configuration.md)
+  instead of modifying the packaged lookup tables in place.
+
+### Added
+
+- The [native kernel](cpp/include/proofline) evaluates compiled resource programs,
+  tensor graph bounds, memory and routing costs, placement, schedule searches,
+  frontiers, and measurement statistics. Python selects policies and renders results.
+- `proofline config show` and `config validate` resolve TOML and JSON overlays;
+  `--field` traces a value back to its source. Use `proofline solve`,
+  `compile_program()`, or the `proofline_solve` MCP tool for
+  [new cost models](docs/program.md), including correlated cases, independent
+  axes, resource constraints and multiple objectives.
+
+### Changed
+
+- Incomplete PyTorch traces produce diagnostics and a failing `check` exit
+  status. A comparison requiring a partial trace reports insufficient evidence
+  rather than ranking partial work against a completed run.
+- Forward certificates use the requested phase and storage format. Calibrated
+  profiles preserve price and capabilities. Prefill-only studies use input
+  throughput and time to first token instead of pricing nonexistent output.
+
 ## v2.2.0
 
 ### Added
