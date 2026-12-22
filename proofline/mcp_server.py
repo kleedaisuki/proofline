@@ -223,7 +223,15 @@ _FORGE_PROPS: dict[str, Any] = {
     "out_path": _ns("Optional output file path to write combined runnable Triton Python module"),
 }
 
+_MONOID_KEYS = (
+    "expression", "dim_sizes", "gpu", "dtype", "verify_z3", "verify_cpu", "emit_triton",
+    "max_rel_error", "input_scale", "block_r", "block_out", "split_axis", "emit_backward_remat", "out_path",
+)
+
 _DISCOVER_PROPS: dict[str, Any] = {
+    "verify_cpu": _b(), "emit_triton": _b(), "max_rel_error": _n(gt=0.0), "input_scale": _n(gt=0.0),
+    "block_r": _i(1), "block_out": _i(1), "split_axis": _b(), "emit_backward_remat": _b(),
+    "out_path": _ns("Write the generated Triton module for an exact match"),
     "preset": _s(enum=[
         "mla_decode", "mla_output", "lora_linear", "norm_linear_chain", "layernorm_linear",
         "softmax_scale_absorb", "kronecker_layer", "woodbury_solve",
@@ -678,6 +686,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "proofline_discover",
         "description": (
             "Theoretical algorithmic discovery & multi-level I/O bounds engine: "
+            "discover online reduction laws from indexed expressions and optionally emit Triton ('monoid'), "
             "run Tensor E-Graph equality saturation with GPU cost + FP16/BF16 numerical stability gate ('egraph'), "
             "solve optimal Einsum contraction trees + exact rational Shearer/HBL multi-level Red-Blue Pebble I/O lower bounds & tile ratios ('einsum'), "
             "certify semiring associativity & derive Blelloch O(log T) scan / Chunkwise SSD Dual / online monoid fusion ('semiring'), "
@@ -686,8 +695,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["action"],
-            "properties": {"action": _s(enum=["egraph", "expr", "einsum", "semiring", "fx", "recurrence_fx"])},
+            "properties": {"action": _s(enum=["egraph", "expr", "einsum", "semiring", "fx", "recurrence_fx", "monoid"])},
             "allOf": [
+                _act_branch("monoid", _DISCOVER_PROPS, _MONOID_KEYS, req=["expression", "dim_sizes"]),
                 _act_branch("egraph", _DISCOVER_PROPS, ["preset", "gpu", "dtype", "eval_mode", "verify_numeric", "max_rel_error_budget", "batch_tokens", "seq_len", "hidden_dim", "latent_dim", "rank", "kernel_size", "mean_to_std_ratio"], req=["preset"]),
                 _act_branch("einsum", _DISCOVER_PROPS, ["equation", "dim_sizes", "gpu", "dtype", "atomic_dims", "verify_z3", "emit_code"], req=["equation", "dim_sizes"]),
                 _act_branch("expr", _DISCOVER_PROPS, ["expression", "tensors", "gpu", "dtype", "eval_mode", "verify_numeric", "max_rel_error_budget"], req=["expression", "tensors"]),
@@ -2394,6 +2404,28 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
 
         act_d = _req_nonempty_str(args, "action")
+        if act_d == "monoid":
+            from .subcommands import _discover_monoid
+
+            _reject_unknown_keys(args, {"action", *_MONOID_KEYS}, "proofline_discover(monoid)")
+            if not isinstance(args.get("dim_sizes"), dict):
+                raise ValueError("proofline_discover(monoid) requires object 'dim_sizes'")
+            gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", "h100"), command="proofline_discover")
+            return _discover_monoid(
+                _req_nonempty_str(args, "expression"), args["dim_sizes"], gpu_o,
+                dtype=_req_nonempty_str(args, "dtype", "bf16"),
+                max_rel_error=(_req_strict_float(args, "max_rel_error", 0.05, min_val=0, exclusive_min=True)
+                               if "max_rel_error" in args else None),
+                input_scale=_req_strict_float(args, "input_scale", 1.0, min_val=0, exclusive_min=True),
+                verify_z3=_req_strict_bool(args, "verify_z3", True),
+                verify_cpu=_req_strict_bool(args, "verify_cpu", True),
+                emit_triton=_req_strict_bool(args, "emit_triton", False),
+                block_r=_req_strict_int(args, "block_r", 64, min_val=1),
+                block_out=_req_strict_int(args, "block_out", 64, min_val=1),
+                split_axis=_req_strict_bool(args, "split_axis", True),
+                emit_backward_remat=_req_strict_bool(args, "emit_backward_remat", True),
+                out_path=_opt_nonempty_str(args, "out_path"),
+            )
         if act_d == "egraph":
             _reject_unknown_keys(
                 args,

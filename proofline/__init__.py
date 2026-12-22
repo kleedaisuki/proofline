@@ -8,6 +8,17 @@ from typing import Any
 __version__ = "2.2.0"
 
 _EXPORTS_BY_MOD: dict[str, tuple[str, ...]] = {
+    "loop_ir": (
+        "parse_index_expr", "find_hbm_bottleneck_tensors", "eval_loop_ir_cpu", "format_ir",
+        "free_indices", "output_index_order", "node_hash", "canonicalize_cse",
+    ),
+    "monoid_synth": (
+        "discover_online_algorithm", "verify_monoid_z3", "solve_remat_min_cut",
+        "discover_approximate_fallback", "format_monoid_report",
+    ),
+    "monoid_triton_emit": (
+        "emit_monoid_triton_kernel", "verify_tiled_monoid_cpu", "format_monoid_emit_report",
+    ),
     "accuracy_pareto": (
         "AccuracyRecipe", "PARETO_OP_FAMILIES", "analyze_operator_pareto",
         "format_pareto_report", "solve_mixed_precision_pareto",

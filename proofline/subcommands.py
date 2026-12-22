@@ -2646,6 +2646,29 @@ def _cmd_forge(argv: list[str]) -> None:
         print(format_forge_report(rep))
 
 
+def _discover_monoid(expression, dims, gpu, *, dtype, max_rel_error, input_scale, verify_z3,
+                     verify_cpu, emit_triton, block_r, block_out, split_axis, emit_backward_remat,
+                     out_path):
+    from .monoid_synth import discover_online_algorithm
+
+    rep = discover_online_algorithm(
+        expression, dims, gpu, dtype=dtype, max_rel_error=max_rel_error,
+        input_scale=input_scale, verify_z3=verify_z3, verify_cpu=verify_cpu,
+    )
+    if (emit_triton or out_path is not None) and rep["exact_monoid_found"]:
+        from .monoid_triton_emit import emit_monoid_triton_kernel
+
+        rep["triton_emit"] = emit_monoid_triton_kernel(
+            rep, gpu, dtype=dtype, block_r=block_r, block_out=block_out,
+            split_axis=split_axis, emit_backward_remat=emit_backward_remat, verify_cpu=verify_cpu,
+        )
+        if out_path is not None:
+            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+            with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(rep["triton_emit"]["code"])
+    return rep
+
+
 def _cmd_discover(argv: list[str]) -> None:
     """Algorithmic discovery & multi-level I/O lower bounds (`proofline discover <egraph|einsum|semiring|fx>`)."""
     from .alg_discover import (
@@ -2671,6 +2694,23 @@ def _cmd_discover(argv: list[str]) -> None:
         ),
     )
     sub = p.add_subparsers(dest="action", required=True)
+
+    pm = sub.add_parser("monoid", help="Discover an online reduction law and optionally emit Triton")
+    pm.add_argument("expr")
+    pm.add_argument("--dims", required=True)
+    pm.add_argument("--gpu", default="h100")
+    pm.add_argument("--dtype", default="bf16")
+    pm.add_argument("--max-rel-error", type=float)
+    pm.add_argument("--input-scale", type=float, default=1.0)
+    pm.add_argument("--no-z3", action="store_true")
+    pm.add_argument("--no-verify-cpu", action="store_true")
+    pm.add_argument("--emit-triton", action="store_true")
+    pm.add_argument("--block-r", type=int, default=64)
+    pm.add_argument("--block-out", type=int, default=64)
+    pm.add_argument("--no-split-axis", action="store_true")
+    pm.add_argument("--no-backward-remat", action="store_true")
+    pm.add_argument("--out")
+    pm.add_argument("--json", action="store_true")
 
     pe = sub.add_parser("egraph", help="Tensor E-Graph equality saturation + GPU cost + numerical stability gate")
     pe.add_argument("preset", choices=EGRAPH_PRESETS, help="Algebraic workload preset")
@@ -2736,6 +2776,24 @@ def _cmd_discover(argv: list[str]) -> None:
 
     a = p.parse_args(argv)
     gpu_o = _parse_single_gpu_spec(a.gpu, command="discover")
+
+    if a.action == "monoid":
+        rep = _discover_monoid(
+            a.expr, _parse_kv_dims(str(a.dims), "dims"), gpu_o, dtype=a.dtype,
+            max_rel_error=a.max_rel_error, input_scale=a.input_scale, verify_z3=not a.no_z3,
+            verify_cpu=not a.no_verify_cpu, emit_triton=a.emit_triton, block_r=a.block_r,
+            block_out=a.block_out, split_axis=not a.no_split_axis,
+            emit_backward_remat=not a.no_backward_remat, out_path=a.out,
+        )
+        if a.json:
+            print(json.dumps(rep, allow_nan=False, indent=2))
+        else:
+            from .monoid_synth import format_monoid_report
+            print(format_monoid_report(rep))
+            if "triton_emit" in rep:
+                from .monoid_triton_emit import format_monoid_emit_report
+                print(format_monoid_emit_report(rep["triton_emit"]))
+        return
 
     if a.action == "egraph":
         rep = discover_egraph_rewrites(
