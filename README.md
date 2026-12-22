@@ -307,3 +307,7 @@ Within that explicit model:
 ## Contributing & License
 
 Contributions, hardware calibration profiles (`proofline calibrate --measure --out profiles/<device>.json`), and issue reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md). Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
+
+### Contributors
+
+- **[@UmocxZzZ](https://github.com/UmocxZzZ)** — Tesla V100 (`sm70`) presets, `microarch.py` FP16 fallback bugfix, PCIe 3.0 / NVLink 2.0 presets, real `2× V100-SXM2-16GB` calibration & `1CatRT` reference benchmarks ([#4](https://github.com/kongtou20070406/proofline/pull/4), [#5](https://github.com/kongtou20070406/proofline/issues/5), [#6](https://github.com/kongtou20070406/proofline/issues/6), [#7](https://github.com/kongtou20070406/proofline/issues/7)).
