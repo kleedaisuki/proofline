@@ -5,10 +5,90 @@ to answer a modeling question. A shorter time here makes Proofline faster, not
 the application running on the modeled accelerator. The two processes must
 first agree on the relevant results of the calculation.
 
-## Paired CPU results, 2026-12-22
+## Domain refactor vs. first native engine, 2026-12-22
+
+These are **host analysis times** in milliseconds per call (median [Q1, Q3]).
+Both sides already use C++ kernels. The reference was `6b2409a`; the
+candidate was the integrated refactor. Both reported 2.2.0. Their stripped
+native modules were 2,694,728 and 12,826,408 bytes, respectively (SHA-256
+prefixes `cca81f6bc168`, `aaacc0d7e28c`). The larger extension includes new
+application services across seven contexts.
+
+Same Linux x86-64 KVM guest, kernel 6.12.113, logical CPU 14, CPython 3.13.5,
+PyTorch 2.16.0+cpu, GCC 14.2 Release, `-O3 -DNDEBUG`. Builds and test runs
+paused. Sixteen alternating pairs, 80 ms warm CPU-time target per sample.
+All **368 pairs** agreed on the [compared outputs](#domain-workloads).
+“Faster pairs” counts rounds in which the refactor took less wall time.
+The last column is the median of paired reference/candidate time ratios,
+where values above one favor the refactor. These are measurements of one
+integrated build; earlier development runs are excluded. The subsequent
+[PTX round-trip corrections](specialization.md#following-generated-code-back-into-the-evidence-context)
+and small-product launch cap are outside this timed snapshot.
+
+| Case | Faster pairs | Reference (ms) | Refactor (ms) | Paired speed ratio |
+|---|---:|---:|---:|---:|
+| `import` | 9/16 | 32.076 [27.885, 40.372] | 32.606 [30.699, 38.853] | 1.02× |
+| `target` | 13/16 | 144.758 [135.988, 166.372] | 132.096 [122.478, 137.444] | 1.13× |
+| `check_cli` | 9/16 | 206.441 [195.495, 226.406] | 211.300 [196.719, 232.499] | 1.00× |
+| `fit_cli` | 12/16 | 224.905 [214.012, 241.966] | 202.188 [198.622, 214.913] | 1.10× |
+| `quantization` | 16/16 | 0.345 [0.304, 0.369] | 0.224 [0.193, 0.237] | 1.54× |
+| `serving` | 16/16 | 0.744 [0.711, 0.782] | 0.384 [0.322, 0.425] | 2.05× |
+| `cluster` | 16/16 | 13.480 [12.016, 14.119] | 2.321 [2.174, 2.425] | 5.68× |
+| `gemm` | 12/16 | 1.366 [1.279, 1.461] | 1.205 [1.095, 1.282] | 1.15× |
+| `gemm_cached` | 6/16 | 0.074 [0.066, 0.097] | 0.083 [0.073, 0.091] | 0.91× |
+| `program` | 14/16 | 27.475 [25.889, 34.962] | 22.849 [20.369, 27.533] | 1.27× |
+| `program_override` | 15/16 | 1.970 [1.830, 2.091] | 1.442 [1.339, 1.683] | 1.33× |
+| `program_offload` | 16/16 | 2.653 [2.582, 2.858] | 2.116 [1.915, 2.332] | 1.20× |
+| `bounds` | 5/16 | 9.345 [8.919, 10.178] | 9.689 [9.165, 10.209] | 0.96× |
+| `prepare_sweep` | 10/16 | 0.952 [0.893, 1.088] | 0.881 [0.854, 0.948] | 1.03× |
+| `sweep` | 10/16 | 0.502 [0.470, 0.543] | 0.479 [0.409, 0.516] | 1.11× |
+| `discovery` | 16/16 | 15.105 [14.333, 16.445] | 3.137 [2.892, 3.441] | 4.94× |
+| `attention` | 16/16 | 6.058 [5.884, 6.298] | 1.974 [1.845, 2.070] | 3.01× |
+| `moe` | 16/16 | 127.773 [120.951, 138.286] | 4.352 [4.184, 4.837] | 28.83× |
+| `replay` | 9/16 | 41.979 [39.709, 43.913] | 41.803 [38.687, 48.907] | 1.02× |
+| `trace` | 9/16 | 41.170 [37.748, 42.259] | 36.981 [34.946, 40.891] | 1.11× |
+| `fx` | 8/16 | 295.077 [286.824, 337.184] | 321.026 [294.142, 325.754] | 1.01× |
+| `blueprint` | 11/16 | 187.835 [178.192, 191.003] | 181.439 [172.851, 185.401] | 1.04× |
+| `optimize` | 10/16 | 446.218 [435.611, 465.026] | 445.284 [426.595, 460.185] | 1.02× |
+
+- **Search.** Serving, quantization, cluster, discovery, attention and MoE
+  were faster in all 16 pairs each. The MoE result includes [reuse of
+  routing weights](../proofline/scheduling/expert_routing.py). Profiling
+  identified repeated high-precision Zipf log/exp calls as the dominant
+  cost. Token counts change each round, but expert count, skew and precision
+  stay fixed. Changing these parameters incurs a fresh weight calculation.
+- **Program solving.** The [evaluator](../cpp/src/performance/program.cpp)
+  advances Cartesian coordinates like an odometer. If only the last axis
+  changes, all preceding inputs stay in place. Each linked expression
+  records the last input it can read across **all branches**. The solver
+  reuses `let` results computed exclusively from that unchanged prefix.
+  Definitions reading earlier definitions still run in order. A context
+  change or a jump to a nonconsecutive winning row recomputes the frame.
+  The benefit depends on shared work between points. The full split-K
+  scan still found 32,608 feasible points and 18 tied winners. The two
+  override cases also check the entire result, including diagnostic rows.
+- **Startup.** Preset devices resolve before loading the bundled-file reader.
+  The host imports logging for PyTorch capture and the routing adapter for
+  expert-offload assessment only on those paths. Device lookup and the fit
+  command benefited more than the root import and the LLM check.
+- **Repeated queries.** Searching a new GEMM shape was faster in 12 pairs,
+  but returning an independent report for a cached shape cost about 9 µs
+  more at the median. Twenty-four separate bound queries took about 0.34 ms
+  longer. Reusing the prepared graph reduced that workload to 0.48 ms
+  on the refactored build. Both releases support this batching interface.
+- **Full models.** FX still runs shape propagation and CPU parity across eight
+  MLP blocks (40 operations, 24 emitted kernels). Each revision won eight
+  pairs. Its 1.01× paired ratio and the differently ordered medians illustrate
+  why pairing matters. Blueprint retained 33 forward and 65 backward groups;
+  the optimizer retained three plans on the effort–latency frontier.
+  Framework dispatch remains a substantial part of these workflows.
+  Overlapping quartiles and near-unity ratios warrant care when drawing
+  conclusions about small differences.
+
+## First native engine vs. pre-native engine, 2026-12-22
 
 Reference: [29fd769](https://github.com/kongtou20070406/proofline/commit/29fd769f252712fedc06b84fee35fc59b2bdc60d).
-Candidate: this native engine, with the Release extension beside the Python source.
+Candidate: the first native engine at `6b2409a`, with the Release extension beside the Python source.
 Both ran in the same Linux x86-64 KVM guest (16 virtual CPUs, QEMU Virtual CPU
 2.5+, kernel 6.12.113), pinned to logical CPU 14, with CPython 3.13.5 and
 PyTorch 2.16.0+cpu. The C++ build used GCC 14.2, CMake 3.31.6, pybind11 3.1.0,
@@ -56,6 +136,49 @@ median of matched pairs; higher is better.
   workload mix, not guaranteed speed ratios on other systems. The two
   revisions share a Python version identifier; use the reference commit and
   the driver's recorded native-module and worker metadata to distinguish them.
+
+## Domain workloads
+
+The domain refactor compares **two native builds**. The original cases stay
+the default for older baselines. To exercise the added workflows explicitly,
+use identical release flags and one Python environment for both trees:
+
+```bash
+python benchmarks/compare.py .temp/reference .temp/candidate \
+  --cases import target check_cli fit_cli quantization serving cluster gemm gemm_cached \
+  program program_override program_offload bounds prepare_sweep sweep discovery \
+  attention moe replay trace fx blueprint optimize \
+  --cpu 14 --rounds 16 --target-ms 80 --output .temp/domains.json
+```
+
+Choose an available CPU on Linux or omit `--cpu`. For the new comparison, build
+and unpack a wheel for **each** tree, including the reference at `6b2409a`.
+The JSON records native module sizes and SHA-256 digests, useful when both
+wheels have the same version. Cases use shared shapes and options; every
+warm worker gets the same example definitions and each measured pair must
+agree on the specified results.
+
+| Additional case | Workload and witness |
+|---|---|
+| `target` | Fresh process resolving the bundled H100 FP16 rate. This includes loading the native extension, unlike the root `import` case. |
+| `program_override` | Narrow only M and N tiles in the linked split-K program to 32, 64, 96, 128. Compare the full frontier report including all 16 ties over 2,048 candidates. |
+| `program_offload` | Repeat the [offload study](../examples/offload.toml) with tokens 2¹…2¹², hidden sizes 512, 1,024 and 4,096, and residency 0…1 in sixteenths. Compare the full report including 24 winners across four device/precision contexts and three objectives. |
+| `fx` | Trace eight residual MLP blocks on a CPU FP32 4 × 64 × 256 example, hidden 1,024; emit and parse fused Triton code for H100 and replay each group in FP32. Compare ordered FX membership, traffic, shapes and parity. Seed 7. |
+| `blueprint` | Capture four H100 BF16 Transformer blocks (1 × 256 × 512) with backward planning and a 192-register budget. Compare both ordered partitions, tile choices, feasibility, saved activations and the full training-step summary. |
+| `optimize` | Optimize the same stack for inference at warp depth, top three schedules and the same register budget. Compare whole-plan eligibility, unrounded latency and traffic, frontier, assignments and winning GEMM tiles. |
+| `discovery` | Analyze five H100 e-graphs: MLA decode and output, LoRA, normalization followed by a linear layer, and a Kronecker layer. Compare original and selected expressions and costs; numerical replay is outside this search. |
+| `attention` | Search H100 BF16 paged GQA decoding: batch 32, 64 query and 8 KV heads of width 128, page size 16; KV length starts at 8,192 in warm-up and grows by 31 per round. |
+| `moe` | H100 BF16 grouped GEMM search across 256 experts, top 8, hidden 7,168, FFN 2,048, Zipf skew 1.5. Token count starts at 4,096 and grows by 37 per round. Both schedule cases compare the selected schedule and candidate counts; MoE also checks routing statistics. |
+| `replay` | Read a synthetic Chrome JSON trace from disk: 32 step windows, 8,192 kernel events, 1,024 overlapping device copies on a second stream. Compare all attributed timings, busy/idle and top kernels. Fixture generation is untimed. |
+
+An implementation detail matters for command startup: the extension registers
+its submodules at import, then binds each type family on first use. The
+[registry generator](../tools/native_registry.py) obtains the prerequisites
+of each family from its type declarations during the Python build. For example,
+asking for the H100 profile also activates hardware rate types. This keeps
+unrelated compiler classes out of a simple device query. The [fresh-process
+journey](../tests/journeys/test_binding_startup.py) checks imports, pickle
+resolution, help and concurrent introspection.
 
 ## Reproduce a comparison
 
@@ -106,8 +229,9 @@ phases. All use the *same* H100-traced graph and tiling assumptions; this measur
 sensitivity to device rates. In a release without `compile_dag`, all three graph
 workloads use the separate-call implementation.
 
-The `program` row compares an interpreter to handwritten arithmetic, not to the
-legacy GEMM scheduler. The fixture varies both output tile dimensions, K tile
+The `program` row compares two linked interpreters in the domain run and uses
+handwritten arithmetic for the pre-native reference. The fixture varies
+both output tile dimensions, K tile
 size, and split factor. It rejects double buffers over the per-SM budget. It
 charges a whole number of SM waves and K slices for compute, tile rereads for
 input traffic, and a dependent FP32 partial-result merge for split factors

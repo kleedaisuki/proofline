@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 import itertools
 import json
 import math
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -137,17 +139,253 @@ def search_result(response: Report) -> Report:
     return result
 
 
+def fx_result(row: Report) -> Report:
+    if not row["combined_ast_valid"] or not row["cpu_semantic_parity"]["verified"]:
+        raise RuntimeError(f"Unverified FX lowering: {row['cpu_semantic_parity']}")
+    return {
+        "summary": row["summary"],
+        "parity": row["cpu_semantic_parity"],
+        "groups": [
+            select(k, "pattern", "fx_nodes", "output_shape", "hbm_fused_bytes")
+            for k in row["kernels"]
+        ],
+    }
+
+
+def blueprint_result(row: Report) -> Report:
+    if row["status"] != "ok" or row["trace_error"]:
+        raise RuntimeError(f"Incomplete blueprint: {row['trace_error']}")
+    result: Report = select(
+        row, "n_ops_unfused", "n_kernels_fused", "training_step_summary"
+    )
+    for phase in ("kernels", "backward_kernels"):
+        result[phase] = [
+            select(k, "kernel_id", "backend", "op_ids", "tile_config", "infeasible")
+            for k in row[phase]
+        ]
+    result["storage"] = [
+        select(a, "tensor_id", "decision") for a in row["saved_activations"]
+    ]
+    return result
+
+
+def optimization_result(row: Report) -> Report:
+    result: Report = select(
+        row, "canonical_stats", "pareto_frontier", "schedule_assignments"
+    )
+    result["plans"] = [
+        select(
+            plan,
+            "plan_id",
+            "feasible",
+            "activation_budget_status",
+            "certified_feasible",
+            "est_latency_us_raw",
+            "est_hbm_mb_raw",
+        )
+        for plan in row["counterfactual_plans"]
+    ]
+    result["schedules"] = [schedule_result(k) for k in row["kernel_schedules"]]
+    return result
+
+
+def replay_case() -> Case:
+    """Nested kernel/transfer overlap with a host gap between iterations."""
+    from proofline import attribute_from_profiler_trace
+
+    # Synthetic event fixture; disk I/O, JSON decoding and reporting are timed,
+    # creation of the file and generation of timestamps are not.
+    events: list[Report] = []
+    step: int
+    i: int
+    for step in range(32):
+        origin: int = step * 4000
+        events.append(
+            {
+                "ph": "X",
+                "cat": "cpu_op",
+                "name": f"ProfilerStep#{step}",
+                "ts": origin,
+                "dur": 3900,
+            }
+        )
+        for i in range(256):
+            start: int = origin + 14 * i + 25
+            events.append(
+                {
+                    "ph": "X",
+                    "cat": "kernel",
+                    "name": f"op_{i % 37}",
+                    "ts": start,
+                    "dur": 8 + i % 11,
+                    "args": {"stream": 7},
+                }
+            )
+            if i % 8 == 0:
+                events.append(
+                    {
+                        "ph": "X",
+                        "cat": "gpu_memcpy",
+                        "name": "Memcpy DtoD",
+                        "ts": start + 9,
+                        "dur": 23,
+                        "args": {"stream": 11, "bytes": 65536},
+                    }
+                )
+    # Direct use by a profiler should be as isolated as the benchmark runner.
+    directory: Path = Path(__file__).resolve().parents[1] / ".temp" / "tmp_perf"
+    directory.mkdir(exist_ok=True, parents=True)
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=directory, suffix=".json", delete=False
+    ) as fixture:
+        path: Path = Path(fixture.name)
+        atexit.register(path.unlink, missing_ok=True)
+        json.dump({"traceEvents": events}, fixture)
+    return Case(
+        lambda _: attribute_from_profiler_trace(path),
+        lambda report: {k: v for k, v in report.items() if k != "trace_path"},
+    )
+
+
+def domain_cases(wanted: set[str]) -> dict[str, Case]:
+    """Public workflows crossing the new application and context boundaries."""
+    import proofline as pl
+
+    suite: dict[str, Case] = {}
+    if "program_offload" in wanted:
+        path: Path = Path(__file__).resolve().parents[1] / "examples" / "offload.toml"
+        offload: pl.CompiledProgram = pl.compile_program(path)
+        grid: Report = {
+            "tokens": [2**i for i in range(1, 13)],
+            "hidden": [512, 1024, 4096],
+            "resident": [i / 16 for i in range(17)],
+        }
+        suite["program_offload"] = Case(
+            lambda _: offload.solve(grid, frontier_only=True), lambda result: result
+        )
+    if "attention" in wanted:
+        suite["attention"] = Case(
+            lambda i: pl.solve_attention_schedule(
+                device="h100",
+                dtype="bf16",
+                num_q_heads=64,
+                num_kv_heads=8,
+                q_len=1,
+                kv_len=8192 + i * 31,
+                paged_kv_block_size=16,
+                head_dim=128,
+                batch=32,
+            ),
+            lambda row: select(
+                row, "problem", "best_schedule", "n_candidates_evaluated", "n_feasible"
+            ),
+        )
+    if "moe" in wanted:
+        suite["moe"] = Case(
+            lambda i: pl.solve_moe_grouped_gemm_schedule(
+                device="h100",
+                dtype="bf16",
+                num_experts=256,
+                total_tokens=4096 + i * 37,
+                top_k_experts=8,
+                hidden_dim=7168,
+                ffn_dim=2048,
+                skew_factor=1.5,
+            ),
+            lambda row: select(
+                row,
+                "problem",
+                "best_schedule",
+                "n_candidates_evaluated",
+                "n_feasible",
+                "routing_stats",
+            ),
+        )
+    if "discovery" in wanted:
+        presets: tuple[str, ...] = (
+            "mla_decode",
+            "mla_output",
+            "lora_linear",
+            "norm_linear_chain",
+            "kronecker_layer",
+        )
+        suite["discovery"] = Case(
+            lambda _: [
+                pl.discover_egraph_rewrites(name, "h100", verify_numeric=False)
+                for name in presets
+            ],
+            lambda rows: [
+                select(row, "preset", "baseline", "discovered", "rewrite_improved")
+                for row in rows
+            ],
+        )
+    if "replay" in wanted:
+        suite["replay"] = replay_case()
+    if wanted & {"fx", "blueprint", "optimize"}:
+        import torch
+        from torch import nn
+
+        from examples.quickstart_models import ResidualMLPBlock, TransformerBlock
+
+        if "fx" in wanted:
+            torch.manual_seed(7)
+            x: torch.Tensor = torch.randn(4, 64, 256)
+            mlp: nn.Module = nn.Sequential(
+                *(ResidualMLPBlock(256, 1024) for _ in range(8))
+            ).eval()
+            suite["fx"] = Case(
+                lambda _: pl.lower_fx_module_to_triton(mlp, x, "h100", dtype="fp32"),
+                fx_result,
+            )
+        if wanted & {"blueprint", "optimize"}:
+            with torch.device("meta"):
+                stack: nn.Module = nn.Sequential(
+                    *(TransformerBlock() for _ in range(4))
+                )
+            suite["blueprint"] = Case(
+                lambda _: pl.plan_fusion_blueprint(
+                    stack,
+                    (1, 256, 512),
+                    "h100",
+                    dtype="bf16",
+                    eval_mode=False,
+                    include_backward=True,
+                    max_regs_per_thread=192,
+                ),
+                blueprint_result,
+            )
+            suite["optimize"] = Case(
+                lambda _: pl.optimize_module(
+                    stack,
+                    (1, 256, 512),
+                    "h100",
+                    dtype="bf16",
+                    depth="warp",
+                    top_k=3,
+                    max_regs_per_thread=192,
+                ),
+                optimization_result,
+            )
+    return suite
+
+
 def cases(wanted: set[str]) -> dict[str, Case]:
     import proofline as pl
 
     suite: dict[str, Case] = {}
-    if "program" in wanted:
+    if wanted & {"program", "program_override"}:
         path: Path = Path(__file__).with_name("split_k.json")
         spec: Report = json.loads(path.read_text(encoding="utf-8"))["program"]
-        if hasattr(pl, "compile_program"):
+        if "program_override" in wanted or hasattr(pl, "compile_program"):
             compiled: pl.CompiledProgram = pl.compile_program(spec)
             suite["program"] = Case(
                 lambda _: compiled.solve(frontier_only=True), search_result
+            )
+            # Retain K and split-factor grids; narrow only the M and N tiles.
+            override: Report = {"bm": [32, 64, 96, 128], "bn": [32, 64, 96, 128]}
+            suite["program_override"] = Case(
+                lambda _: compiled.solve(override, frontier_only=True),
+                lambda result: result,
             )
         else:
             gpu: pl.GPU = pl.GPU_PRESETS[spec["device"]]
@@ -261,6 +499,7 @@ def cases(wanted: set[str]) -> dict[str, Case]:
                 )
             else:
                 suite["sweep"] = suite["prepare_sweep"] = suite["bounds"]
+    suite.update(domain_cases(wanted))
     return suite
 
 

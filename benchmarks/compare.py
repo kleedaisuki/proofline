@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -23,6 +24,10 @@ from workloads import Report, select, serving_result
 HERE: Path = Path(__file__).resolve().parent
 STARTUP: dict[str, list[str]] = {
     "import": ["-c", "import proofline"],
+    "target": [
+        "-c",
+        "from proofline import GPU_PRESETS; print(GPU_PRESETS['h100'].peak_flops('fp16'))",
+    ],
     "check_cli": ["-m", "proofline.cli", "check", "llama3-8b", "--json"],
     "fit_cli": [
         "-m",
@@ -41,6 +46,8 @@ STARTUP: dict[str, list[str]] = {
 def startup_result(case: str, raw: bytes) -> Report | None:
     if case == "import":
         return None
+    if case == "target":
+        return {"peak_flops": float(raw)}
     result: Report = json.loads(raw)
     if case == "fit_cli":
         return serving_result(result)
@@ -63,7 +70,9 @@ def startup_result(case: str, raw: bytes) -> Report | None:
 
 
 CASES: tuple[str, ...] = (
-    *STARTUP,
+    "import",
+    "check_cli",
+    "fit_cli",
     "quantization",
     "serving",
     "gemm",
@@ -75,6 +84,23 @@ CASES: tuple[str, ...] = (
     "prepare_sweep",
     "sweep",
 )
+
+
+# Keep the original suite usable for the pre-native historical reference.
+DOMAIN_CASES: tuple[str, ...] = (
+    "target",
+    "program_override",
+    "program_offload",
+    "fx",
+    "blueprint",
+    "optimize",
+    "discovery",
+    "attention",
+    "moe",
+    "replay",
+)
+# These solvers cache previous shapes. Each round measures a distinct problem.
+DISTINCT_SHAPES: frozenset[str] = frozenset({"gemm", "attention", "moe"})
 
 
 def environment(tree: Path, cache: Path) -> dict[str, str]:
@@ -94,6 +120,21 @@ def environment(tree: Path, cache: Path) -> dict[str, str]:
         OPENBLAS_NUM_THREADS="1",
     )
     return env
+
+
+def native_build(tree: Path) -> Report | None:
+    """Identify distinct native binaries even if their package versions match."""
+    from importlib.machinery import EXTENSION_SUFFIXES
+
+    for suffix in EXTENSION_SUFFIXES:
+        library: Path = tree / "proofline" / f"_native{suffix}"
+        if library.is_file():
+            return {
+                "file": library.name,
+                "bytes": library.stat().st_size,
+                "sha256": hashlib.sha256(library.read_bytes()).hexdigest(),
+            }
+    return None
 
 
 class Runner:
@@ -182,13 +223,13 @@ def describe(values: list[float]) -> str:
 
 def compare(name: str, runners: list[Runner], rounds: int, target_ms: float) -> Report:
     # First call fills caches. A second pilot sets enough iterations to avoid
-    # short timer windows; shape-changing GEMMs and process starts run once.
+    # short timer windows; shape-changing searches and process starts run once.
     counts: list[int] = []
     runner: Runner
     for runner in runners:
         runner.run(name, 0, 1)
         loops: int = 1
-        if name not in STARTUP and name != "gemm":
+        if name not in STARTUP and name not in DISTINCT_SHAPES:
             pilot: Report = runner.run(name, 0, 1)
             loops = max(1, round(target_ms * 1e3 / pilot["cpu_us"]))
         counts.append(loops)
@@ -202,7 +243,7 @@ def compare(name: str, runners: list[Runner], rounds: int, target_ms: float) -> 
         expected: Any = samples[0][-1]["witness"]
         for series in samples:
             check(expected, series[-1].pop("witness"), f"{name}[{i}]")
-        if name == "gemm" or not witnesses:
+        if name in DISTINCT_SHAPES or not witnesses:
             witnesses.append(expected)
         else:
             check(witnesses[0], expected, f"{name}[{i}]")
@@ -224,7 +265,9 @@ def main() -> None:
     parser.add_argument(
         "candidate", type=Path, nargs="?", help="candidate package parent"
     )
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument(
+        "--cases", nargs="+", choices=(*CASES, *DOMAIN_CASES), default=list(CASES)
+    )
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument(
         "--target-ms", type=float, default=40, help="warm sample calibration target"
@@ -244,6 +287,9 @@ def main() -> None:
         "system": platform.platform(),
         "trees": [str(t) for t in trees],
         "cpu": args.cpu,
+        "rounds": args.rounds,
+        "target_ms": args.target_ms,
+        "native_builds": [native_build(t) for t in trees],
         "results": {},
     }
     print(
