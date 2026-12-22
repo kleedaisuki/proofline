@@ -78,8 +78,13 @@ def main() -> None:
     # used by wheel builders. The emitters package their runtime as source.
     study: proofline.Engine = proofline.Engine("h100", "fp32")
     revision: str = study.native.target.revision()
-    assert revision == profile.builtin_target("h100").revision()
     assert set(profile.builtin_targets()) == set(GPU_PRESETS)
+    # A compiler can preserve the catalog's keys and lengths while corrupting
+    # its field values. Compare each compiled record with the installed JSON.
+    for key, gpu in GPU_PRESETS.items():
+        compiled: str = profile.builtin_target(key).revision()
+        assert compiled == gpu.resource_profile().revision(), key
+    assert revision == profile.builtin_target("h100").revision()
     kernel: emission.KernelProgram = emission.KernelProgram(
         "pointwise", 1, [("relu", [0], None), ("mul", [0, 1], None)]
     )

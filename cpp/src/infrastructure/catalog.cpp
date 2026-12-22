@@ -2,14 +2,16 @@
 #include <proofline/resources/catalog.hpp>
 
 #include <algorithm>
-#include <initializer_list>
 #include <iterator>
 #include <mutex>
+#include <span>
 #include <stdexcept>
+#include <utility>
 
 namespace proofline::resources {
 namespace {
-using Fields = std::initializer_list<std::pair<std::string_view, double>>;
+using Field = std::pair<std::string_view, double>;
+using Fields = std::span<const Field>;
 
 struct Preset {
     std::string_view key;
