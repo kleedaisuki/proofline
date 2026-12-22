@@ -4,6 +4,8 @@ from . import analysis as analysis
 from . import attention_backward as attention_backward
 from . import attention_forward as attention_forward
 from . import attention_search as attention_search
+from . import attribution as attribution
+from . import autoloop as autoloop
 from . import bank_repair as bank_repair
 from . import boundaries as boundaries
 from . import calibration as calibration
@@ -15,6 +17,7 @@ from . import comparison as comparison
 from . import compiler as compiler
 from . import dependencies as dependencies
 from . import deployment as deployment
+from . import diagnosis as diagnosis
 from . import discovery as discovery
 from . import dispatch as dispatch
 from . import distributed as distributed
@@ -39,6 +42,7 @@ from . import monoids as monoids
 from . import nongemm as nongemm
 from . import occupancy as occupancy
 from . import operators as operators
+from . import paired as paired
 from . import parallel as parallel
 from . import pareto as pareto
 from . import parity as parity
@@ -49,12 +53,20 @@ from . import precision as precision
 from . import profile as profile
 from . import program as program
 from . import ptx as ptx
+from . import ptx_issuers as ptx_issuers
+from . import ptx_memory as ptx_memory
+from . import ptx_program as ptx_program
+from . import ptx_registers as ptx_registers
+from . import ptx_sync as ptx_sync
+from . import ptx_transactions as ptx_transactions
 from . import recipes as recipes
 from . import reduction_search as reduction_search
 from . import refinement as refinement
 from . import region as region
+from . import residual as residual
 from . import resource_study as resource_study
 from . import resource_wall as resource_wall
+from . import roundoff as roundoff
 from . import routing as routing
 from . import saturation as saturation
 from . import schedule as schedule
