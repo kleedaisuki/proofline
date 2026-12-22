@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from typing import Any, TypeGuard
 
+from proofline._native import paired
 from proofline.experiments.measurement.contracts import (
     MIN_INFERENCE_BLOCKS,
     MIN_INFERENCE_ITERS,
 )
 from proofline.experiments.measurement.statistics import (
-    _paired_bootstrap_stats_with_exact,
+    PairedStatistics,
     _summarize_samples,
+    infer_pairs,
 )
 
 from .records import (
@@ -121,7 +123,7 @@ def inference(
         return False, "UNMEASURED", f"unexpected_bootstrap_resamples({boot_res}_vs_{exp_res_req})"
 
     try:
-        exp_pc, exp_reg_frac, exp_reg_ci_frac = _paired_bootstrap_stats_with_exact(
+        stats: PairedStatistics = infer_pairs(
             raw_b,
             raw_c,
             n_resamples=exp_res_req,
@@ -129,8 +131,10 @@ def inference(
         )
     except ArithmeticError:
         return False, "UNMEASURED", "raw_samples_paired_bootstrap_arithmetic_error"
-    if exp_pc.get("timing_valid") is not True:
-        return False, "UNMEASURED", str(exp_pc.get("reason") or "recomputed_paired_stats_invalid")
+    regression: paired.Regression | None = stats.regression
+    if regression is None:
+        return False, "UNMEASURED", stats.reason or "recomputed_paired_stats_invalid"
+    exp_pc: Record = stats.report()
 
     # Cross-check ALL point estimates & display fields against recomputed paired stats (require strictly positive raw speedup!)
     sp_raw_v = _finite_pos_num(pc.get("speedup_median_x_raw"))
@@ -149,9 +153,6 @@ def inference(
     if not _close(pc.get("delta_median_us"), float(exp_pc["delta_median_us"]), 1.5e-3, 1e-5):
         return False, "UNMEASURED", "delta_median_us_inconsistent_with_raw_samples"
 
-    sp_ci_raw: list[float] | None = None
-    reg_ci_raw: list[float] | None = None
-    sign_p_val: float | None = None
     s_pos: object = pc.get("block_sign_pos")
     s_neg: object = pc.get("block_sign_neg")
     s_tie: object = pc.get("block_sign_ties")
@@ -168,9 +169,8 @@ def inference(
             return False, "UNMEASURED", "block_sign_test_p_inconsistent_with_raw_samples"
         if pc["block_sign_test_significant"] is not bool(exp_pc["block_sign_test_significant"]):
             return False, "UNMEASURED", "contradictory_block_sign_test_significant"
-        sign_p_val = exp_sign_p
 
-        # Verify speedup CI (tight raw tolerance AND feed ONLY recomputed `exp_pc` CI into `_evaluate_bench_decision`.)
+        # Verify speedup CI (tight raw tolerance AND feed ONLY recomputed `exp_pc` CI into the native decision.)
         ci_raw = pc.get("speedup_ci95_x_raw")
         ci_disp = pc.get("speedup_ci95_x")
         exp_sp_ci_raw = exp_pc["speedup_ci95_x_raw"]
@@ -181,29 +181,19 @@ def inference(
         ci_hi = _finite_pos_num(ci_raw[1])
         ci_d_lo = _finite_nonneg_num(ci_disp[0])
         ci_d_hi = _finite_nonneg_num(ci_disp[1])
-        if (
-            ci_lo is None
-            or ci_hi is None
-            or ci_lo > ci_hi
-            or ci_d_lo is None
-            or ci_d_hi is None
-            or ci_d_lo > ci_d_hi
-        ):
+        if ci_lo is None or ci_hi is None or ci_lo > ci_hi or ci_d_lo is None or ci_d_hi is None or ci_d_lo > ci_d_hi:
             return False, "UNMEASURED", "invalid_speedup_ci95_bounds"
         if not (_close(ci_lo, exp_sp_ci_raw[0], 1e-12, 1e-12) and _close(ci_hi, exp_sp_ci_raw[1], 1e-12, 1e-12)):
             return False, "UNMEASURED", "speedup_ci95_raw_inconsistent_with_raw_samples"
         if not (_close(ci_d_lo, exp_sp_ci_disp[0], 2e-4, 1e-6) and _close(ci_d_hi, exp_sp_ci_disp[1], 2e-4, 1e-6)):
             return False, "UNMEASURED", "speedup_ci95_display_inconsistent_with_raw"
-        sp_ci_raw = [float(exp_sp_ci_raw[0]), float(exp_sp_ci_raw[1])]
 
-        # Verify regression CI (raw & display) and feed ONLY recomputed `exp_pc` CI into `_evaluate_bench_decision`!
+        # Verify regression CI (raw & display) and feed ONLY recomputed `exp_pc` CI into the native decision!
         rci_raw = pc.get("regression_ci95_pct_raw")
         rci_disp = pc.get("regression_ci95_pct")
         exp_r_raw = exp_pc["regression_ci95_pct_raw"]
         exp_r_disp = exp_pc["regression_ci95_pct"]
-        if not (
-            isinstance(rci_raw, list) and len(rci_raw) == 2 and isinstance(rci_disp, list) and len(rci_disp) == 2
-        ):
+        if not (isinstance(rci_raw, list) and len(rci_raw) == 2 and isinstance(rci_disp, list) and len(rci_disp) == 2):
             return False, "UNMEASURED", "missing_regression_ci95"
         rci_lo, rci_hi = _finite_num(rci_raw[0]), _finite_num(rci_raw[1])
         rci_d_lo, rci_d_hi = _finite_num(rci_disp[0]), _finite_num(rci_disp[1])
@@ -220,7 +210,6 @@ def inference(
             return False, "UNMEASURED", "regression_ci95_raw_inconsistent_with_raw_samples"
         if not (_close(rci_d_lo, exp_r_disp[0], 0.02, 1e-5) and _close(rci_d_hi, exp_r_disp[1], 0.02, 1e-5)):
             return False, "UNMEASURED", "regression_ci95_display_inconsistent_with_raw"
-        reg_ci_raw = [float(exp_r_raw[0]), float(exp_r_raw[1])]
 
         # Verify delta_mean_ci95_us & delta_median_ci95_us (BOTH raw AND display + ordering lo<=hi.)
         dm_ci_raw = pc.get("delta_mean_ci95_us_raw")
@@ -236,14 +225,7 @@ def inference(
             return False, "UNMEASURED", "missing_delta_mean_ci95"
         dm_lo, dm_hi = _finite_num(dm_ci_raw[0]), _finite_num(dm_ci_raw[1])
         dm_d_lo, dm_d_hi = _finite_num(dm_ci_disp[0]), _finite_num(dm_ci_disp[1])
-        if (
-            dm_lo is None
-            or dm_hi is None
-            or dm_lo > dm_hi
-            or dm_d_lo is None
-            or dm_d_hi is None
-            or dm_d_lo > dm_d_hi
-        ):
+        if dm_lo is None or dm_hi is None or dm_lo > dm_hi or dm_d_lo is None or dm_d_hi is None or dm_d_lo > dm_d_hi:
             return False, "UNMEASURED", "invalid_delta_mean_ci95_bounds"
         if not (_close(dm_lo, exp_dm_raw[0], 1e-9, 1e-9) and _close(dm_hi, exp_dm_raw[1], 1e-9, 1e-9)):
             return False, "UNMEASURED", "delta_mean_ci95_raw_inconsistent_with_raw_samples"
@@ -274,12 +256,10 @@ def inference(
             return False, "UNMEASURED", "invalid_delta_median_ci95_bounds"
         if not (_close(dmed_lo, exp_dmed_raw[0], 1e-9, 1e-9) and _close(dmed_hi, exp_dmed_raw[1], 1e-9, 1e-9)):
             return False, "UNMEASURED", "delta_median_ci95_raw_inconsistent_with_raw_samples"
-        if not (
-            _close(dmed_d_lo, exp_dmed_disp[0], 2e-3, 1e-5) and _close(dmed_d_hi, exp_dmed_disp[1], 2e-3, 1e-5)
-        ):
+        if not (_close(dmed_d_lo, exp_dmed_disp[0], 2e-3, 1e-5) and _close(dmed_d_hi, exp_dmed_disp[1], 2e-3, 1e-5)):
             return False, "UNMEASURED", "delta_median_ci95_inconsistent_with_raw_samples"
 
-        if pc["conflicting_metrics"] is not bool(exp_pc["conflicting_metrics"]):
+        if pc["conflicting_metrics"] is not exp_pc["conflicting_metrics"]:
             return (
                 False,
                 "UNMEASURED",
@@ -303,6 +283,4 @@ def inference(
         ):
             return False, "UNMEASURED", "ci_or_inference_must_be_withheld_for_insufficient_or_odd_samples"
 
-    reg_raw = float(exp_pc["regression_pct_raw"])
-
-    return Inference(reg_raw, sp_ci_raw, reg_ci_raw, sign_p_val, s_pos, s_neg, exp_reg_frac, exp_reg_ci_frac)
+    return Inference(regression, stats.confidence)

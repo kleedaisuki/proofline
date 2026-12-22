@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 
 from proofline._compat import publish_records
+from proofline._native import autoloop as loop
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
 from proofline.compiler.optimizer import optimize_module
 from proofline.evidence.hw_evidence import reconcile_hardware_evidence
@@ -55,6 +56,7 @@ from proofline.experiments.optimization.memory import (
     _extract_primary_est_us as _extract_primary_est_us,
 )
 from proofline.experiments.optimization.policy import option
+from proofline.experiments.optimization.projection import project_winner, read_incumbent
 from proofline.experiments.optimization.ranking import rank_candidates
 from proofline.experiments.optimization.residuals import (
     OnlineResidualCalibrator as OnlineResidualCalibrator,
@@ -619,16 +621,25 @@ class OptimizationSession(SessionStore):
         parity_checked = bool(parity.get("checked") is True)
         parity_passed: bool | None = bool(parity.get("passed") is True) if parity_checked else None
 
-        cal = self._calibrator()
-        if (
-            bench_rep.get("ok") is True
-            and base_med_us is not None
-            and self.state["baseline"].get("measured_median_us") is None
-            and timing_valid
-            and val_ok
-            and parity_checked
-            and parity_passed is True
-        ):
+        incumbent, best_ci = read_incumbent(self.state)
+        numeric_ci: tuple[float, float] | None = (
+            (float(sp_ci[0]), float(sp_ci[1]))
+            if sp_ci and len(sp_ci) == 2 and isinstance(sp_ci[0], (int, float)) and isinstance(sp_ci[1], (int, float))
+            else None
+        )
+        pair: loop.Measurement = loop.Measurement(
+            bench_rep.get("ok") is True and val_ok and timing_valid,
+            bool(require_workload_binding), parity_passed, stat_dist,
+            base_med_us, cand_med_us, sp_med, numeric_ci,
+        )
+        decision: loop.Judgment = loop.adjudicate(incumbent, pair)
+        eff_sp_med: float | None = decision.speedup
+        eff_sp_ci_raw: tuple[float, float] | None = decision.interval
+        eff_sp_ci: list[object] | None = (
+            [round(v, 4) for v in eff_sp_ci_raw] if eff_sp_ci_raw is not None else sp_ci
+        )
+        cal: OnlineResidualCalibrator = self._calibrator()
+        if decision.pin_baseline and base_med_us is not None:
             self.state["baseline"]["measured_median_us"] = round(base_med_us, 4)
             self.state["baseline"]["measured_median_us_raw"] = float(base_med_us)
             base_est_us = _opt_finite_nonneg(self.state["baseline"].get("est_latency_us"))
@@ -640,34 +651,13 @@ class OptimizationSession(SessionStore):
                     bound=str(self.state["baseline"].get("bound") or "unknown"),
                 )
 
-        base_ref_med_us = _opt_finite_nonneg(
-            self.state["baseline"].get("measured_median_us_raw", self.state["baseline"].get("measured_median_us"))
-        )
-        # Conservative downward-only cap (<= 1.0): eff_sp_med == min(paired_speedup, base_ref / cand_med), NEVER inflating paired speedup
-        drift_scale = (
-            min(1.0, base_ref_med_us / base_med_us)
-            if (base_ref_med_us is not None and base_med_us is not None and base_med_us > 0.0)
-            else 1.0
-        )
-        eff_sp_med = (sp_med * drift_scale) if sp_med is not None else None
-        eff_sp_ci = (
-            [round(float(sp_ci[0]) * drift_scale, 4), round(float(sp_ci[1]) * drift_scale, 4)]
-            if (sp_ci and len(sp_ci) == 2 and isinstance(sp_ci[0], (int, float)) and isinstance(sp_ci[1], (int, float)))
-            else sp_ci
-        )
-        eff_sp_ci_raw = (
-            [float(sp_ci[0]) * drift_scale, float(sp_ci[1]) * drift_scale]
-            if (sp_ci and len(sp_ci) == 2 and isinstance(sp_ci[0], (int, float)) and isinstance(sp_ci[1], (int, float)))
-            else None
-        )
-
-        if not bench_rep.get("ok") or not val_ok or not timing_valid:
+        if decision.verdict == loop.Verdict.INVALID:
             status = "INVALID_MEASUREMENT"
             detail = f"Benchmark invalid or unverified (ok={bench_rep.get('ok')}, valid={val_ok}, reason={val_reason}, timing_valid={timing_valid})"
-        elif require_workload_binding and not parity_checked:
+        elif decision.verdict == loop.Verdict.MISSING_PARITY:
             status = "INVALID_MEASUREMENT"
             detail = "External benchmark ingestion requires parity.checked=True"
-        elif parity_checked and not parity_passed:
+        elif decision.verdict == loop.Verdict.PARITY_FAILURE:
             status = "REJECTED_PARITY_FAILED"
             detail = f"Candidate failed numerical/side-effect parity ({parity.get('reason') or val_tier})"
             if pattern_sig:
@@ -681,7 +671,7 @@ class OptimizationSession(SessionStore):
                     match_by_id=bool(require_workload_binding and not norm_tags_bl),
                     dtype=str(cfg.get("dtype") or ""),
                 )
-        elif not parity_checked:
+        elif decision.verdict == loop.Verdict.UNCHECKED:
             status = "ACCEPTED_PARITY_UNCHECKED"
             detail = (
                 f"Measured {eff_sp_med:.3f}x vs baseline (95% CI={eff_sp_ci}) with parity check skipped; "
@@ -697,84 +687,14 @@ class OptimizationSession(SessionStore):
                     candidate_id=candidate_id,
                     bound=cand_bound,
                 )
-            best_rec = self.state["best_candidate"]
-            cur_best_sp = float(best_rec.get("speedup_vs_baseline_x_raw", best_rec.get("speedup_vs_baseline_x")) or 1.0)
-            best_ci = best_rec.get("speedup_ci95_x_raw", best_rec.get("speedup_ci95_x"))
-            best_ci_hi = (
-                float(best_ci[1])
-                if (isinstance(best_ci, list) and len(best_ci) == 2 and isinstance(best_ci[1], (int, float)))
-                else cur_best_sp
-            )
-            ci_lo = float(eff_sp_ci_raw[0]) if eff_sp_ci_raw is not None else None
-            best_med_us = _opt_finite_nonneg(best_rec.get("measured_median_us_raw", best_rec.get("measured_median_us")))
-            is_already_promoted = not bool(best_rec.get("is_baseline", best_rec.get("evidence_tier") == "BASELINE"))
-            ref_best_med_us = best_med_us if is_already_promoted else base_ref_med_us
-            norm_cand_med_us = (
-                cand_med_us * (base_ref_med_us / base_med_us)
-                if (cand_med_us is not None and base_ref_med_us is not None and base_med_us is not None and base_med_us > 0.0)
-                else cand_med_us
-            )
-            beats_abs_lat = bool(
-                cand_med_us is None
-                or ref_best_med_us is None
-                or (cand_med_us < ref_best_med_us and (norm_cand_med_us is None or norm_cand_med_us < ref_best_med_us))
-            )
-            if cur_best_sp > 1.0 or is_already_promoted:
-                beats_cur_best_stat = bool(ci_lo is not None and ci_lo > max(cur_best_sp, best_ci_hi))
-            else:
-                beats_cur_best_stat = bool((stat_dist and drift_scale >= 1.0 - 1e-12) or (ci_lo is not None and ci_lo > 1.0))
-            is_real_win = bool(eff_sp_med is not None and eff_sp_med > cur_best_sp and beats_cur_best_stat and beats_abs_lat)
-            if is_real_win and eff_sp_med is not None:
+            if decision.verdict == loop.Verdict.PROMOTE:
+                assert eff_sp_med is not None
                 status = "PROMOTED_NEW_BEST"
                 detail = f"New best candidate: {eff_sp_med:.3f}x vs baseline (95% CI={eff_sp_ci}, tier={val_tier})"
-                saved_an: dict[str, Any] | None = None
-                opt_bsum: Mapping[str, object] = as_mapping(as_mapping(cand_opt_plan).get("bounds_summary_us"))
-                if isinstance(cand_analysis, Mapping):
-                    saved_an = {
-                        "T_stage_fwd_us": _opt_finite_nonneg(cand_analysis.get("T_stage_fwd_us")),
-                        "T_stage_train_us": _opt_finite_nonneg(cand_analysis.get("T_stage_train_us")),
-                        "T_eager_us": _opt_finite_nonneg(cand_analysis.get("T_eager_us")),
-                        "T_eager_train_us": (
-                            _opt_finite_nonneg(cand_analysis.get("T_eager_train_us"))
-                            or _opt_finite_nonneg(opt_bsum.get("T_eager_train_us"))
-                        ),
-                        "T_abs_floor_fwd_us": (
-                            _opt_finite_nonneg(cand_analysis.get("T_abs_floor_fwd_us"))
-                            or _opt_finite_nonneg(opt_bsum.get("T_abs_floor_fwd_us"))
-                            or (_opt_finite_nonneg(opt_bsum.get("T_abs_floor_us")) if bool(cfg["eval_mode"]) else None)
-                            or (_opt_finite_nonneg(opt_bsum.get("abs_floor_us")) if bool(cfg["eval_mode"]) else None)
-                        ),
-                        "T_abs_floor_us": (
-                            _opt_finite_nonneg(cand_analysis.get("T_abs_floor_us"))
-                            or _opt_finite_nonneg(opt_bsum.get("T_abs_floor_us"))
-                        ),
-                        "bound": _normalize_bound_label(cand_analysis.get("binding") or cand_analysis.get("bound")),
-                    }
-                elif cand_est_us is not None and cand_est_us > 0.0:
-                    saved_an = {
-                        ("T_stage_fwd_us" if bool(cfg["eval_mode"]) else "T_stage_train_us"): cand_est_us,
-                        "T_abs_floor_fwd_us": (
-                            _opt_finite_nonneg(opt_bsum.get("T_abs_floor_fwd_us"))
-                            or (_opt_finite_nonneg(opt_bsum.get("T_abs_floor_us")) if bool(cfg["eval_mode"]) else None)
-                            or (_opt_finite_nonneg(opt_bsum.get("abs_floor_us")) if bool(cfg["eval_mode"]) else None)
-                        ),
-                        "T_abs_floor_us": _opt_finite_nonneg(opt_bsum.get("T_abs_floor_us")),
-                        "bound": cand_bound,
-                    }
-                saved_opt: dict[str, Any] | None = None
-                if isinstance(cand_opt_plan, Mapping):
-                    saved_opt = _sanitize_json(
-                        {
-                            "bounds_summary_us": dict(opt_bsum),
-                            "layout_analysis": cand_opt_plan.get("layout_analysis") or {},
-                            "counterfactual_plans": cand_opt_plan.get("counterfactual_plans") or [],
-                            "kernel_schedules": [
-                                {"target": ks.get("target"), "best_schedule": ks.get("best_schedule")}
-                                for ks in (cand_opt_plan.get("kernel_schedules") or [])
-                                if isinstance(ks, Mapping)
-                            ],
-                        }
-                    )
+                saved_an, saved_opt = project_winner(
+                    cand_analysis, cand_opt_plan, cand_est_us, cand_bound,
+                    eval_mode=bool(cfg["eval_mode"]),
+                )
                 self.state["best_candidate"] = {
                     "id": candidate_id,
                     "is_baseline": False,
@@ -792,7 +712,7 @@ class OptimizationSession(SessionStore):
                 status = "ACCEPTED_NO_SIGNIFICANT_GAIN"
                 detail = (
                     f"Measured {eff_sp_med:.3f}x vs session baseline (95% CI={eff_sp_ci}, distinguishable={stat_dist}) "
-                    f"did not significantly beat current best {cur_best_sp:.3f}x (CI95={best_ci})"
+                    f"did not significantly beat current best {incumbent.speedup:.3f}x (CI95={best_ci})"
                     if eff_sp_med is not None
                     else "No measurable speedup over current best"
                 )
@@ -832,14 +752,7 @@ class OptimizationSession(SessionStore):
                         ("T_stage_fwd_us" if bool(cfg["eval_mode"]) else "T_stage_train_us"): cand_est_us,
                         "bound": cand_bound,
                     }
-                meas_trusted_for_diag = bool(
-                    timing_valid
-                    and parity_checked
-                    and parity_passed
-                    and cand_med_us is not None
-                    and cand_med_us > 0.0
-                    and status not in ("REJECTED_PARITY_FAILED", "INVALID_MEASUREMENT", "ACCEPTED_PARITY_UNCHECKED")
-                )
+                meas_trusted_for_diag: bool = decision.trusted and cand_med_us is not None and cand_med_us > 0.0
                 cand_diag = diagnose_optimization_gap(
                     gpu=self._gpu(expected_device_override),
                     dtype=str(cfg["dtype"]),

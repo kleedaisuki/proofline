@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import pickle
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,32 @@ def test_fit_policy_is_pinned_across_session_reload() -> None:
         checkpoint: str = json.dumps(fit.to_dict(), allow_nan=False)
     assert OnlineResidualCalibrator(samples).predict_us(10.0) == 20.0
     assert OnlineResidualCalibrator.from_dict(json.loads(checkpoint)).predict_us(10.0) == 10.0
+
+
+def test_residual_checkpoint_retains_observations_and_rebuilds_derived_fit() -> None:
+    calibrator: OnlineResidualCalibrator = OnlineResidualCalibrator()
+    calibrator.add_sample(predicted_us=5.0, measured_us=10.0, candidate_id="a")
+    cold: bytes = pickle.dumps(calibrator)
+    assert pickle.loads(cold).predict_us(5.0) == 5.0
+    calibrator.add_sample(predicted_us=10.0, measured_us=20.0, candidate_id="b")
+    assert calibrator.predict_us(5.0) == 10.0
+    encoded: bytes = pickle.dumps(calibrator)
+    assert b"proofline._native" not in encoded
+    replay: OnlineResidualCalibrator = pickle.loads(encoded)
+    assert replay.to_dict() == calibrator.to_dict()
+
+    # Pre-policy workers used a portable dictionary cache. An old cached
+    # prediction is never authoritative for the snapshot being replayed.
+    legacy: OnlineResidualCalibrator = OnlineResidualCalibrator.__new__(
+        OnlineResidualCalibrator
+    )
+    legacy.__setstate__(
+        {
+            "_samples": replay.summary()["samples"],
+            "_cached_fit": {"mode": "identity"},
+        }
+    )
+    assert legacy.predict_us(5.0) == 10.0
 
 
 def test_deletion_fit_matches_refitting_each_fold() -> None:

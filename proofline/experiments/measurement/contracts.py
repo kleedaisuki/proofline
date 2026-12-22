@@ -8,12 +8,10 @@ from typing import Any
 
 import torch
 
-MIN_INFERENCE_BLOCKS = 6
+from proofline._native import paired
 
-
-MIN_INFERENCE_ITERS = (
-    MIN_INFERENCE_BLOCKS * 2
-)  # >= 6 balanced AB/BA blocks (exact two-sided sign test can achieve p = 2*(1/2)^6 = 0.03125 <= 0.05)
+MIN_INFERENCE_BLOCKS: int = paired.minimum_blocks
+MIN_INFERENCE_ITERS: int = paired.minimum_pairs
 
 
 _BENCH_SCHEMA_VERSION = "proofline.bench.v2"

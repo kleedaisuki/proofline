@@ -5,7 +5,6 @@ from __future__ import annotations
 import collections
 import dataclasses
 import enum
-import math
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -13,6 +12,7 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
+from proofline._native import diagnosis
 from proofline.experiments.errors.activation import (
     _cast_activation_tree_to,
     _tree_primary_dtype,
@@ -174,82 +174,13 @@ def _tree_all_fp32(val: Any) -> bool:
     return bool(seen_flt[0] and ok_w)
 
 
-def _score_intervention(
-    sub_agg: dict[str, Any],
-    *,
-    sub_has_struct: bool,
-    orig_abs_diff: float | None,
-    orig_norm_violation: float,
-    orig_nonfinite_mismatch_count: int,
-    orig_n_fail_finite: int,
-    rtol: float,
-    atol: float,
-    threshold: float,
-) -> tuple[bool, float | None, float | None]:
-    """Judge raw reduction before rounding to the two-decimal report precision."""
-    new_abs_opt = sub_agg.get("max_abs_diff")
-    new_abs: float | None = float(new_abs_opt) if new_abs_opt is not None else None
-    post_norm = sub_agg["max_norm_violation"]
-    post_nf_mm = int(sub_agg["nonfinite_mismatch_count"])
-    orig_nf_mm = int(orig_nonfinite_mismatch_count)
-    post_fin_fail = int(sub_agg.get("n_fail_finite") or 0)
-    orig_fin_fail = int(orig_n_fail_finite)
-    nf_red_pct: float | None = (
-        round(max(0.0, min(100.0, 100.0 * (1.0 - (float(post_nf_mm) / float(orig_nf_mm))))), 2)
-        if orig_nf_mm > 0
-        else None
+def observed_error(row: dict[str, Any]) -> diagnosis.Error:
+    return diagnosis.Error(
+        magnitude=row.get("max_abs_diff"),
+        violation=row["max_norm_violation"],
+        nonfinite=row["nonfinite_mismatch_count"],
+        finite=row.get("n_fail_finite") or 0,
     )
-
-    if (not sub_agg["passed"]) and sub_has_struct:
-        red_pct: float | None = 0.0
-        culprit_ver = False
-    elif (not sub_agg["passed"]) and post_nf_mm > 0:
-        orig_tot_fail = orig_nf_mm + orig_fin_fail
-        post_tot_fail = post_nf_mm + post_fin_fail
-        if orig_nf_mm > 0 and post_nf_mm < orig_nf_mm and orig_tot_fail > 0 and post_tot_fail < orig_tot_fail:
-            raw_nf_red = max(0.0, min(100.0, 100.0 * (1.0 - (float(post_tot_fail) / float(orig_tot_fail)))))
-            red_pct = round(raw_nf_red, 2)
-            culprit_ver = bool(raw_nf_red >= threshold)
-        else:
-            red_pct = 0.0
-            culprit_ver = False
-    elif (not sub_agg["passed"]) and (new_abs is None or not math.isfinite(new_abs)):
-        red_pct = 0.0
-        culprit_ver = False
-    elif math.isfinite(orig_norm_violation) and orig_norm_violation > 0.0 and math.isfinite(post_norm):
-        raw_red_pct = max(0.0, min(100.0, 100.0 * (1.0 - (post_norm / orig_norm_violation))))
-        red_pct = round(raw_red_pct, 2)
-        culprit_ver = bool(sub_agg["passed"] or raw_red_pct >= threshold)
-    elif not math.isfinite(orig_norm_violation):
-        if sub_agg["passed"]:
-            red_pct = 100.0
-            culprit_ver = True
-        elif math.isfinite(post_norm) and post_norm <= 1.0:
-            red_pct = 100.0
-            culprit_ver = True
-        elif orig_nf_mm > 0 and post_nf_mm == 0 and math.isfinite(post_norm):
-            # Nonfinite mismatches were eliminated, but finite error still exceeds tolerance: do NOT claim 100% reduction or verify culprit
-            red_pct = None
-            culprit_ver = False
-        elif (
-            rtol == 0.0
-            and atol == 0.0
-            and orig_abs_diff is not None
-            and math.isfinite(orig_abs_diff)
-            and orig_abs_diff > 0.0
-            and new_abs is not None
-            and math.isfinite(new_abs)
-        ):
-            raw_red_pct = max(0.0, min(100.0, 100.0 * (1.0 - (new_abs / orig_abs_diff))))
-            red_pct = round(raw_red_pct, 2)
-            culprit_ver = bool(raw_red_pct >= threshold)
-        else:
-            red_pct = 0.0
-            culprit_ver = False
-    else:
-        red_pct = 0.0
-        culprit_ver = bool(sub_agg["passed"])
-    return culprit_ver, red_pct, nf_red_pct
 
 
 def _run_causal_substitution_probe(
@@ -400,20 +331,14 @@ def _run_causal_substitution_probe(
     post_norm = sub_agg["max_norm_violation"]
     sub_has_struct = any(w.get("kind") in ("shape_mismatch", "structural_mismatch", "dtype_mismatch") for w in sub_list)
     post_nf_mm = int(sub_agg["nonfinite_mismatch_count"])
-    culprit_ver: bool
-    red_pct: float | None
-    nf_red_pct: float | None
-    culprit_ver, red_pct, nf_red_pct = _score_intervention(
-        sub_agg,
-        sub_has_struct=sub_has_struct,
-        orig_abs_diff=orig_abs_diff,
-        orig_norm_violation=orig_norm_violation,
-        orig_nonfinite_mismatch_count=orig_nonfinite_mismatch_count,
-        orig_n_fail_finite=orig_n_fail_finite,
-        rtol=rtol,
-        atol=atol,
-        threshold=threshold,
+    study: diagnosis.Intervention = diagnosis.Intervention(
+        diagnosis.Error(orig_abs_diff, orig_norm_violation, orig_nonfinite_mismatch_count, orig_n_fail_finite),
+        threshold, rtol == 0.0 and atol == 0.0,
     )
+    after: diagnosis.Error = observed_error(sub_agg)
+    culprit_ver, reduction, nonfinite = study.substitute(after, sub_agg["passed"], sub_has_struct)
+    red_pct: float | None = round(reduction, 2) if reduction is not None else None
+    nf_red_pct: float | None = round(nonfinite, 2) if nonfinite is not None else None
 
     # Controlled Direct Effect check: when incoming activations were NOT bit-exact (`not incoming_exact_match`),
     # verify via `do(in_L = ref_in_L)` that layer L itself caused the error rather than merely amplifying
@@ -556,49 +481,19 @@ def _run_causal_substitution_probe(
                 in_sub_agg = _aggregate_witnesses(in_sub_ws)
                 post_in_sub_passed = bool(in_sub_agg["passed"])
                 in_sub_norm = float(in_sub_agg["max_norm_violation"])
-                in_sub_nf_mm = int(in_sub_agg.get("nonfinite_mismatch_count") or 0)
                 in_sub_has_struct = any(
                     w.get("kind") in ("shape_mismatch", "structural_mismatch", "dtype_mismatch") for w in in_sub_ws
                 )
-                if post_in_sub_passed or (math.isfinite(in_sub_norm) and in_sub_norm <= 1.0):
+                control: diagnosis.Control = study.input(
+                    observed_error(in_sub_agg), after, post_in_sub_passed, in_sub_has_struct, in_cast_underflow_box[0],
+                )
+                if control == diagnosis.Control.UPSTREAM:
                     upstream_explains_error = True
                     culprit_ver = False
-                elif not math.isfinite(in_sub_norm):
-                    if (
-                        (orig_nonfinite_mismatch_count == 0 and math.isfinite(orig_norm_violation))
-                        or (in_sub_has_struct and orig_nonfinite_mismatch_count > 0)
-                        or in_sub_nf_mm > orig_nonfinite_mismatch_count
-                        or in_cast_underflow_box[0]
-                    ):
-                        in_probe_failed = True
-                        in_probe_err = "input_substitution_produced_nonfinite_or_structural_error"
-                        culprit_ver = False
-                    elif orig_nonfinite_mismatch_count > 0 and in_sub_nf_mm < orig_nonfinite_mismatch_count:
-                        up_nf_red = 100.0 * (1.0 - (in_sub_nf_mm / orig_nonfinite_mismatch_count))
-                        rem_nf_red = 100.0 * (1.0 - (post_nf_mm / in_sub_nf_mm)) if in_sub_nf_mm > 0 else 0.0
-                        if up_nf_red >= threshold and rem_nf_red < threshold:
-                            upstream_explains_error = True
-                            culprit_ver = False
-                elif orig_nonfinite_mismatch_count > 0 and in_sub_nf_mm == 0:
-                    direct_rem_red_nf = (
-                        100.0 * (1.0 - (post_norm / in_sub_norm))
-                        if (math.isfinite(post_norm) and math.isfinite(in_sub_norm) and in_sub_norm > 0.0)
-                        else 0.0
-                    )
-                    if direct_rem_red_nf < threshold:
-                        upstream_explains_error = True
-                        culprit_ver = False
-                elif (
-                    math.isfinite(orig_norm_violation)
-                    and orig_norm_violation > 0.0
-                    and math.isfinite(in_sub_norm)
-                    and math.isfinite(post_norm)
-                ):
-                    up_red = 100.0 * (1.0 - (in_sub_norm / orig_norm_violation))
-                    direct_rem_red = 100.0 * (1.0 - (post_norm / in_sub_norm)) if in_sub_norm > 0.0 else 0.0
-                    if up_red >= threshold and direct_rem_red < threshold:
-                        upstream_explains_error = True
-                        culprit_ver = False
+                elif control == diagnosis.Control.INVALID_INPUT:
+                    in_probe_failed = True
+                    in_probe_err = "input_substitution_produced_nonfinite_or_structural_error"
+                    culprit_ver = False
                 # Counterfactual quantization control: when casting ref_in to the candidate's low-precision
                 # runtime dtype altered finite values (`in_cast_exact_box[0] is False`), evaluate the strict
                 # FP32 reference model with the EXACT SAME quantized input value (`fp32(cast(ref_in))`) so a
@@ -667,32 +562,21 @@ def _run_causal_substitution_probe(
                             quant_agg = _aggregate_witnesses(
                                 _collect_tree_witnesses(ref_out_cpu, ref_q_cpu, path="out", rtol=rtol, atol=atol)
                             )
-                            dir_norm = float(direct_agg["max_norm_violation"])
-                            q_norm = float(quant_agg["max_norm_violation"])
-                            if bool(direct_agg["passed"]) or (math.isfinite(dir_norm) and dir_norm <= 1.0):
+                            control = study.quantized(
+                                in_sub_norm, direct_agg["passed"], direct_agg["max_norm_violation"],
+                                quant_agg["passed"], quant_agg["max_norm_violation"],
+                            )
+                            if control == diagnosis.Control.UPSTREAM:
                                 upstream_explains_error = True
                                 culprit_ver = False
-                            elif not bool(quant_agg["passed"]):
-                                if math.isfinite(in_sub_norm) and in_sub_norm > 0.0 and math.isfinite(dir_norm) and dir_norm <= (1.0 - threshold / 100.0) * in_sub_norm:
-                                    upstream_explains_error = True
-                                    culprit_ver = False
-                                elif (
-                                    math.isfinite(in_sub_norm)
-                                    and in_sub_norm > 0.0
-                                    and math.isfinite(q_norm)
-                                    and math.isfinite(dir_norm)
-                                    and dir_norm > 2.0 * q_norm
-                                    and q_norm < 0.25 * in_sub_norm
-                                ):
-                                    pass
-                                else:
-                                    in_probe_failed = True
-                                    in_probe_err = (
-                                        "input_cast_quantization_nonfinite_in_reference"
-                                        if (not math.isfinite(q_norm))
-                                        else "input_cast_quantization_confounded"
-                                    )
-                                    culprit_ver = False
+                            elif control != diagnosis.Control.DIRECT:
+                                in_probe_failed = True
+                                in_probe_err = (
+                                    "input_cast_quantization_nonfinite_in_reference"
+                                    if control == diagnosis.Control.UNSTABLE_REFERENCE
+                                    else "input_cast_quantization_confounded"
+                                )
+                                culprit_ver = False
 
     if fp32_preserved:
         sub_with = "fp32_reference_activation"

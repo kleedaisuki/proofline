@@ -27,6 +27,37 @@ B:  @%p bra A;
 """
 
 
+def test_llvm_debug_sections_and_live_kernels_keep_their_own_bodies() -> None:
+    source: str = """
+.version 9.4
+.target sm_90a
+.visible .entry a() { ret; }
+.file 1 "generated.py"
+.section .debug_abbrev
+{
+.b8 1, 17, 0
+}
+.section .debug_info // enter a DWARF section
+
+{
+.b32 .debug_abbrev
+.b8 8
+}
+.section .debug_macinfo { }
+.visible .entry b() { ret; }
+"""
+    report: dict[str, Any] = verify_ptx_kernel(source)
+    assert report["status"] == "pass"
+    assert [kernel["name"] for kernel in report["kernels"]] == ["a", "b"]
+    assert report["kernels"][1]["line"] == 17
+    for suffix, code in (
+        ("\n{ ret; }", "PTX-PARSE-ORPHAN-BODY"),
+        ("\n.section .debug_str\n{\n.b8 0", "PTX-PARSE-UNTERMINATED"),
+    ):
+        errors: list[dict[str, Any]] = parse_ptx_kernels(source + suffix)["parse_errors"]
+        assert [error["code"] for error in errors] == [code]
+
+
 def _reachable(
     graph: list[list[int]],
     *,

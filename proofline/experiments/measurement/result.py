@@ -8,6 +8,7 @@ from typing import Any
 import torch
 import torch.nn
 
+from proofline._native import paired as decisions
 from proofline._utils import sanitize_json as _sanitize_json
 from proofline.experiments.measurement.contracts import (
     _BENCH_SCHEMA_VERSION,
@@ -18,9 +19,9 @@ from proofline.experiments.measurement.contracts import (
     MIN_INFERENCE_ITERS,
 )
 from proofline.experiments.measurement.statistics import (
-    _evaluate_bench_decision,
-    _paired_bootstrap_stats_with_exact,
+    PairedStatistics,
     _summarize_samples,
+    infer_pairs,
 )
 
 from .probe import Probe
@@ -103,15 +104,9 @@ def _finalize_parity(trial: Trial, probe: Probe, samples: Samples) -> None:
                 "diff_overflow": False,
             }
         else:
-            first_fail = next(
-                ((idx_f, r_f) for idx_f, r_f in samples.timing_parity_checks if not r_f["passed"]), None
-            )
+            first_fail = next(((idx_f, r_f) for idx_f, r_f in samples.timing_parity_checks if not r_f["passed"]), None)
             first_alias_mm = next(
-                (
-                    idx_a
-                    for idx_a, r_a in samples.timing_parity_checks
-                    if not r_a.get("output_alias_consistent", True)
-                ),
+                (idx_a for idx_a, r_a in samples.timing_parity_checks if not r_a.get("output_alias_consistent", True)),
                 None,
             )
             first_st_alias_mm = next(
@@ -184,24 +179,14 @@ def _finalize_parity(trial: Trial, probe: Probe, samples: Samples) -> None:
     probe.parity["baseline_fp32_drift"] = base_low_f32_failed
     if trial.check_parity:
         same_ok = bool((probe.parity["same_dtype"] or {}).get("passed"))
-        if (
-            not same_ok
-            or not samples.post_warmup_ok
-            or not timing_parity_ok
-            or not probe.side_effects_ok
-            or probe.fp32_status in ("FAILED", "ERROR")
-        ):
-            probe.parity["passed"] = False
-            probe.parity["status"] = "FAILED"
-        elif probe.fp32_status in ("UNSUPPORTED", "INTERNAL_DOWNCAST_UNVERIFIED"):
-            probe.parity["passed"] = True
-            probe.parity["status"] = "PASSED_SAME_DTYPE_ONLY"
-        elif base_low_f32_failed:
-            probe.parity["passed"] = True
-            probe.parity["status"] = "PASSED_BASELINE_FP32_DRIFT"
-        else:
-            probe.parity["passed"] = True
-            probe.parity["status"] = "PASSED"
+        probe.parity["passed"], probe.parity["status"] = decisions.parity(
+            same_ok,
+            samples.post_warmup_ok,
+            timing_parity_ok,
+            probe.side_effects_ok,
+            probe.fp32_status,
+            base_low_f32_failed,
+        )
 
 
 def report(trial: Trial, probe: Probe, samples: Samples) -> dict[str, Any]:
@@ -234,21 +219,19 @@ def report(trial: Trial, probe: Probe, samples: Samples) -> dict[str, Any]:
             "p95_us": None,
             "worst_us": None,
         }
-    paired, obs_reg_frac, reg_ci_frac = _paired_bootstrap_stats_with_exact(
+    stats: PairedStatistics = infer_pairs(
         samples.base_samples,
         samples.cand_samples,
         n_resamples=_OFFICIAL_BOOTSTRAP_RESAMPLES,
         rng_seed=_OFFICIAL_BOOTSTRAP_SEED,
     )
+    paired: dict[str, Any] = stats.report()
     if summary_overflow:
         paired["timing_valid"] = False
         paired["reason"] = "sample_summary_arithmetic_overflow"
 
     side_stream_escaped = (
-        (
-            samples.side_stream_escape_hits > trial.policy.shared_gpu_allowed_hits
-            or samples.side_stream_severe_hits >= 1
-        )
+        (samples.side_stream_escape_hits > trial.policy.shared_gpu_allowed_hits or samples.side_stream_severe_hits >= 1)
         if trial.allow_shared
         else (samples.side_stream_escape_hits >= 1)
     )
@@ -259,32 +242,20 @@ def report(trial: Trial, probe: Probe, samples: Samples) -> dict[str, Any]:
         or trial.rng_tracker.get("mps_rng_restore_failed")
         or trial.rng_tracker.get("rng_restore_failed")
     )
-    if probe.escaped:
+    exclusion: str = decisions.exclusion(
+        probe.escaped,
+        samples.cross_device_audit_complete,
+        side_stream_escaped,
+        samples.delayed_mutation_detected,
+        samples.timing_phase_mutation_detected,
+        samples.history_audit_complete,
+        rng_isolation_intact,
+    )
+    if exclusion:
         paired["timing_valid"] = False
-        paired["reason"] = "cross_device_async_work_or_output_escaped_target_device"
-    elif not samples.cross_device_audit_complete:
-        paired["timing_valid"] = False
-        paired["reason"] = "cross_device_audit_probe_failed_or_incomplete"
-    elif side_stream_escaped:
-        paired["timing_valid"] = False
-        paired["reason"] = "side_stream_work_escaped_timed_stream"
-    elif samples.delayed_mutation_detected:
-        paired["timing_valid"] = False
-        paired["reason"] = "delayed_historical_input_mutation_detected"
-    elif samples.timing_phase_mutation_detected:
-        paired["timing_valid"] = False
-        paired["reason"] = "current_input_mutation_detected_during_timing"
-    elif not samples.history_audit_complete:
-        paired["timing_valid"] = False
-        paired["reason"] = "compact_history_audit_unverified_storage_or_container_lifecycle"
-    elif not rng_isolation_intact:
-        paired["timing_valid"] = False
-        paired["reason"] = "rng_isolation_boundary_crossed_or_restore_failed"
+        paired["reason"] = exclusion
 
-    # 4. Orthogonal Decisions via shared pure `_evaluate_bench_decision` on exact rational regression & unrounded CI (incl. producer workload binding.)
-    timing_valid = bool(paired["timing_valid"])
     parity_status = probe.parity["status"]
-    parity_ok = (not trial.check_parity) or (probe.parity["passed"] is True)
     ab_ba_balanced = bool(paired.get("ab_ba_balanced", False))
     producer_workload_bound = bool(
         trial.identity.get("baseline_identity_kind") in _BOUND_MODULE_IDENTITY_KINDS
@@ -293,26 +264,14 @@ def report(trial: Trial, probe: Probe, samples: Samples) -> dict[str, Any]:
         and trial.identity.get("candidate_structure_digest") is not None
     )
 
-    dec = _evaluate_bench_decision(
-        check_parity=trial.check_parity,
-        parity_ok=parity_ok,
-        parity_status=parity_status,
-        timing_valid=timing_valid,
-        iters=trial.iters,
-        ab_ba_balanced=ab_ba_balanced,
-        n_balanced_blocks=int(paired.get("n_balanced_blocks", trial.iters // 2)),
-        target_isolation=samples.target_isolation,
-        max_regression_pct=trial.regression_limit,
-        regression_pct_raw=paired.get("regression_pct_raw"),
-        speedup_ci95_x_raw=paired.get("speedup_ci95_x_raw"),
-        regression_ci95_pct_raw=paired.get("regression_ci95_pct_raw"),
-        conflicting_metrics=bool(paired.get("conflicting_metrics", False)),
-        sign_test_p=paired.get("block_sign_test_p"),
-        sign_pos=int(paired.get("block_sign_pos", 0)),
-        sign_neg=int(paired.get("block_sign_neg", 0)),
-        regression_pct_frac=obs_reg_frac,
-        regression_ci95_frac=reg_ci_frac,
-        workload_bound=producer_workload_bound,
+    dec: dict[str, bool | str] = decisions.assess_pair(
+        stats.count,
+        parity_status,
+        samples.target_isolation == "ISOLATED_CLONE",
+        producer_workload_bound,
+        None if summary_overflow or exclusion else stats.regression,
+        stats.confidence,
+        trial.regression_limit,
     )
     paired["statistically_distinguishable"] = dec["statistically_distinguishable"]
     reg_gate_3state = dec["regression_gate_status"]

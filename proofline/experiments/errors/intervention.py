@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 
 import torch
 import torch.nn as nn
 
+from proofline._native import diagnosis
 from proofline.experiments.errors.alignment import (
     _compare_layer_traces,
 )
@@ -18,6 +18,7 @@ from proofline.experiments.errors.capture import (
 )
 from proofline.experiments.errors.causality import (
     _run_causal_substitution_probe,
+    observed_error,
 )
 from proofline.experiments.errors.execution import Evidence, Replay, Row, Target
 from proofline.experiments.errors.policy import policy
@@ -34,6 +35,43 @@ class Layers:
     first: Row | None
     amplifier: Row | None
     interventions: list[Row]
+    localization: tuple[str, int]
+
+
+def _layer(row: Row) -> diagnosis.Layer:
+    return diagnosis.Layer(
+        order=int(row["order"]),
+        root=bool(row.get("is_root")),
+        unpaired=bool(row.get("call_count_mismatch")),
+        inputs_passed=bool(row.get("incoming_passed")),
+        inputs_match=bool(row.get("incoming_exact_match")),
+        outputs_passed=bool(row.get("output_passed")),
+        outputs_changed=(
+            (row.get("output_norm_violation") or 0.0) > 0.0
+            or (row.get("output_max_abs_diff") or 0.0) > 0.0
+            or not row.get("output_exact_match", True)
+        ),
+        captured_arguments=bool(row.get("kwargs_captured", True)),
+        reference_available=row.get("_ref_out_cpu", _NO_REF_ACT) is not _NO_REF_ACT,
+        amplification=row.get("amplification_ratio"),
+        change=row.get("delta_norm_violation"),
+    )
+
+
+def public_layer(row: Row) -> Row:
+    return {k: v for k, v in row.items() if k not in ("_ref_out_cpu", "_ref_raw_in_cpu", "ref_pre_occ_idx")}
+
+
+def _observation(index: int, row: Row) -> diagnosis.Probe:
+    return diagnosis.Probe(
+        invocation=index,
+        verified=bool(row.get("causal_culprit_verified")),
+        upstream=row.get("upstream_input_explains_error") is True,
+        failed=bool(row.get("probe_failed") or row.get("input_probe_failed")),
+        substitution_failed_parity=row.get("post_substitution_passed") is False,
+        reduction=row.get("error_reduction_pct"),
+        nonfinite_reduction=row.get("nonfinite_mismatch_reduction_pct"),
+    )
 
 
 def localize(
@@ -49,7 +87,6 @@ def localize(
     eff_rtol: float,
     eff_atol: float,
 ) -> Layers:
-    threshold: float = policy().causal_reduction_pct / 100
     dev_obj: torch.device = replay.device
     dev_idx: int = replay.device_index
     seed: int = replay.seed
@@ -91,16 +128,7 @@ def localize(
     worst_amplifier_layer: dict[str, Any] | None = None
     causal_interventions: list[dict[str, Any]] = []
 
-    def _row_amp_sort_key(r: Mapping[str, Any]) -> tuple[int, float, float, int]:
-        ar = r.get("amplification_ratio")
-        dn = r.get("delta_norm_violation")
-        dn_f = float("inf") if dn == float("inf") else (float(dn) if dn is not None else -1.0)
-        if ar is None:
-            return (0, -1.0, dn_f, -int(r["order"]))
-        if ar == float("inf"):
-            return (2, float("inf"), dn_f, -int(r["order"]))
-        return (1, float(ar), dn_f, -int(r["order"]))
-
+    location: tuple[str, int] = ("unknown", 0)
     if ref_layer_recs and cand_layer_recs and case.candidate.is_module:
         layer_rows, alignment_mode = _compare_layer_traces(
             ref_layer_recs, cand_layer_recs, rtol=eff_rtol, atol=eff_atol
@@ -112,25 +140,17 @@ def localize(
             and case.candidate.deterministic
             and not trace_truncated
         ):
-            paired_rows = [r for r in layer_rows if not r.get("call_count_mismatch")]
-            non_root_rows = [r for r in paired_rows if not bool(r.get("is_root", False))]
-            unaligned_non_root_rows = [
-                r for r in layer_rows if r.get("call_count_mismatch") and not bool(r.get("is_root", False))
-            ]
-            root_rows = [r for r in paired_rows if bool(r.get("is_root", False))]
-            _INTERNAL_ROW_KEYS = ("_ref_out_cpu", "_ref_raw_in_cpu", "ref_pre_occ_idx")
-            # Priority: (1) paired non-root originating divergence, (2) unaligned structural
-            # non-root divergence (cand_only_module / ref_only_module / extra/missing call), (3) <root>.
-            for row in non_root_rows:
-                if row["incoming_passed"] and (not row["output_passed"]):
-                    first_divergence_layer = {k: v for k, v in row.items() if k not in _INTERNAL_ROW_KEYS}
-                    break
-            causal_probes_used = 0
-            if first_divergence_layer is None and unaligned_non_root_rows and causal_probes > 0:
-                orig_abs_u = case.vs_reference.summary["max_abs_diff"]
-                orig_nv_u = float(case.vs_reference.summary["max_norm_violation"])
-                orig_nf_u = int(case.vs_reference.summary["nonfinite_mismatch_count"])
-                orig_fin_fail_u = int(case.vs_reference.summary.get("n_fail_finite") or 0)
+            plan: diagnosis.ProbePlan = diagnosis.ProbePlan(
+                [_layer(row) for row in layer_rows], causal_probes
+            )
+            first: int | None = plan.first
+            consumed: int = 0
+            bypasses: list[int] = plan.bypasses
+            if bypasses:
+                study: diagnosis.Intervention = diagnosis.Intervention(
+                    observed_error(case.vs_reference.summary), policy().causal_reduction_pct,
+                    eff_rtol == 0.0 and eff_atol == 0.0,
+                )
 
                 def _unaligned_row_is_causal_or_active(u_row: Mapping[str, Any]) -> bool:
                     mk_u = str(u_row.get("mismatch_kind") or "")
@@ -214,179 +234,43 @@ def localize(
                         w.get("kind") in ("shape_mismatch", "structural_mismatch", "dtype_mismatch")
                         for w in byp_witnesses
                     )
-                    if (not byp_agg["passed"]) and byp_has_struct:
-                        return False
-                    if bool(byp_agg["passed"]):
-                        return True
-                    byp_nf = int(byp_agg["nonfinite_mismatch_count"])
-                    byp_fin_fail = int(byp_agg.get("n_fail_finite") or 0)
-                    orig_tot_fail_u = orig_nf_u + orig_fin_fail_u
-                    byp_tot_fail = byp_nf + byp_fin_fail
-                    if (
-                        orig_nf_u > 0
-                        and byp_nf < orig_nf_u
-                        and orig_tot_fail_u > 0
-                        and byp_tot_fail < orig_tot_fail_u
-                        and (1.0 - (float(byp_tot_fail) / float(orig_tot_fail_u))) >= threshold
-                    ):
-                        return True
-                    if byp_nf > 0:
-                        return False
-                    byp_abs = byp_agg["max_abs_diff"]
-                    if (
-                        orig_abs_u is not None
-                        and math.isfinite(orig_abs_u)
-                        and orig_abs_u > 0.0
-                        and byp_abs is not None
-                        and math.isfinite(byp_abs)
-                        and ((orig_abs_u - byp_abs) / orig_abs_u) >= threshold
-                    ):
-                        return True
-                    byp_nv = float(byp_agg["max_norm_violation"])
-                    if (
-                        math.isfinite(orig_nv_u)
-                        and orig_nv_u > 0.0
-                        and math.isfinite(byp_nv)
-                        and ((orig_nv_u - byp_nv) / orig_nv_u) >= threshold
-                    ):
-                        return True
+                    return study.bypass(observed_error(byp_agg), byp_agg["passed"], byp_has_struct)
+
+                for index in bypasses:
+                    consumed += 1
+                    if _unaligned_row_is_causal_or_active(layer_rows[index]):
+                        first = index
+                        break
+
+            if first is not None:
+                first_divergence_layer = public_layer(layer_rows[first])
+            if plan.amplifier is not None:
+                worst_amplifier_layer = public_layer(layer_rows[plan.amplifier])
+
+            # The native plan owns the probe budget and ranks by invocation.
+            # Actual tensors and controlled interventions stay in this process.
+            observations: list[diagnosis.Probe] = []
+
+            def run_probe(index: int) -> bool:
+                result: Row | None = substitute(layer_rows[index])
+                if result is None:
                     return False
+                causal_interventions.append(result)
+                observations.append(_observation(index, result))
+                return bool(result.get("causal_culprit_verified"))
 
-                for row in unaligned_non_root_rows:
-                    if causal_probes_used >= causal_probes:
-                        break
-                    if row["incoming_passed"] and (not row["output_passed"]):
-                        causal_probes_used += 1
-                        if _unaligned_row_is_causal_or_active(row):
-                            first_divergence_layer = {
-                                k: v for k, v in row.items() if k not in _INTERNAL_ROW_KEYS
-                            }
-                            break
-            if first_divergence_layer is None and (not trace_truncated):
-                for row in root_rows:
-                    if row["incoming_passed"] and (not row["output_passed"]):
-                        first_divergence_layer = {k: v for k, v in row.items() if k not in _INTERNAL_ROW_KEYS}
-                        break
-            failing_rows = [
-                r for r in paired_rows if (not r["output_passed"]) and bool(r.get("kwargs_captured", True))
-            ]
-            non_root_failing_paired = [
-                r
-                for r in failing_rows
-                if (not bool(r.get("is_root", False))) and r.get("delta_norm_violation") is not None
-            ]
-            non_root_strictly_amp = [
-                r
-                for r in non_root_failing_paired
-                if (float(r.get("delta_norm_violation") or 0.0) > 0.0)
-                or (r.get("amplification_ratio") is not None and float(r["amplification_ratio"]) > 1.0)
-            ]
-            root_failing_paired = [
-                r
-                for r in failing_rows
-                if bool(r.get("is_root", False)) and r.get("delta_norm_violation") is not None
-            ]
-            non_root_failing = [r for r in failing_rows if not bool(r.get("is_root", False))]
-            if trace_truncated:
-                amp_pool: list[dict[str, Any]] = []
-            else:
-                amp_pool = (
-                    non_root_strictly_amp
-                    or root_failing_paired
-                    or non_root_failing_paired
-                    or non_root_failing
-                    or failing_rows
-                )
-            if amp_pool:
-                worst_r = max(amp_pool, key=_row_amp_sort_key)
-                worst_amplifier_layer = {k: v for k, v in worst_r.items() if k not in _INTERNAL_ROW_KEYS}
-
-            rem_probes_main = max(0, int(causal_probes) - causal_probes_used)
-            if case.candidate.deterministic and case.reference.deterministic and rem_probes_main > 0:
-                suspects: list[Mapping[str, Any]] = []
-                seen_occ: set[tuple[bool, str, int]] = set()
-                # Causal output substitution (`do(out_L = ref_out_L)`) only isolates layer L as
-                # a culprit when L's incoming activations already matched reference (`incoming_passed=True`);
-                # substituting a downstream layer whose inputs already diverged erases upstream error too.
-                if first_divergence_layer is not None and not bool(
-                    first_divergence_layer.get("is_root", False)
-                ):
-                    fd_key = (
-                        False,
-                        str(first_divergence_layer["path"]),
-                        int(first_divergence_layer.get("occ_idx", 0)),
-                    )
-                    match_fd = next(
-                        (
-                            r
-                            for r in paired_rows
-                            if (bool(r.get("is_root", False)), str(r["path"]), int(r.get("occ_idx", 0)))
-                            == fd_key
-                        ),
-                        None,
-                    )
-                    if match_fd is not None and match_fd.get("_ref_out_cpu", _NO_REF_ACT) is not _NO_REF_ACT:
-                        suspects.append(match_fd)
-                        seen_occ.add(fd_key)
-                non_root_originating = [r for r in non_root_failing if bool(r.get("incoming_passed"))]
-                for r in sorted(non_root_originating, key=_row_amp_sort_key, reverse=True):
-                    if len(suspects) >= rem_probes_main:
-                        break
-                    r_key = (bool(r.get("is_root", False)), str(r["path"]), int(r.get("occ_idx", 0)))
-                    if r_key not in seen_occ and r.get("_ref_out_cpu", _NO_REF_ACT) is not _NO_REF_ACT:
-                        suspects.append(r)
-                        seen_occ.add(r_key)
-                for susp in suspects[:rem_probes_main]:
-                    causal_probes_used += 1
-                    sub_res: Row | None = substitute(susp)
-                    if sub_res is not None:
-                        causal_interventions.append(sub_res)
-                # If a first-divergence suspect turned out to be an amplifier of a sub-tolerance or signed-zero
-                # upstream discrepancy, backtrack within the remaining causal_probes budget to locate the true origin.
-                rem_causal_budget = max(0, int(causal_probes) - causal_probes_used)
-                if (
-                    rem_causal_budget > 0
-                    and any(c.get("upstream_input_explains_error") for c in causal_interventions)
-                    and not any(c.get("causal_culprit_verified") for c in causal_interventions)
-                ):
-                    amp_paths = {
-                        (bool(c.get("is_root", False)), str(c["module_path"]), int(c.get("occ_idx", 0)))
-                        for c in causal_interventions
-                        if c.get("upstream_input_explains_error")
-                    }
-                    max_amp_order = max(
-                        (
-                            int(r["order"])
-                            for r in paired_rows
-                            if (bool(r.get("is_root", False)), str(r["path"]), int(r.get("occ_idx", 0)))
-                            in amp_paths
-                        ),
-                        default=10**9,
-                    )
-                    upstream_cands = [
-                        r
-                        for r in non_root_rows
-                        if int(r["order"]) < max_amp_order
-                        and bool(r.get("incoming_passed"))
-                        and (
-                            (r.get("output_norm_violation") or 0.0) > 0.0
-                            or (r.get("output_max_abs_diff") or 0.0) > 0.0
-                            or not bool(r.get("output_exact_match", True))
-                        )
-                        and (bool(r.get("is_root", False)), str(r["path"]), int(r.get("occ_idx", 0)))
-                        not in seen_occ
-                        and r.get("_ref_out_cpu", _NO_REF_ACT) is not _NO_REF_ACT
-                    ]
-                    upstream_cands.sort(
-                        key=lambda r: (0 if r.get("incoming_exact_match") else 1, int(r["order"]))
-                    )
-                    for up_r in upstream_cands[:rem_causal_budget]:
-                        sub_up: Row | None = substitute(up_r)
-                        if sub_up is not None:
-                            causal_interventions.append(sub_up)
-                            if sub_up.get("causal_culprit_verified"):
-                                break
+            for index in plan.substitutions(consumed):
+                run_probe(index)
+            for index in plan.backtrack(consumed, observations):
+                if run_probe(index):
+                    break
+            location = plan.locate(first, observations)
 
     return Layers(
-        layer_rows, alignment_mode, first_divergence_layer, worst_amplifier_layer, causal_interventions
+        layer_rows,
+        alignment_mode,
+        first_divergence_layer,
+        worst_amplifier_layer,
+        causal_interventions,
+        location,
     )

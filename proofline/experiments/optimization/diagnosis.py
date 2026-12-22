@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 
 import torch.nn as nn
 
+from proofline._native import autoloop as loop
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
 from proofline.compiler.optimizer import optimize_module
 from proofline.config import settings
@@ -144,36 +145,27 @@ def diagnose_optimization_gap(
                 else:
                     t_abs_opt = _opt_finite_nonneg(bsum.get("T_abs_floor_us"))
 
-    # Use absolute roofline floor when present (strictly <= stage floor) so gap/efficiency/stopping reflect true hardware headroom.
-    if t_abs_opt is not None and t_abs_opt > 0.0 and t_stage_opt is not None and t_stage_opt > 0.0:
-        t_floor_us = min(t_stage_opt, t_abs_opt)
-    elif t_abs_opt is not None and t_abs_opt > 0.0:
-        t_floor_us = t_abs_opt
-    elif t_stage_opt is not None and t_stage_opt > 0.0:
-        t_floor_us = t_stage_opt
-    else:
-        t_floor_us = 0.0
-    t_eager_us = t_eager_opt if (t_eager_opt is not None and t_eager_opt > 0.0) else t_floor_us
-    t_abs_floor_us = t_abs_opt if (t_abs_opt is not None and t_abs_opt > 0.0) else 0.0
-
-    has_modeled_floor = bool(t_floor_us > 0.0)
-    has_measured = measured_latency_us is not None
-    ref_us = float(measured_latency_us) if has_measured else max(t_eager_us, t_floor_us)
-    evidence_tier = "MEASURED_VS_FLOOR" if has_measured else "STATIC_ESTIMATE"
-
-    model_underestimate = bool(has_measured and has_modeled_floor and measured_latency_us < t_floor_us * attribution["floor_ratio"])
-    floor_trustworthy = bool(has_modeled_floor and not model_underestimate)
-    total_gap_us = max(0.0, ref_us - t_floor_us) if floor_trustworthy else 0.0
-    achieved_eff = (
-        min(1.0, t_floor_us / ref_us)
-        if (floor_trustworthy and ref_us > 0.0)
-        else None
+    no_gain_streak: int = 0
+    if history:
+        for record in reversed(history):
+            if not isinstance(record, Mapping) or record.get("status") != "ACCEPTED_NO_SIGNIFICANT_GAIN":
+                break
+            no_gain_streak += 1
+    progress: loop.Progress = loop.assess_progress(
+        t_stage_opt, t_abs_opt, t_eager_opt, measured_latency_us, no_gain_streak,
+        loop.Goal(attribution["floor_ratio"], target_efficiency, min_headroom, patience_no_gain),
     )
-    if floor_trustworthy and ref_us > t_floor_us:
-        _raw_hr = ref_us / t_floor_us
-        rem_headroom_x: float | None = _raw_hr if math.isfinite(_raw_hr) else None
-    else:
-        rem_headroom_x = 1.0 if floor_trustworthy else None
+    t_floor_us: float = progress.floor_us
+    t_eager_us: float = t_eager_opt if t_eager_opt is not None and t_eager_opt > 0.0 else t_floor_us
+    t_abs_floor_us: float = t_abs_opt if t_abs_opt is not None and t_abs_opt > 0.0 else 0.0
+    has_modeled_floor: bool = t_floor_us > 0.0
+    has_measured: bool = measured_latency_us is not None
+    ref_us: float = progress.reference_us
+    evidence_tier: str = "MEASURED_VS_FLOOR" if has_measured else "STATIC_ESTIMATE"
+    floor_trustworthy: bool = has_modeled_floor and progress.reason != loop.Stop.RECALIBRATE
+    total_gap_us: float = progress.gap_us
+    achieved_eff: float | None = progress.efficiency
+    rem_headroom_x: float | None = progress.headroom
 
     # Collect hardware evidence if supplied
     recon_rep: dict[str, Any] | None = None
@@ -462,38 +454,24 @@ def diagnose_optimization_gap(
 
     buckets.sort(key=lambda b: (b["bucket"] == "unattributed_residual", -float(b["estimated_gap_us"] or 0.0), b["bucket"]))
 
-    # Stopping Oracle
-    no_gain_streak = 0
-    if history:
-        for h in reversed(list(history)):
-            if not isinstance(h, Mapping):
-                break
-            st = str(h.get("status") or "")
-            if st == "ACCEPTED_NO_SIGNIFICANT_GAIN":
-                no_gain_streak += 1
-            else:
-                break
-
-    should_stop = False
+    should_stop: bool = progress.reason != loop.Stop.CONTINUE
     stop_reason = "CONTINUE"
     stop_detail = "Actionable optimization headroom remains."
-    if model_underestimate:
-        should_stop = True
+    if progress.reason == loop.Stop.RECALIBRATE:
         stop_reason = "NEEDS_HARDWARE_CALIBRATION"
         stop_detail = (
             f"Measured latency ({measured_latency_us:.2f} us) is below modeled floor ({t_floor_us:.2f} us); "
             "run `calibrate_for_autoloop` or supply a calibrated machine profile before trusting floor headroom."
         )
-    elif has_measured and has_modeled_floor and achieved_eff is not None and achieved_eff >= float(target_efficiency):
-        should_stop = True
+    elif progress.reason == loop.Stop.EFFICIENT:
+        assert achieved_eff is not None
         stop_reason = "TARGET_EFFICIENCY_REACHED"
         stop_detail = f"Achieved {achieved_eff * 100.0:.1f}% of modeled hardware floor (target >= {target_efficiency * 100.0:.1f}%)."
-    elif has_measured and has_modeled_floor and rem_headroom_x is not None and rem_headroom_x < min_headroom:
-        should_stop = True
+    elif progress.reason == loop.Stop.HEADROOM:
+        assert rem_headroom_x is not None
         stop_reason = "HEADROOM_BELOW_THRESHOLD"
         stop_detail = f"Remaining theoretical headroom ({rem_headroom_x:.3f}x) is below min_remaining_headroom_x={min_headroom:.3f}x."
-    elif no_gain_streak >= patience_no_gain:
-        should_stop = True
+    elif progress.reason == loop.Stop.PATIENCE:
         stop_reason = "DIMINISHING_RETURNS_PATIENCE_EXCEEDED"
         stop_detail = f"{no_gain_streak} consecutive iterations without statistically distinguishable speedup (patience={patience_no_gain})."
     elif not has_modeled_floor:

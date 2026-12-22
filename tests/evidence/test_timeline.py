@@ -154,3 +154,38 @@ def test_historical_probe_and_invalid_policy_diagnostics() -> None:
             ConfigError, match=r"profiling\.timeline.*copy_name_pattern"
         ):
             timeline_policy()
+
+
+def test_visible_tie_and_unmarked_normalization(tmp_path: Path) -> None:
+    # First seen before the window, but last visible. The top two round to
+    # identical timestamps; the third still contributes to the denominator.
+    records: list[dict[str, Any]] = [
+        {"ph": "X", "cat": "cpu_op", "name": "ProfilerStep#-1", "ts": 0, "dur": 0},
+        {"ph": "X", "cat": "kernel", "name": "B", "ts": -2, "dur": 1},
+        {"ph": "X", "cat": "kernel", "name": "A", "ts": 2, "dur": 4},
+        {"ph": "X", "cat": "kernel", "name": "B", "ts": 3, "dur": 4.0002},
+        {"ph": "X", "cat": "kernel", "name": "C", "ts": 5, "dur": 2},
+    ]
+    path: Path = tmp_path / "trace.json"
+    path.write_text(json.dumps(records), encoding="utf-8")
+    unmarked: dict[str, Any] = attribute_from_profiler_trace(path, n_steps_in_trace=3)
+    assert unmarked["steps_averaged"] == 3
+    assert unmarked["buckets_us"]["1_host_launch_and_sync_bubble_us"] is None
+    assert unmarked["buckets_us"]["1_intra_gpu_span_idle_us"] == 1
+    assert unmarked["model_exceeds_measurement_discrepancy_us"] is None
+
+    records.append(
+        {"ph": "X", "cat": "cpu_op", "name": "ProfilerStep#0", "ts": 0, "dur": 10}
+    )
+    path.write_text(json.dumps(records), encoding="utf-8")
+    with use_config({"catalogs": {"profiling": {"timeline": {"top_kernels": 1}}}}):
+        marked: dict[str, Any] = attribute_from_profiler_trace(path)
+    assert marked["top_gpu_kernels"] == [
+        {
+            "kernel": "A",
+            "calls_per_step": 1,
+            "gpu_time_us_per_step": 4,
+            "share_of_gpu_busy_pct": 40,
+            "stream_concurrency_vs_union": 0.8,
+        }
+    ]

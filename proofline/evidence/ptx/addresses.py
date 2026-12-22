@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any
 
 from proofline.evidence.ptx.audit_context import AuditContext
-from proofline.evidence.ptx.dataflow import _step_reaching_ins
 from proofline.evidence.ptx.operands import _extract_reg_tokens, _extract_src_regs
 from proofline.evidence.ptx.reader import _decode_ptx_int_literal
 from proofline.evidence.ptx.witnesses import (
@@ -72,57 +71,34 @@ def check_addresses(ctx: AuditContext, *, max_dim: int, use_z3: bool) -> list[di
 
     # 9b. Z3-LOOP-NONTERM & Candidate Semiring Loop Invariants (MATH-11, MATH-20)
     loop_invariants: list[dict[str, Any]] = []
-    for lp in loops:
+    for lp, counter in zip(loops, ctx.inductions, strict=True):
         if lp.get("is_wait_spin"):
             continue
         lp_insns = [ins for bid in lp["blocks"] for ins in blocks[bid]["insns"]]
         header_bb = lp["header"]
-        # Extract loop induction variable (add.s32 / add.s64 + setp.lt / setp.le)
-        ind_reg: str | None = None
-        ind_is_s32 = False
-        step_const: int | None = None
-        bound_const: int | None = None
-        init_const = 0
-        inclusive = False
-        loop_line = lp_insns[0]["line"] if lp_insns else kernel["line"]
-        loop_ins_idx = lp_insns[0]["idx"] if lp_insns else -1
-
-        for ins in lp_insns:
-            op = ins["opcode"].lower()
-            ops = ins["operands"]
-            if ins["family"] in ("int32_add", "int64_arith") and op.startswith("add.") and len(ops) >= 3:
-                if ops[0].strip() == ops[1].strip():
-                    ind_reg = ops[0].strip()
-                    ind_is_s32 = ".s32" in op
-                    step_const = _decode_ptx_int_literal(ops[2])
-                    if step_const is None:
-                        step_const = ins_env_in.get(ins["idx"], {}).get(ops[2].strip(), {}).get("const_int")
-                    loop_line = ins["line"]
-                    loop_ins_idx = ins["idx"]
-            elif ins["family"] == "setp" and len(ops) >= 3:
-                if ".lt." in op or ".le." in op:
-                    inclusive = ".le." in op
-                    if ind_reg is None or ops[1].strip() == ind_reg:
-                        ind_reg = ops[1].strip()
-                        if ".s32" in op:
-                            ind_is_s32 = True
-                        bound_const = _decode_ptx_int_literal(ops[2])
-                        if bound_const is None:
-                            bound_const = ins_env_in.get(ins["idx"], {}).get(ops[2].strip(), {}).get("const_int")
+        # The native register pass relates the actual continuation edge
+        # to a unique counter update. Address strides and load masks are
+        # separate facts, even when they are next to the latch in PTX.
+        ind_reg: str | None = counter.variable if counter else None
+        step_const: int | None = counter.step if counter else None
+        bound_const: int | None = counter.bound if counter else None
+        inclusive: bool = counter.inclusive if counter else False
+        init_const: int = 0
+        loop_ins_idx: int = counter.update if counter else lp_insns[0]["idx"]
+        loop_line: int = kernel["instructions"][loop_ins_idx]["line"]
 
         # Resolve initial value of `ind_reg` from pre-header predecessor blocks (MATH-11)
         if ind_reg is not None:
             lp_bset = set(lp["blocks"])
             for p_bb in preds.get(header_bb, []):
                 if p_bb in reachable and p_bb not in lp_bset and blocks[p_bb]["insns"]:
-                    last_p = blocks[p_bb]["insns"][-1]
-                    post_p = _step_reaching_ins(last_p, ins_env_in.get(last_p["idx"], {}), known_shared)
-                    if ind_reg in post_p and post_p[ind_reg].get("const_int") is not None:
-                        init_const = int(post_p[ind_reg]["const_int"])
+                    constant: int | None = ctx.outgoing_constants[p_bb].get(ind_reg)
+                    if constant is not None:
+                        init_const = constant
                         break
 
         wrap_risk = False
-        if ind_is_s32 and (step_const is None or step_const > 0):
+        if counter and counter.signed_32_range and (step_const is None or step_const > 0):
             witness, s_back = _z3_check_loop_nonterm_s32(
                 step_const, bound_const, init_const=init_const, inclusive=inclusive, use_z3=use_z3
             )

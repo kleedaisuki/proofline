@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import math
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from proofline._native import evidence
+from proofline._native import attribution, evidence
 from proofline.config import settings
 from proofline.evidence.kineto import EventFields, read_events
 from proofline.evidence.policy import TimelinePolicy, timeline_policy
@@ -23,18 +22,28 @@ _Interval: TypeAlias = tuple[float, float]
 
 
 @dataclass(frozen=True, slots=True)
-class _Observation:
-    timeline: evidence.Timeline
+class _Samples:
+    samples: list[_Event]
+    windows: list[_Interval]
     labels: tuple[str, ...]
-    windows: int
-    copy_count: int
-    payload: int | None
+    payloads: dict[int, int | None]
+
+    def payload(self, indices: list[int], clipped: bool) -> int | None:
+        # Keep the original arbitrary-precision Python integer for every copy.
+        if clipped:
+            return None
+        total: int = 0
+        for index in indices:
+            size: int | None = self.payloads[index]
+            if size is None:
+                return None
+            total += size
+        return total
 
 
-def _account(
-    events: Iterable[EventFields],
-    policy: TimelinePolicy,
-) -> _Observation:
+def _project(
+    events: Iterable[EventFields], policy: TimelinePolicy
+) -> _Samples:
     """Translate event categories to opaque labels and a selected-activity bit."""
     windows: list[_Interval] = []
     labels: dict[str, int] = {}
@@ -61,8 +70,6 @@ def _account(
             continue
         start: float = float(ts)
         end: float = start + float(duration)
-        if not (math.isfinite(start) and math.isfinite(end) and start < end):
-            continue
         if is_step:
             windows.append((start, end))
             continue
@@ -73,46 +80,7 @@ def _account(
         if selected:
             sizes[len(samples)] = size if type(size) is int and size >= 0 else None
         samples.append((start, end, labels.setdefault(name, len(labels)), selected))
-    result: evidence.Timeline = evidence.summarize(samples, windows)
-
-    # Preserve arbitrary-precision payloads. Clipped copies have no defensible
-    # byte estimate; missing sizes outside the observed windows are irrelevant.
-    selected_indices: list[int] = result.selected_indices
-    payload: int | None = 0
-    if result.clipped:
-        payload = None
-    else:
-        for index in selected_indices:
-            value: int | None = sizes[index]
-            if value is None:
-                payload = None
-                break
-            payload += value
-    return _Observation(
-        result, tuple(labels), len(windows), len(selected_indices), payload
-    )
-
-
-def _top_kernels(
-    timeline: evidence.Timeline,
-    names: tuple[str, ...],
-    steps: int,
-    limit: int,
-) -> list[dict[str, Any]]:
-    groups: list[tuple[int, int, float]] = timeline.groups
-    total: float = sum(elapsed for _, _, elapsed in groups)
-    # Sort on the published precision; stable ties preserve first visible occurrence.
-    groups.sort(key=lambda group: round(group[2] / steps, 3), reverse=True)
-    return [
-        {
-            "kernel": names[label],
-            "calls_per_step": round(count / steps, 2),
-            "gpu_time_us_per_step": round(elapsed / steps, 3),
-            "share_of_gpu_busy_pct": round(100.0 * elapsed / max(total, 1e-9), 1),
-            "stream_concurrency_vs_union": round(elapsed / max(timeline.busy, 1e-9), 3),
-        }
-        for label, count, elapsed in groups[:limit]
-    ]
+    return _Samples(samples, windows, tuple(labels), sizes)
 
 
 def model_floors(
@@ -158,64 +126,55 @@ def attribute_from_profiler_trace(
         trace_json_path,
         projection_min_bytes=policy.projection_min_bytes,
     )
-    sample: _Observation = _account(events, policy)
-    timeline: evidence.Timeline = sample.timeline
-    # Touching windows coalesce for coverage, but still count as separate iterations.
-    steps: int = max(
-        1, int(n_steps_in_trace) if n_steps_in_trace is not None else sample.windows
-    )
-    wall: float = timeline.wall / steps
-    busy: float = timeline.busy / steps
-    idle: float = max(0.0, wall - busy)
-    attribution: evidence.Attribution | None = None
-    canonical: float | None = None
+    sample: _Samples = _project(events, policy)
+    floors: tuple[float, float] | None = None
     if model is not None and example_input is not None:
         precision: Any = settings("analysis")["dtype"] if dtype is None else dtype
-        staged: float
-        staged, canonical = model_floors(model, example_input, device, precision)
-        attribution = evidence.attribute(busy, staged, canonical)
+        floors = model_floors(model, example_input, device, precision)
+    result: attribution.TraceAttribution = attribution.attribute_trace(
+        sample.samples,
+        sample.windows,
+        max(1, int(n_steps_in_trace)) if n_steps_in_trace is not None else None,
+        min(policy.top_kernels, len(sample.labels)),
+        floors,
+    )
+    gap: evidence.Attribution | None = result.model_gap
+    copies: attribution.CopyActivity = result.copies
+    indices: list[int] = copies.sample_indices
+    bubble: float | None = result.host_bubble_us
 
     return {
         "trace_path": str(trace_json_path),
         "device_model": device.name,
-        "has_step_markers": timeline.windowed,
-        "has_model_baseline": attribution is not None,
-        "steps_averaged": steps,
-        "T_wall_measured_us": round(wall, 3),
-        "T_gpu_busy_us": round(busy, 3),
+        "has_step_markers": bubble is not None,
+        "has_model_baseline": gap is not None,
+        "steps_averaged": result.steps,
+        "T_wall_measured_us": round(result.wall_us, 3),
+        "T_gpu_busy_us": round(result.busy_us, 3),
         "device_to_device_copies": {
-            "events_in_window": sample.copy_count,
-            "payload_bytes_in_window": sample.payload,
-            "busy_us_per_step": round(timeline.selected / steps, 3),
-            "overlap_with_other_gpu_work_us_per_step": round(
-                timeline.overlap / steps, 3
-            ),
-            "exclusive_us_per_step": round(
-                max(0.0, timeline.selected - timeline.overlap) / steps, 3
-            ),
+            "events_in_window": len(indices),
+            "payload_bytes_in_window": sample.payload(indices, copies.clipped),
+            "busy_us_per_step": round(copies.busy_us, 3),
+            "overlap_with_other_gpu_work_us_per_step": round(copies.overlap_us, 3),
+            "exclusive_us_per_step": round(copies.exclusive_us, 3),
         },
-        "modeled_canonical_floor_unclamped_us": round(canonical, 3)
-        if canonical is not None
-        else None,
-        "model_exceeds_measurement_discrepancy_us": round(attribution.excess, 3)
-        if attribution
-        else None,
+        "modeled_canonical_floor_unclamped_us": round(floors[1], 3) if floors else None,
+        "model_exceeds_measurement_discrepancy_us": round(gap.excess, 3) if gap else None,
         "buckets_us": {
-            "1_host_launch_and_sync_bubble_us": round(idle, 3)
-            if timeline.windowed
-            else None,
-            "1_intra_gpu_span_idle_us": round(idle, 3),
-            "2_unfused_spill_and_graph_redundancy_us": round(attribution.redundancy, 3)
-            if attribution
-            else None,
-            "3_kernel_microefficiency_gap_us": round(attribution.residual, 3)
-            if attribution
-            else None,
-            "4_canonical_model_floor_us": round(attribution.floor, 3)
-            if attribution
-            else None,
+            "1_host_launch_and_sync_bubble_us": round(bubble, 3) if bubble is not None else None,
+            "1_intra_gpu_span_idle_us": round(result.idle_us, 3),
+            "2_unfused_spill_and_graph_redundancy_us": round(gap.redundancy, 3) if gap else None,
+            "3_kernel_microefficiency_gap_us": round(gap.residual, 3) if gap else None,
+            "4_canonical_model_floor_us": round(gap.floor, 3) if gap else None,
         },
-        "top_gpu_kernels": _top_kernels(
-            timeline, sample.labels, steps, policy.top_kernels
-        ),
+        "top_gpu_kernels": [
+            {
+                "kernel": sample.labels[row.label],
+                "calls_per_step": round(row.calls_per_step, 2),
+                "gpu_time_us_per_step": round(row.duration_us_per_step, 3),
+                "share_of_gpu_busy_pct": round(row.share_pct, 1),
+                "stream_concurrency_vs_union": round(row.concurrency, 3),
+            }
+            for row in result.kernels
+        ],
     }

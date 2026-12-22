@@ -1,12 +1,14 @@
-"""Deterministic paired block inference and performance decision policy."""
+"""Prepare exact bench.v2 statistics and project native pair decisions."""
 
 from __future__ import annotations
 
 import math
 import random
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
 
+from proofline._native import paired
 from proofline.experiments.measurement.contracts import (
     _OFFICIAL_BOOTSTRAP_RESAMPLES,
     _OFFICIAL_BOOTSTRAP_SEED,
@@ -106,13 +108,7 @@ def _summarize_samples(samples: list[float]) -> dict[str, Any]:
 
 def _exact_two_sided_sign_test_p(n_pos: int, n_neg: int) -> float:
     """Exact two-sided binomial sign-test p-value for paired balanced blocks (overflow-safe via exact `Fraction` for arbitrary n)."""
-    n_nz = n_pos + n_neg
-    if n_nz <= 0:
-        return 1.0
-    k = min(n_pos, n_neg)
-    tail = sum(math.comb(n_nz, r) for r in range(k + 1))
-    p_frac = Fraction(2 * tail, 1 << n_nz)
-    return 1.0 if p_frac >= 1 else float(p_frac)
+    return paired.probability(n_pos, n_neg)
 
 
 def _median_exact_frac(sorted_vals: list[float]) -> Fraction:
@@ -126,9 +122,7 @@ def _median_exact_frac(sorted_vals: list[float]) -> Fraction:
     return (Fraction.from_float(sorted_vals[mid - 1]) + Fraction.from_float(sorted_vals[mid])) / 2
 
 
-def _regression_interval(
-    counts: list[tuple[float, float, float, float, int]], size: int
-) -> tuple[Fraction, Fraction]:
+def _regression_interval(counts: list[tuple[float, float, float, float, int]], size: int) -> tuple[Fraction, Fraction]:
     """Exact percentile bounds without converting every replicate to Fraction."""
     from bisect import bisect_left, bisect_right
 
@@ -202,57 +196,126 @@ def _restore_overflow_means(
     means.sort()
 
 
-def _paired_bootstrap_stats_with_exact(
+@dataclass(frozen=True, slots=True)
+class Point:
+    speedup: float
+    regression: Fraction
+    mean_delta: float
+    median_delta: float
+
+
+@dataclass(frozen=True, slots=True)
+class Intervals:
+    speedup: tuple[float, float]
+    regression: tuple[Fraction, Fraction]
+    mean_delta: tuple[float, float]
+    median_delta: tuple[float, float]
+    positive: int
+    negative: int
+    tied: int
+    probability: float
+
+    def confidence(self) -> paired.Confidence:
+        return paired.Confidence(self.speedup, self.mean_delta, self.probability, self.positive, self.negative)
+
+
+def _display(bounds: tuple[float, float] | None, digits: int) -> list[float] | None:
+    return [round(x, digits) for x in bounds] if bounds is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class PairedStatistics:
+    """An observation first; the v2 record is a presentation of this result."""
+
+    count: int
+    seed: int
+    point: Point | None = None
+    intervals: Intervals | None = None
+    resamples: int = 0
+    reason: str | None = None
+
+    @property
+    def confidence(self) -> paired.Confidence | None:
+        return self.intervals.confidence() if self.intervals is not None else None
+
+    @property
+    def regression(self) -> paired.Regression | None:
+        if self.point is None:
+            return None
+        return regression_observation(self.point.regression, self.intervals.regression if self.intervals else None)
+
+    def report(self) -> dict[str, Any]:
+        point: Point | None = self.point
+        ci: Intervals | None = self.intervals
+        test: paired.Confidence | None = self.confidence
+        regression: float | None = float(point.regression) if point else None
+        bounds: tuple[float, float] | None = (float(ci.regression[0]), float(ci.regression[1])) if ci else None
+        result: dict[str, Any] = {
+            "timing_valid": point is not None,
+            "n_pairs": self.count,
+            "n_balanced_blocks": self.count // 2,
+            "ab_ba_balanced": self.count >= 2 and self.count % 2 == 0,
+            "speedup_median_x": round(point.speedup, 4) if point else None,
+            "speedup_median_x_raw": point.speedup if point else None,
+            "speedup_ci95_x": _display(ci.speedup, 4) if ci else None,
+            "speedup_ci95_x_raw": list(ci.speedup) if ci else None,
+            "regression_pct": round(regression, 2) if regression is not None else None,
+            "regression_pct_raw": regression,
+            "regression_ci95_pct": _display(bounds, 2),
+            "regression_ci95_pct_raw": list(bounds) if bounds else None,
+            "delta_mean_us": round(point.mean_delta, 3) if point else None,
+            "delta_mean_ci95_us": _display(ci.mean_delta, 3) if ci else None,
+            "delta_mean_ci95_us_raw": list(ci.mean_delta) if ci else None,
+            "delta_median_us": round(point.median_delta, 3) if point else None,
+            "delta_median_ci95_us": _display(ci.median_delta, 3) if ci else None,
+            "delta_median_ci95_us_raw": list(ci.median_delta) if ci else None,
+            "block_sign_pos": ci.positive if ci else 0,
+            "block_sign_neg": ci.negative if ci else 0,
+            "block_sign_ties": ci.tied if ci else 0,
+            "block_sign_test_p": ci.probability if ci else None,
+            "block_sign_test_significant": test.significant if test else False,
+            "statistically_distinguishable": test.distinguishable if test else False,
+            "conflicting_metrics": test.conflict if test else False,
+            "sign_test_estimand": "per_block_mean_dominance_P(B_block>C_block)",
+            "statistical_null_assumption": "independent_per_block_treatment_exchangeability",
+            "median_null_finite_sample_type1_guaranteed": False,
+            "bootstrap_method": "paired_ab_ba_block_bootstrap_plus_exact_block_sign_test",
+            "bootstrap_seed": self.seed,
+            "bootstrap_resamples": self.resamples,
+        }
+        if self.reason is not None:
+            result["reason"] = self.reason
+        elif ci is None:
+            result["bootstrap_caveat"] = (
+                f"Formal order-balanced AB/BA inference requires an even number of paired iterations >= {MIN_INFERENCE_ITERS} "
+                f"(>= {MIN_INFERENCE_BLOCKS} balanced blocks); CI and sign test withheld."
+            )
+        else:
+            result["bootstrap_caveat"] = (
+                f"Percentile AB/BA 2-pair block bootstrap 95% CI targets the median speedup ratio S = median(B)/median(C) "
+                f"asymptotically (no universal finite-sample Type-I error bound for arbitrary asymmetric equal-median "
+                f"distributions). The companion exact two-sided balanced-block sign test (p <= 0.05, >= {MIN_INFERENCE_BLOCKS} "
+                f"blocks) tests per-block treatment dominance P(B_block > C_block) = P(C_block > B_block) and achieves exact "
+                f"Type-I error <= 5% ONLY under independent per-block treatment-exchangeability (not general equal-median "
+                f"nulls, shared global sign dependence, or thermal/clock drift)."
+            )
+        return result
+
+
+def infer_pairs(
     base_us: list[float],
     cand_us: list[float],
     *,
     n_resamples: int = _OFFICIAL_BOOTSTRAP_RESAMPLES,
     rng_seed: int = _OFFICIAL_BOOTSTRAP_SEED,
-) -> tuple[dict[str, Any], Fraction | None, tuple[Fraction, Fraction] | None]:
-    """Single consistent estimand (`S = median(B)/median(C)`) with AB/BA block bootstrap, exact sign test, and exact rational regression bounds."""
-    n = len(base_us)
+) -> PairedStatistics:
+    """Prepare exact v2 observations for the native decision service."""
+    n: int = len(base_us)
     if n == 0 or len(cand_us) != n:
         raise ValueError("Paired sample lists must be non-empty and equal length")
 
-    def _invalid_paired(reason_s: str) -> tuple[dict[str, Any], Fraction | None, tuple[Fraction, Fraction] | None]:
-        return (
-            {
-                "timing_valid": False,
-                "reason": reason_s,
-                "n_pairs": n,
-                "n_balanced_blocks": n // 2,
-                "ab_ba_balanced": bool(n >= 2 and (n % 2 == 0)),
-                "speedup_median_x": None,
-                "speedup_median_x_raw": None,
-                "speedup_ci95_x": None,
-                "speedup_ci95_x_raw": None,
-                "regression_pct": None,
-                "regression_pct_raw": None,
-                "regression_ci95_pct": None,
-                "regression_ci95_pct_raw": None,
-                "delta_mean_us": None,
-                "delta_mean_ci95_us": None,
-                "delta_mean_ci95_us_raw": None,
-                "delta_median_us": None,
-                "delta_median_ci95_us": None,
-                "delta_median_ci95_us_raw": None,
-                "block_sign_pos": 0,
-                "block_sign_neg": 0,
-                "block_sign_ties": 0,
-                "block_sign_test_p": None,
-                "block_sign_test_significant": False,
-                "statistically_distinguishable": False,
-                "conflicting_metrics": False,
-                "sign_test_estimand": "per_block_mean_dominance_P(B_block>C_block)",
-                "statistical_null_assumption": "independent_per_block_treatment_exchangeability",
-                "median_null_finite_sample_type1_guaranteed": False,
-                "bootstrap_method": "paired_ab_ba_block_bootstrap_plus_exact_block_sign_test",
-                "bootstrap_seed": rng_seed,
-                "bootstrap_resamples": 0,
-            },
-            None,
-            None,
-        )
+    def _invalid_paired(reason_s: str) -> PairedStatistics:
+        return PairedStatistics(n, rng_seed, reason=reason_s)
 
     if any((not math.isfinite(x) or x <= 0.0) for x in base_us) or any(
         (not math.isfinite(x) or x <= 0.0) for x in cand_us
@@ -260,92 +323,33 @@ def _paired_bootstrap_stats_with_exact(
         return _invalid_paired("non_positive_or_non_finite_latency_sample")
 
     try:
-        deltas = [c - b for b, c in zip(base_us, cand_us)]
+        deltas: list[float] = [c - b for b, c in zip(base_us, cand_us)]
         if any(not math.isfinite(d) for d in deltas):
             return _invalid_paired("non_finite_paired_delta")
-        s_base = sorted(base_us)
-        s_cand = sorted(cand_us)
-        base_med = _quantile(s_base, 0.5)
-        cand_med = _quantile(s_cand, 0.5)
+        s_base: list[float] = sorted(base_us)
+        s_cand: list[float] = sorted(cand_us)
+        base_med: float = _quantile(s_base, 0.5)
+        cand_med: float = _quantile(s_cand, 0.5)
         if not (math.isfinite(base_med) and math.isfinite(cand_med) and base_med > 0.0 and cand_med > 0.0):
             return _invalid_paired("non_positive_or_non_finite_median")
-        obs_speedup = base_med / cand_med
+        obs_speedup: float = base_med / cand_med
         if not (math.isfinite(obs_speedup) and obs_speedup > 0.0):
             return _invalid_paired("speedup_overflow_or_underflow")
-        f_bm = _median_exact_frac(s_base)
-        f_cm = _median_exact_frac(s_cand)
-        obs_reg_frac = Fraction(100) * (f_cm - f_bm) / f_bm
-        obs_reg_pct = float(obs_reg_frac)
-        obs_d_mean = _safe_mean(deltas)
-        obs_d_med = _quantile(sorted(deltas), 0.5)
+        f_bm: Fraction = _median_exact_frac(s_base)
+        f_cm: Fraction = _median_exact_frac(s_cand)
+        obs_reg_frac: Fraction = Fraction(100) * (f_cm - f_bm) / f_bm
+        obs_reg_pct: float = float(obs_reg_frac)
+        obs_d_mean: float = _safe_mean(deltas)
+        obs_d_med: float = _quantile(sorted(deltas), 0.5)
         if not (math.isfinite(obs_reg_pct) and math.isfinite(obs_d_mean) and math.isfinite(obs_d_med)):
             return _invalid_paired("derived_paired_stat_overflow")
     except ArithmeticError:
         return _invalid_paired("arithmetic_error_in_paired_stats")
-    n_blocks = n // 2
+    point: Point = Point(obs_speedup, obs_reg_frac, obs_d_mean, obs_d_med)
+    if n % 2 or n < MIN_INFERENCE_ITERS:
+        return PairedStatistics(n, rng_seed, point)
 
-    ab_ba_balanced = bool(n >= 2 and (n % 2 == 0))
-    if not ab_ba_balanced or n < MIN_INFERENCE_ITERS or n_blocks < MIN_INFERENCE_BLOCKS:
-        return (
-            {
-                "timing_valid": True,
-                "n_pairs": n,
-                "n_balanced_blocks": n_blocks,
-                "ab_ba_balanced": ab_ba_balanced,
-                "speedup_median_x": round(obs_speedup, 4),
-                "speedup_median_x_raw": obs_speedup,
-                "speedup_ci95_x": None,
-                "speedup_ci95_x_raw": None,
-                "regression_pct": round(obs_reg_pct, 2),
-                "regression_pct_raw": obs_reg_pct,
-                "regression_ci95_pct": None,
-                "regression_ci95_pct_raw": None,
-                "delta_mean_us": round(obs_d_mean, 3),
-                "delta_mean_ci95_us": None,
-                "delta_mean_ci95_us_raw": None,
-                "delta_median_us": round(obs_d_med, 3),
-                "delta_median_ci95_us": None,
-                "delta_median_ci95_us_raw": None,
-                "block_sign_pos": 0,
-                "block_sign_neg": 0,
-                "block_sign_ties": 0,
-                "block_sign_test_p": None,
-                "block_sign_test_significant": False,
-                "statistically_distinguishable": False,
-                "conflicting_metrics": False,
-                "sign_test_estimand": "per_block_mean_dominance_P(B_block>C_block)",
-                "statistical_null_assumption": "independent_per_block_treatment_exchangeability",
-                "median_null_finite_sample_type1_guaranteed": False,
-                "bootstrap_method": "paired_ab_ba_block_bootstrap_plus_exact_block_sign_test",
-                "bootstrap_caveat": (
-                    f"Formal order-balanced AB/BA inference requires an even number of paired iterations >= {MIN_INFERENCE_ITERS} "
-                    f"(>= {MIN_INFERENCE_BLOCKS} balanced blocks); CI and sign test withheld."
-                ),
-                "bootstrap_seed": rng_seed,
-                "bootstrap_resamples": 0,
-            },
-            obs_reg_frac,
-            None,
-        )
-
-    blocks: list[tuple[int, int]] = [(bi, bi + 1) for bi in range(0, n, 2)]
-    nb = len(blocks)
-
-    # Exact two-sided paired sign test across order-balanced AB/BA blocks (exact Fraction sums avoid 1e308+1e308 overflow ties)
-    sign_pos = 0
-    sign_neg = 0
-    sign_ties = 0
-    for i0, i1 in blocks:
-        b_blk_f = Fraction.from_float(base_us[i0]) + Fraction.from_float(base_us[i1])
-        c_blk_f = Fraction.from_float(cand_us[i0]) + Fraction.from_float(cand_us[i1])
-        if b_blk_f > c_blk_f:
-            sign_pos += 1
-        elif b_blk_f < c_blk_f:
-            sign_neg += 1
-        else:
-            sign_ties += 1
-    sign_p = _exact_two_sided_sign_test_p(sign_pos, sign_neg)
-    sign_sig = bool(sign_p <= 0.05)
+    sign_pos, sign_neg, sign_ties, sign_p = paired.sign_test(base_us, cand_us)
 
     from proofline._native.statistics import paired_bootstrap
 
@@ -353,9 +357,7 @@ def _paired_bootstrap_stats_with_exact(
     # engine consumes batches of words, never a Python call per sampled block.
     rng: random.Random = random.Random(rng_seed)
     try:
-        boot_sp, boot_dm, boot_dmed, counts, overflows = paired_bootstrap(
-            base_us, cand_us, n_resamples, rng.randbytes
-        )
+        boot_sp, boot_dm, boot_dmed, counts, overflows = paired_bootstrap(base_us, cand_us, n_resamples, rng.randbytes)
     except OverflowError:
         return _invalid_paired("bootstrap_resample_overflow_or_underflow")
 
@@ -368,71 +370,39 @@ def _paired_bootstrap_stats_with_exact(
         if not (math.isfinite(sp_lo) and math.isfinite(sp_hi) and sp_lo > 0.0 and sp_hi > 0.0):
             return _invalid_paired("bootstrap_speedup_ci_overflow_or_underflow")
         reg_lo_frac, reg_hi_frac = _regression_interval(counts, n_resamples)
-        reg_lo = float(reg_lo_frac)
-        reg_hi = float(reg_hi_frac)
+        reg_lo: float = float(reg_lo_frac)
+        reg_hi: float = float(reg_hi_frac)
         if not all(math.isfinite(x) for x in (dm_lo, dm_hi, dmed_lo, dmed_hi, reg_lo, reg_hi)):
             return _invalid_paired("bootstrap_ci_overflow")
     except ArithmeticError:
         return _invalid_paired("arithmetic_error_in_bootstrap")
 
-    med_faster = sp_lo > 1.0
-    med_slower = sp_hi < 1.0
-    mean_faster = dm_hi < 0.0
-    mean_slower = dm_lo > 0.0
-    sign_faster = bool(sign_sig and sign_pos > sign_neg)
-    sign_slower = bool(sign_sig and sign_neg > sign_pos)
-    conflicting = bool(
-        (med_faster and (mean_slower or sign_slower)) or (med_slower and (mean_faster or sign_faster))
-    )
-    sufficient_n = bool(n >= MIN_INFERENCE_ITERS and nb >= MIN_INFERENCE_BLOCKS and ab_ba_balanced)
-    distinguishable = bool(
-        sufficient_n and not conflicting and ((med_faster and sign_faster) or (med_slower and sign_slower))
-    )
-
-    return (
-        {
-            "timing_valid": True,
-            "n_pairs": n,
-            "n_balanced_blocks": n_blocks,
-            "ab_ba_balanced": True,
-            "speedup_median_x": round(obs_speedup, 4),
-            "speedup_median_x_raw": obs_speedup,
-            "speedup_ci95_x": [round(sp_lo, 4), round(sp_hi, 4)],
-            "speedup_ci95_x_raw": [sp_lo, sp_hi],
-            "regression_pct": round(obs_reg_pct, 2),
-            "regression_pct_raw": obs_reg_pct,
-            "regression_ci95_pct": [round(reg_lo, 2), round(reg_hi, 2)],
-            "regression_ci95_pct_raw": [reg_lo, reg_hi],
-            "delta_mean_us": round(obs_d_mean, 3),
-            "delta_mean_ci95_us": [round(dm_lo, 3), round(dm_hi, 3)],
-            "delta_mean_ci95_us_raw": [dm_lo, dm_hi],
-            "delta_median_us": round(obs_d_med, 3),
-            "delta_median_ci95_us": [round(dmed_lo, 3), round(dmed_hi, 3)],
-            "delta_median_ci95_us_raw": [dmed_lo, dmed_hi],
-            "block_sign_pos": sign_pos,
-            "block_sign_neg": sign_neg,
-            "block_sign_ties": sign_ties,
-            "block_sign_test_p": sign_p,
-            "block_sign_test_significant": sign_sig,
-            "statistically_distinguishable": distinguishable,
-            "conflicting_metrics": conflicting,
-            "sign_test_estimand": "per_block_mean_dominance_P(B_block>C_block)",
-            "statistical_null_assumption": "independent_per_block_treatment_exchangeability",
-            "median_null_finite_sample_type1_guaranteed": False,
-            "bootstrap_method": "paired_ab_ba_block_bootstrap_plus_exact_block_sign_test",
-            "bootstrap_caveat": (
-                f"Percentile AB/BA 2-pair block bootstrap 95% CI targets the median speedup ratio S = median(B)/median(C) "
-                f"asymptotically (no universal finite-sample Type-I error bound for arbitrary asymmetric equal-median "
-                f"distributions). The companion exact two-sided balanced-block sign test (p <= 0.05, >= {MIN_INFERENCE_BLOCKS} "
-                f"blocks) tests per-block treatment dominance P(B_block > C_block) = P(C_block > B_block) and achieves exact "
-                f"Type-I error <= 5% ONLY under independent per-block treatment-exchangeability (not general equal-median "
-                f"nulls, shared global sign dependence, or thermal/clock drift)."
-            ),
-            "bootstrap_seed": rng_seed,
-            "bootstrap_resamples": n_resamples,
-        },
-        obs_reg_frac,
+    ci: Intervals = Intervals(
+        (sp_lo, sp_hi),
         (reg_lo_frac, reg_hi_frac),
+        (dm_lo, dm_hi),
+        (dmed_lo, dmed_hi),
+        sign_pos,
+        sign_neg,
+        sign_ties,
+        sign_p,
+    )
+    return PairedStatistics(n, rng_seed, point, ci, n_resamples)
+
+
+def _paired_bootstrap_stats_with_exact(
+    base_us: list[float],
+    cand_us: list[float],
+    *,
+    n_resamples: int = _OFFICIAL_BOOTSTRAP_RESAMPLES,
+    rng_seed: int = _OFFICIAL_BOOTSTRAP_SEED,
+) -> tuple[dict[str, Any], Fraction | None, tuple[Fraction, Fraction] | None]:
+    """Legacy report and exact arithmetic fields for bench.v2 consumers."""
+    result: PairedStatistics = infer_pairs(base_us, cand_us, n_resamples=n_resamples, rng_seed=rng_seed)
+    return (
+        result.report(),
+        result.point.regression if result.point else None,
+        result.intervals.regression if result.intervals else None,
     )
 
 
@@ -469,117 +439,46 @@ def _evaluate_bench_decision(
     regression_ci95_frac: tuple[Fraction, Fraction] | None = None,
     workload_bound: bool = True,
 ) -> dict[str, Any]:
-    """Single pure decision function shared by `benchmark_pair` and `validate_bench_report` (exact rational regression boundary)."""
-    sufficient_inference = bool(
-        iters >= MIN_INFERENCE_ITERS and ab_ba_balanced and n_balanced_blocks >= MIN_INFERENCE_BLOCKS
+    """Legacy keyword adapter to the typed bench.v2 comparison service."""
+    regression: paired.Regression | None = None
+    if timing_valid and regression_pct_raw is not None:
+        point: Fraction = regression_pct_frac if regression_pct_frac is not None else Fraction(regression_pct_raw)
+        bounds: tuple[Fraction, Fraction] | None = regression_ci95_frac
+        if bounds is None and regression_ci95_pct_raw is not None:
+            bounds = (Fraction(regression_ci95_pct_raw[0]), Fraction(regression_ci95_pct_raw[1]))
+        regression = regression_observation(point, bounds)
+    confidence: paired.Confidence | None = None
+    if speedup_ci95_x_raw is not None:
+        confidence = paired.Confidence(
+            speedup_ci95_x_raw,
+            (0.0, 0.0),
+            1.0 if sign_test_p is None else sign_test_p,
+            sign_pos,
+            sign_neg,
+            conflicting_metrics,
+        )
+    status: str = "SKIPPED" if not check_parity else parity_status if parity_ok else "FAILED"
+    return paired.assess_pair(
+        iters,
+        status,
+        target_isolation == "ISOLATED_CLONE",
+        workload_bound,
+        regression,
+        confidence,
+        max_regression_pct,
     )
 
-    reg_gate_3state = "NOT_SET"
-    point_reg_ok = True
-    confidence_reg_ok = True
-    if max_regression_pct is not None:
-        if not timing_valid or regression_pct_raw is None:
-            reg_gate_3state = "INVALID_TIMING"
-            point_reg_ok = False
-            confidence_reg_ok = False
-        else:
-            f_max_reg = Fraction.from_float(float(max_regression_pct))
-            f_pt_reg = (
-                regression_pct_frac
-                if regression_pct_frac is not None
-                else Fraction.from_float(float(regression_pct_raw))
-            )
-            point_reg_ok = f_pt_reg <= f_max_reg
-            if regression_ci95_pct_raw is not None and sufficient_inference:
-                if regression_ci95_frac is not None:
-                    f_r_lo, f_r_hi = regression_ci95_frac
-                else:
-                    f_r_lo = Fraction.from_float(float(regression_ci95_pct_raw[0]))
-                    f_r_hi = Fraction.from_float(float(regression_ci95_pct_raw[1]))
-                if f_r_hi <= f_max_reg:
-                    reg_gate_3state = "PASS"
-                    confidence_reg_ok = True
-                elif f_r_lo > f_max_reg:
-                    reg_gate_3state = "FAIL"
-                    confidence_reg_ok = False
-                else:
-                    reg_gate_3state = "INCONCLUSIVE"
-                    confidence_reg_ok = False
-            else:
-                reg_gate_3state = "PASS_POINT_ONLY" if point_reg_ok else "FAIL_POINT_ONLY"
-                confidence_reg_ok = False
 
-    sign_sig = bool(sign_test_p is not None and sign_test_p <= 0.05)
-    sign_faster = bool(sign_sig and sign_pos > sign_neg)
-    sign_slower = bool(sign_sig and sign_neg > sign_pos)
-    distinguishable = False
+def _inclusive_limit(value: Fraction) -> float:
+    # v2 accepts binary64 limits but compares the original rational observation.
+    # Rounding *up* encodes that order exactly: for every binary64 threshold t,
+    # value <= t if and only if ceil_binary64(value) <= t.
+    nearest: float = float(value)
+    return math.nextafter(nearest, math.inf) if nearest < value else nearest
 
-    if not timing_valid:
-        perf_verdict = "INVALID_TIMING"
-    elif iters < MIN_INFERENCE_ITERS:
-        perf_verdict = "INSUFFICIENT_SAMPLES"
-    elif not ab_ba_balanced:
-        perf_verdict = "UNBALANCED_ODD_ITERS"
-    elif conflicting_metrics:
-        perf_verdict = "CONFLICTING_METRICS"
-    else:
-        assert speedup_ci95_x_raw is not None
-        sp_lo_raw, sp_hi_raw = float(speedup_ci95_x_raw[0]), float(speedup_ci95_x_raw[1])
-        if sp_lo_raw > 1.0 and sign_faster:
-            perf_verdict = "FASTER"
-            distinguishable = True
-        elif sp_hi_raw < 1.0 and sign_slower:
-            perf_verdict = "SLOWER"
-            distinguishable = True
-        else:
-            perf_verdict = "INCONCLUSIVE_NOISE"
 
-    if check_parity and not parity_ok:
-        top_verdict = "PARITY_FAILED"
-        evidence_tier = "MEASURED_PARITY_FAILED"
-    elif not timing_valid:
-        top_verdict = "INVALID_TIMING"
-        evidence_tier = "MEASURED_INVALID_TIMING"
-    elif not check_parity:
-        top_verdict = "REGRESSION_EXCEEDED" if not point_reg_ok else perf_verdict
-        evidence_tier = "MEASURED_UNVERIFIED_PARITY"
-    elif target_isolation != "ISOLATED_CLONE":
-        top_verdict = "REGRESSION_EXCEEDED" if not point_reg_ok else perf_verdict
-        evidence_tier = "MEASURED_UNISOLATED_CALLABLE"
-    elif not workload_bound:
-        top_verdict = "REGRESSION_EXCEEDED" if not point_reg_ok else perf_verdict
-        evidence_tier = "MEASURED_UNBOUND_WORKLOAD"
-    else:
-        top_verdict = "REGRESSION_EXCEEDED" if not point_reg_ok else perf_verdict
-        if parity_status == "PASSED_SAME_DTYPE_ONLY":
-            evidence_tier = "MEASURED_SAME_DTYPE_ONLY"
-        elif parity_status == "PASSED_BASELINE_FP32_DRIFT":
-            evidence_tier = "MEASURED_BASELINE_FP32_DRIFT"
-        else:
-            evidence_tier = "MEASURED"
-
-    speedup_valid = bool(
-        check_parity
-        and parity_ok
-        and timing_valid
-        and sufficient_inference
-        and target_isolation == "ISOLATED_CLONE"
-        and not conflicting_metrics
-    )
-    point_gate_passed = bool(check_parity and parity_ok and timing_valid and point_reg_ok)
-    confidence_gate_passed = bool(speedup_valid and (max_regression_pct is None or reg_gate_3state == "PASS"))
-    gate_passed = bool(speedup_valid and point_reg_ok and (max_regression_pct is None or confidence_reg_ok))
-
-    return {
-        "regression_gate_status": reg_gate_3state,
-        "point_estimate_regression_ok": point_reg_ok,
-        "confidence_regression_ok": confidence_reg_ok,
-        "performance_verdict": perf_verdict,
-        "verdict": top_verdict,
-        "evidence_tier": evidence_tier,
-        "speedup_valid": speedup_valid,
-        "point_gate_passed": point_gate_passed,
-        "confidence_gate_passed": confidence_gate_passed,
-        "gate_passed": gate_passed,
-        "statistically_distinguishable": distinguishable,
-    }
+def regression_observation(point: Fraction, bounds: tuple[Fraction, Fraction] | None) -> paired.Regression:
+    interval: tuple[float, float] | None = None
+    if bounds is not None:
+        interval = (_inclusive_limit(bounds[0]), _inclusive_limit(bounds[1]))
+    return paired.Regression(_inclusive_limit(point), interval)

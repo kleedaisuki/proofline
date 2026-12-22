@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+from proofline._native import paired
 from proofline.experiments.measurement.contracts import (
     _FP32_REFERENCE_SCOPE,
     _REFERENCE_PRECISION_POLICY,
@@ -77,9 +78,7 @@ def _validate_leaf_parity_record(
             return False, False, f"invalid_{name}_unique_tensor_pairs_compared"
         if "output_alias_consistent" not in rec or not isinstance(rec["output_alias_consistent"], bool):
             return False, False, f"missing_or_invalid_{name}_output_alias_consistent"
-        if "output_storage_alias_consistent" not in rec or not isinstance(
-            rec["output_storage_alias_consistent"], bool
-        ):
+        if "output_storage_alias_consistent" not in rec or not isinstance(rec["output_storage_alias_consistent"], bool):
             return False, False, f"missing_or_invalid_{name}_output_storage_alias_consistent"
         if passed and ((not rec["output_alias_consistent"]) or (not rec["output_storage_alias_consistent"])):
             return False, False, f"contradictory_{name}_passed_with_inconsistent_output_aliasing"
@@ -111,9 +110,7 @@ def _validate_leaf_parity_record(
                 return False, False, f"invalid_{name}_{b_lo}_or_{b_hi}"
         if "output_alias_consistent" not in rec or not isinstance(rec["output_alias_consistent"], bool):
             return False, False, f"missing_or_invalid_{name}_output_alias_consistent"
-        if "output_storage_alias_consistent" not in rec or not isinstance(
-            rec["output_storage_alias_consistent"], bool
-        ):
+        if "output_storage_alias_consistent" not in rec or not isinstance(rec["output_storage_alias_consistent"], bool):
             return False, False, f"missing_or_invalid_{name}_output_storage_alias_consistent"
         if passed and ((not rec["output_alias_consistent"]) or (not rec["output_storage_alias_consistent"])):
             return False, False, f"contradictory_{name}_passed_with_inconsistent_output_aliasing"
@@ -393,9 +390,7 @@ def parity(bench_rep: Record, par: Record, run: Protocol, parsed_env_tdt: torch.
     if not isinstance(bench_rep.get("parity_passed"), bool) or not isinstance(bench_rep.get("parity_status"), str):
         return False, "UNMEASURED", "incomplete_top_level_parity_fields"
 
-    sd_ok_schema, sd_passed, sd_err = _validate_leaf_parity_record(
-        sd, name="same_dtype", rtol=par_rtol, atol=par_atol
-    )
+    sd_ok_schema, sd_passed, sd_err = _validate_leaf_parity_record(sd, name="same_dtype", rtol=par_rtol, atol=par_atol)
     if not sd_ok_schema or not isinstance(sd, dict):
         return False, "UNMEASURED", sd_err
     pw_ok_schema, pw_passed, pw_err = _validate_leaf_parity_record(
@@ -553,19 +548,7 @@ def parity(bench_rep: Record, par: Record, run: Protocol, parsed_env_tdt: torch.
         ):
             return False, "UNMEASURED", "contradictory_output_precision_verified_on_fp32_downcast_record"
 
-    # Re-derive exact ground-truth parity status from verified leaf evidence (explicitly surfacing baseline FP32 drift.)
-    if (not sd_passed) or (not pw_passed) or (not tp_passed) or (not se_passed) or f32_stat in ("FAILED", "ERROR"):
-        derived_passed = False
-        derived_pstat = "FAILED"
-    elif f32_stat in ("UNSUPPORTED", "INTERNAL_DOWNCAST_UNVERIFIED"):
-        derived_passed = True
-        derived_pstat = "PASSED_SAME_DTYPE_ONLY"
-    elif exp_base_drift:
-        derived_passed = True
-        derived_pstat = "PASSED_BASELINE_FP32_DRIFT"
-    else:
-        derived_passed = True
-        derived_pstat = "PASSED"
+    derived_passed, derived_pstat = paired.parity(sd_passed, pw_passed, tp_passed, se_passed, f32_stat, exp_base_drift)
 
     # Reject internal AND top-level contradictions in forged reports.
     if (

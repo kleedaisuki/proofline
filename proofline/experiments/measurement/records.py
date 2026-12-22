@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from fractions import Fraction
 from typing import Any
 
 import torch
+
+from proofline._native import paired
 
 Validation = tuple[bool, str, str]
 Record = dict[str, Any]
@@ -33,14 +34,8 @@ class Protocol:
 
 @dataclass(frozen=True, slots=True)
 class Inference:
-    regression_pct: float
-    speedup_ci: list[float] | None
-    regression_ci: list[float] | None
-    sign_p: float | None
-    positive: int
-    negative: int
-    regression: Fraction | None
-    bounds: tuple[Fraction, Fraction] | None
+    regression: paired.Regression
+    confidence: paired.Confidence | None
 
 
 @dataclass(frozen=True, slots=True)

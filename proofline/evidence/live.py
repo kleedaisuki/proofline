@@ -10,7 +10,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from proofline._native import evidence
+from proofline._native import attribution
 from proofline.config import settings
 from proofline.evidence.policy import LivePolicy, live_policy
 from proofline.evidence.timeline import model_floors
@@ -176,13 +176,10 @@ def profile_live_gap(
             except Exception as exc:
                 cudagraph_err = repr(exc)[:200]
 
-    ref_gpu_us: float = t_graph_us if t_graph_us is not None else t_eager_us
-    attribution: evidence.Attribution = evidence.attribute(
-        ref_gpu_us, t_stage_l2_us, t_canon_raw_us
+    result: attribution.LiveAttribution = attribution.attribute_live(
+        t_eager_us, t_graph_us, t_stage_l2_us, t_canon_raw_us
     )
-    b1_dispatch: float | None = (
-        max(0.0, t_eager_us - t_graph_us) if t_graph_us is not None else None
-    )
+    b1_dispatch: float | None = result.dispatch_us
 
     return {
         "ok": True,
@@ -199,8 +196,8 @@ def profile_live_gap(
             "1_eager_dispatch_overhead_us": round(b1_dispatch, 3)
             if b1_dispatch is not None
             else None,
-            "2_fusion_and_redundancy_gap_us": round(attribution.redundancy, 3),
-            "3_kernel_microefficiency_gap_us": round(attribution.residual, 3),
-            "4_canonical_model_floor_us": round(attribution.floor, 3),
+            "2_fusion_and_redundancy_gap_us": round(result.model_gap.redundancy, 3),
+            "3_kernel_microefficiency_gap_us": round(result.model_gap.residual, 3),
+            "4_canonical_model_floor_us": round(result.model_gap.floor, 3),
         },
     }

@@ -6,15 +6,13 @@ import copy
 import math
 from typing import Any
 
+from proofline._native import paired
 from proofline._utils import sanitize_json as _sanitize_json
 from proofline.experiments.measurement.contracts import (
     _BENCH_SCHEMA_VERSION,
     _OFFICIAL_BOOTSTRAP_RESAMPLES,
     _OFFICIAL_BOOTSTRAP_SEED,
     _VALID_EVIDENCE_TIERS,
-)
-from proofline.experiments.measurement.statistics import (
-    _evaluate_bench_decision,
 )
 from proofline.experiments.measurement.workload import (
     _module_structure_fingerprint,
@@ -139,49 +137,35 @@ def validate_bench_report(
                 return False, f"contradictory_{nm}({got_v!r} vs {exp_v!r})"
         return True, "ok"
 
-    exp_dec = _evaluate_bench_decision(
-        check_parity=checks.checked,
-        parity_ok=checks.passed,
-        parity_status=checks.status,
-        timing_valid=True,
-        iters=run.iterations,
-        ab_ba_balanced=run.balanced,
-        n_balanced_blocks=run.blocks,
-        target_isolation=run.isolation,
-        max_regression_pct=run.regression_limit,
-        regression_pct_raw=stats.regression_pct,
-        speedup_ci95_x_raw=stats.speedup_ci,
-        regression_ci95_pct_raw=stats.regression_ci,
-        conflicting_metrics=pc["conflicting_metrics"],
-        sign_test_p=stats.sign_p,
-        sign_pos=stats.positive,
-        sign_neg=stats.negative,
-        regression_pct_frac=stats.regression,
-        regression_ci95_frac=stats.bounds,
-        workload_bound=identity.bound,
+    exp_dec: dict[str, bool | str] = paired.assess_pair(
+        run.iterations,
+        checks.status,
+        run.isolation == "ISOLATED_CLONE",
+        identity.bound,
+        stats.regression,
+        stats.confidence,
+        run.regression_limit,
     )
     dec_ok, dec_err = _verify_all_decisions(exp_dec)
     if not dec_ok:
         return False, "UNMEASURED", dec_err
-    if not checks.checked:
-        return True, "MEASURED_UNVERIFIED_PARITY", "parity_skipped"
-    if not checks.passed:
-        return True, "MEASURED_PARITY_FAILED", "parity_failed"
-    if run.isolation != "ISOLATED_CLONE":
-        return True, "MEASURED_UNISOLATED_CALLABLE", "unisolated_callable_target"
-    if identity.unbound_workload:
-        return True, "MEASURED_UNBOUND_WORKLOAD", "plan_or_callable_missing_verifiable_workload_or_layout_identity"
-    if identity.baseline_only_bound:
-        return (
-            True,
-            "MEASURED_BASELINE_ONLY_BOUND",
-            "baseline_and_input_bound_but_expected_plan_lacks_candidate_identity",
-        )
-    if checks.status == "PASSED_SAME_DTYPE_ONLY":
-        return True, "MEASURED_SAME_DTYPE_ONLY", f"fp32_reference_{checks.reference_status.lower()}"
-    if checks.status == "PASSED_BASELINE_FP32_DRIFT":
-        return True, "MEASURED_BASELINE_FP32_DRIFT", "baseline_low_vs_fp32_failed"
-    return True, "MEASURED", "verified_paired_measurement"
+    tier: str = paired.evidence_tier(
+        checks.status,
+        run.isolation == "ISOLATED_CLONE",
+        identity.unbound_workload,
+        identity.baseline_only_bound,
+    )
+    reasons: dict[str, str] = {
+        "MEASURED_UNVERIFIED_PARITY": "parity_skipped",
+        "MEASURED_PARITY_FAILED": "parity_failed",
+        "MEASURED_UNISOLATED_CALLABLE": "unisolated_callable_target",
+        "MEASURED_UNBOUND_WORKLOAD": "plan_or_callable_missing_verifiable_workload_or_layout_identity",
+        "MEASURED_BASELINE_ONLY_BOUND": "baseline_and_input_bound_but_expected_plan_lacks_candidate_identity",
+        "MEASURED_SAME_DTYPE_ONLY": f"fp32_reference_{checks.reference_status.lower()}",
+        "MEASURED_BASELINE_FP32_DRIFT": "baseline_low_vs_fp32_failed",
+        "MEASURED": "verified_paired_measurement",
+    }
+    return True, tier, reasons[tier]
 
 
 def attach_bench_to_plan(
@@ -278,16 +262,12 @@ def format_bench_report(rep: dict[str, Any]) -> str:
     timing_ok = bool(p.get("timing_valid", True))
     if timing_ok:
         sp_val = (
-            p.get("speedup_median_x_raw")
-            if p.get("speedup_median_x_raw") is not None
-            else p.get("speedup_median_x")
+            p.get("speedup_median_x_raw") if p.get("speedup_median_x_raw") is not None else p.get("speedup_median_x")
         )
         sp_s = f"{float(sp_val):.3f}x" if sp_val is not None else "n/a"
         sp_ci = p.get("speedup_ci95_x_raw") or p.get("speedup_ci95_x")
         ci_s = f"[{float(sp_ci[0]):.3f}x, {float(sp_ci[1]):.3f}x]" if sp_ci else "n/a"
-        reg_val = (
-            p.get("regression_pct_raw") if p.get("regression_pct_raw") is not None else p.get("regression_pct")
-        )
+        reg_val = p.get("regression_pct_raw") if p.get("regression_pct_raw") is not None else p.get("regression_pct")
         reg_s = f"{float(reg_val):+.2f}%" if reg_val is not None else "n/a"
         perf_line = f"  Primary Speedup (↑): {sp_s} (95% CI {ci_s}) | Median Regression (↓): {reg_s} | speedup_valid={rep.get('speedup_valid')}"
     else:
@@ -320,7 +300,5 @@ def format_bench_report(rep: dict[str, Any]) -> str:
             f"same_dtype max_abs={sd.get('max_abs_diff')} | fp32_ref={f32.get('status')} max_abs={f32.get('max_abs_diff')}{drift_note}"
         )
     else:
-        lines.append(
-            "  Parity Gate  : SKIPPED (--no-parity; numerical equivalence not verified; speedup_valid=False)"
-        )
+        lines.append("  Parity Gate  : SKIPPED (--no-parity; numerical equivalence not verified; speedup_valid=False)")
     return "\n".join(lines)

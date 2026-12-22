@@ -1,19 +1,23 @@
 """
 _fp_bounds -- Inductive Floating-Point Round-Off Bound Engine (TensorLean Section 4.4).
 
-Extracted from `ptx_verify.py` so lightweight solvers (`schedule_solver`, `fusion_blueprint`,
-`op_autoopt`) can call `infer_fp_error_bound` without parsing the full PTX/Z3/Lean verifier.
+The native engine evaluates closed numerical models and exact tolerance margins.
+Explicit DAGs retain Python integer and Fraction literals until representability
+has been established, including inputs wider than the binary64 significand.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, Decimal, localcontext
 from fractions import Fraction
-from typing import Any, ClassVar, Literal, Sequence, TypeAlias
+from functools import cache
+from typing import Any, ClassVar, Literal, TypeAlias
 
-from proofline.config import settings
+from proofline._native import roundoff
+from proofline._native.roundoff import Bound, SplitAttentionBounds
+from proofline.config import current_config, settings
 from proofline.evidence.formats import ALIASES as _CANON_DTYPE
 from proofline.evidence.formats import FORMATS as _FP_FORMAT_PARAMS
 from proofline.evidence.formats import FP_ANALYSIS, AnalysisPolicy
@@ -46,7 +50,8 @@ def _normalize_fp_dtype(dtype: str, param_name: str = "dtype") -> str:
         raise ValueError(
             f"Unknown {param_name} {dtype!r}; supported: {', '.join(_CANON_DTYPE)}"
         )
-    return _CANON_DTYPE[key]
+    canonical: str = _CANON_DTYPE[key]
+    return canonical
 
 
 def _validate_positive_int(val: Any, name: str, *, max_val: int | None = None) -> int:
@@ -75,7 +80,7 @@ def _validate_spec_tol(spec_tol: dict[str, Any] | None) -> dict[str, Any] | None
     if not isinstance(spec_tol, dict):
         raise ValueError(f"spec_tol must be a dict or None, got {type(spec_tol).__name__}")
 
-    mode_keys = [k for k in ("mode", "format", "kind") if k in spec_tol]
+    mode_keys: list[str] = [k for k in ("mode", "format", "kind") if k in spec_tol]
     if len(mode_keys) > 1:
         raise ValueError(f"conflicting tolerance mode alias keys in spec_tol: {mode_keys}")
     raw_mode = spec_tol[mode_keys[0]] if mode_keys else "allclose"
@@ -244,29 +249,9 @@ def _is_exact_in_dtype(val: float, dt: str, *, ftz_out: bool = False) -> bool:
 
 
 def _accum_factor(n: int, u: float) -> tuple[float | None, bool]:
-    """Universal, strictly monotonic upward-enclosed accumulation factor >= (1 + u)^n - 1 (exact Decimal ceiling)."""
-    if n <= 0:
-        return 0.0, False
-    log_est = float(n) * math.log1p(u)
-    if not math.isfinite(log_est) or log_est > 709.0:
-        return None, True
-    with localcontext() as ctx:
-        ctx.prec = 80
-        ctx.rounding = ROUND_CEILING
-        du = Decimal.from_float(u)
-        d_val = (Decimal(1) + du) ** int(n) - Decimal(1)
-        try:
-            fv = float(d_val)
-        except OverflowError:
-            return None, True
-        if not math.isfinite(fv):
-            return None, True
-        # Guarantee binary64 representation is >= exact ceiling `d_val`
-        if Decimal.from_float(fv) < d_val:
-            fv = math.nextafter(fv, math.inf)
-        if not math.isfinite(fv):
-            return None, True
-    return fv, False
+    """Compatibility projection of the native directed binary coefficient."""
+    factor: float | None = roundoff.accumulation_factor(max(n, 0), u)
+    return factor, factor is None
 
 
 def _fp_input_err_envelope(st: _FPResult) -> float | None:
@@ -343,7 +328,7 @@ def _fp_apply_rounding(
     # - RM (`rm`): x < -max_val overflows to -inf; x > max_val rounds to finite +max_val with residual |x| - max_val.
     rm_low = str(round_mode).strip().lower()
     max_q = Fraction(max_val)
-    ulp_max_exp = int(math.floor(math.log2(max_val))) - (int(spec["sig_bits"]) - 1)
+    ulp_max_exp: int = math.floor(math.log2(max_val)) - (int(spec["sig_bits"]) - 1)
     ulp_max_q = Fraction(1 << ulp_max_exp, 1) if ulp_max_exp >= 0 else Fraction(1, 1 << (-ulp_max_exp))
     rn_cutoff_q = max_q + ulp_max_q / 2
     try:
@@ -462,6 +447,7 @@ def _fp_step_op(
 
     # Propagate the first invalid input before dispatch. Arithmetic consumes
     # only complete enclosures, including in multi-operand and predicated paths.
+    ex_f: Fraction | None
     operands: list[_FPState] = []
     for inp in inputs:
         if isinstance(inp, _FPFailure):
@@ -475,11 +461,11 @@ def _fp_step_op(
         if len(operands) != 2:
             raise ValueError(f"FP op '{op}' requires 2 inputs, got {len(operands)}")
         a, b = operands
-        # Exact rational outward-bounded interval endpoints prevent catastrophic FP64 host cancellation! (#84 #8)
-        lo_q = (Fraction(a.lo) + Fraction(b.lo)) if op == "add" else (Fraction(a.lo) - Fraction(b.hi))
-        hi_q = (Fraction(a.hi) + Fraction(b.hi)) if op == "add" else (Fraction(a.hi) - Fraction(b.lo))
-        lo = _outward_float_bounds(lo_q)[0]
-        hi = _outward_float_bounds(hi_q)[1]
+        # Exact singleton literals retain their rational identity below.
+        # Binary endpoints share the directed native arithmetic with named studies.
+        lo, hi = roundoff.sum_range(
+            a.lo, a.hi, b.lo if op == "add" else -b.hi, b.hi if op == "add" else -b.lo
+        )
         ea = _fp_input_err_envelope(a)
         eb = _fp_input_err_envelope(b)
         if ea is None or eb is None:
@@ -497,11 +483,7 @@ def _fp_step_op(
         if len(operands) != 2:
             raise ValueError(f"FP op 'mul' requires 2 inputs, got {len(operands)}")
         a, b = operands
-        qa_lo, qa_hi = Fraction(a.lo), Fraction(a.hi)
-        qb_lo, qb_hi = Fraction(b.lo), Fraction(b.hi)
-        q_corners = [qa_lo * qb_lo, qa_lo * qb_hi, qa_hi * qb_lo, qa_hi * qb_hi]
-        lo = _outward_float_bounds(min(q_corners))[0]
-        hi = _outward_float_bounds(max(q_corners))[1]
+        lo, hi = roundoff.product_range(a.lo, a.hi, b.lo, b.hi, 0.0, 0.0)
         ma, mb = max(abs(a.lo), abs(a.hi)), max(abs(b.lo), abs(b.hi))
         fa = _ftz_subnormal_delta(a, ftz)
         fb = _ftz_subnormal_delta(b, ftz)
@@ -524,13 +506,7 @@ def _fp_step_op(
         if len(operands) != 3:
             raise ValueError(f"FP op 'fma' requires 3 inputs, got {len(operands)}")
         a, b, c = operands
-        # Exact rational fused product + addend outward endpoints so `fma(1+2^-27, 1-2^-27, -1)` never collapses to `[0, 0]`! (#84 #8)
-        qa_lo, qa_hi = Fraction(a.lo), Fraction(a.hi)
-        qb_lo, qb_hi = Fraction(b.lo), Fraction(b.hi)
-        qc_lo, qc_hi = Fraction(c.lo), Fraction(c.hi)
-        q_corners = [qa_lo * qb_lo, qa_lo * qb_hi, qa_hi * qb_lo, qa_hi * qb_hi]
-        lo = _outward_float_bounds(min(q_corners) + qc_lo)[0]
-        hi = _outward_float_bounds(max(q_corners) + qc_hi)[1]
+        lo, hi = roundoff.product_range(a.lo, a.hi, b.lo, b.hi, c.lo, c.hi)
         ma, mb, mc = max(abs(a.lo), abs(a.hi)), max(abs(b.lo), abs(b.hi)), max(abs(c.lo), abs(c.hi))
         fa = _ftz_subnormal_delta(a, ftz)
         fb = _ftz_subnormal_delta(b, ftz)
@@ -715,7 +691,7 @@ def _fp_step_op(
         work_dt = "fp32" if op == "sqrt_approx" else out_dtype
         ulp_m = 2.0 if op == "sqrt_approx" else 1.0
         # Exact rational check for perfect-square binary floats only: check `s^2 == exact_frac`
-        ex_f: Fraction | None = None
+        ex_f = None
         if op == "sqrt" and x.exact_frac is not None and fx == 0.0:
             cand_f = Fraction(lo)
             if cand_f * cand_f == x.exact_frac:
@@ -856,41 +832,70 @@ def _fp_step_op(
     )
 
 
-def _apply_permutation_invariant_atomics(state: _FPResult, atomic_writers: int, accum_dtype: str) -> _FPResult:
-    """Order-independent atomic summation error bound accounting for cancellation & admitted machine writer magnitude (MATH-05)."""
+def _binary_format(dtype: str) -> roundoff.Format:
+    decode: Callable[[str], roundoff.Format] = current_config().memoize(_format_cache)
+    return decode(dtype)
+
+
+def _format_cache() -> Callable[[str], roundoff.Format]:
+    return cache(_decode_binary_format)
+
+
+def _decode_binary_format(dtype: str) -> roundoff.Format:
+    row: Mapping[str, int | float] = _FP_FORMAT_PARAMS[dtype]
+    return roundoff.Format(
+        dtype, int(row["sig_bits"]), int(row["min_normal_exp"]), float(row["max_val"])
+    )
+
+
+def _host_bound(result: Bound) -> _FPResult:
+    if result.domain_valid:
+        lo: float | None
+        hi: float | None
+        absolute: float | None
+        relative: float | None
+        lo, hi, absolute, relative = result.lo, result.hi, result.atol, result.rtol
+        assert (
+            lo is not None
+            and hi is not None
+            and absolute is not None
+            and relative is not None
+        )
+        return _FPState(lo, hi, absolute, relative, result.dtype)
+    issue: str | None = result.domain_issue
+    assert issue is not None
+    return _FPFailure(
+        result.dtype,
+        issue,
+        result.may_overflow,
+        result.proved_invalid,
+        result.lo,
+        result.hi,
+    )
+
+
+def _apply_permutation_invariant_atomics(
+    state: _FPResult, atomic_writers: int, accum_dtype: str
+) -> _FPResult:
+    """Share the unordered writer model between operation DAGs and named studies."""
     if atomic_writers <= 1:
         return state
     if isinstance(state, _FPFailure):
-        return _fp_invalid(accum_dtype, state.domain_issue or "invalid state in atomic reduction", may_overflow=state.may_overflow)
-
-    spec = _FP_FORMAT_PARAMS[accum_dtype]
-    u_acc = float(spec["u"])
-    sub_floor = float(spec["sub_floor"])
-    max_val = float(spec["max_val"])
-
-    m = int(atomic_writers)
-    theta_m, ovf = _accum_factor(m - 1, u_acc)
-    if ovf or theta_m is None:
-        return _fp_invalid(accum_dtype, f"atomic accumulation factor overflows for m={m} in {accum_dtype}", may_overflow=True)
-
-    s_part = max(abs(state.lo), abs(state.hi))
-    in_err_each = state.atol + state.rtol * s_part
-    # Charge summation rounding against the MACHINE writer magnitude `s_mach = s_part + in_err_each`! (Fixes #61 #4, MATH-05!)
-    s_mach = s_part + in_err_each
-    lo = state.lo * float(m)
-    hi = state.hi * float(m)
-    s_abs_mach = float(m) * s_mach
-    atol_out = float(m) * in_err_each + theta_m * s_abs_mach + float(m) * sub_floor * (1.0 + theta_m)
-    pert_max = float(m) * s_part + atol_out
-    if not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(atol_out)) or pert_max > max_val:
         return _fp_invalid(
             accum_dtype,
-            f"atomic reduction overflows {accum_dtype} max_val ({max_val:g})",
-            may_overflow=True,
-            lo=lo,
-            hi=hi,
+            state.domain_issue or "invalid state in atomic reduction",
+            may_overflow=state.may_overflow,
         )
-    return _FPState(lo, hi, atol_out, 0.0, accum_dtype, exact_point=False)
+    return _host_bound(
+        roundoff.sum_writers(
+            state.lo,
+            state.hi,
+            state.atol,
+            state.rtol,
+            atomic_writers,
+            _binary_format(accum_dtype),
+        )
+    )
 
 
 def _evaluate_spec_tol_detail(
@@ -898,55 +903,26 @@ def _evaluate_spec_tol_detail(
     spec_tol: dict[str, Any] | None,
     input_bound: float,
 ) -> tuple[bool | None, float | None, str]:
-    """Evaluate Table 3 spec_tol using exact `Fraction` boundary comparisons (MATH-06, MATH-22)."""
+    """Compare exact dyadic margins, including a nonzero margin rounded to zero."""
     if spec_tol is None:
         return None, None, "not_checked"
     if isinstance(state, _FPFailure):
         return False, None, ("refuted" if state.proved_invalid else "unproved")
-
-    def _safe_margin_float(m_frac: Fraction) -> float | None:
-        try:
-            mf = float(m_frac)
-        except OverflowError:
-            return None
-        return mf if math.isfinite(mf) else None
-
-    mode = spec_tol["mode"]
-    y_max = max(abs(state.lo), abs(state.hi))
-    y_min = 0.0 if (state.lo <= 0.0 <= state.hi) else min(abs(state.lo), abs(state.hi))
-
-    f_atol = Fraction(state.atol)
-    f_rtol = Fraction(state.rtol)
-    f_ymax = Fraction(y_max)
-    f_ymin = Fraction(y_min)
-
-    if mode == "equal":
-        if f_atol == 0 and f_rtol == 0:
-            return True, 0.0, "proved"
-        max_err_f = f_atol + f_rtol * f_ymax
-        # Reserve `refuted` ONLY for proved-inexact points, never transcendental upper bounds like exp(0) (MATH-22!)
-        status = "refuted" if state.proved_inexact else "unproved"
-        return False, _safe_margin_float(-max_err_f), status
-
-    if mode == "allclose":
-        req_a = Fraction(float(spec_tol["atol"]))
-        req_r = Fraction(float(spec_tol["rtol"]))
-        m_lo = (req_a + req_r * f_ymin) - (f_atol + f_rtol * f_ymin)
-        m_hi = (req_a + req_r * f_ymax) - (f_atol + f_rtol * f_ymax)
-        margin_f = m_lo if m_lo <= m_hi else m_hi
-        if margin_f >= 0:
-            return True, _safe_margin_float(margin_f), "proved"
-        return False, _safe_margin_float(margin_f), "unproved"
-
-    # mode == "scaled": exact rational comparison preserving explicit scale & avoiding 1-ULP false passes! (MATH-06)
-    explicit_scale = spec_tol.get("scale")
-    scale_f = Fraction(float(explicit_scale)) if explicit_scale is not None else Fraction(max(y_max, float(input_bound)))
-    allowance_f = Fraction(float(spec_tol["floor"])) + Fraction(float(spec_tol["tol"])) * scale_f
-    max_abs_err_f = f_atol + f_rtol * f_ymax
-    margin_f = allowance_f - max_abs_err_f
-    if margin_f >= 0:
-        return True, _safe_margin_float(margin_f), "proved"
-    return False, _safe_margin_float(margin_f), "unproved"
+    mode: str = spec_tol["mode"]
+    scale: float | None = spec_tol.get("scale")
+    if mode == "scaled" and scale is None:
+        scale = max(abs(state.lo), abs(state.hi), float(input_bound))
+    return roundoff.assess(
+        state.lo,
+        state.hi,
+        state.atol,
+        state.rtol,
+        state.proved_inexact,
+        mode,
+        spec_tol.get("atol", spec_tol.get("floor", 0.0)),
+        spec_tol.get("rtol", spec_tol.get("tol", 0.0)),
+        scale,
+    )
 
 
 def _evaluate_spec_tol(
@@ -970,215 +946,48 @@ def _eval_named_fp_pattern(
     head_dim: int | None = None,
     score_scale: float | None = None,
 ) -> tuple[_FPResult, list[dict[str, Any]]]:
-    """Evaluate inductive FP round-off bounds for standard ML kernel patterns (Section 4.4)."""
-    k = kind.strip().lower()
-    p_acc = _FP_FORMAT_PARAMS[accum_dtype]
-    u_acc = float(p_acc["u"])
-    sub_acc = float(p_acc["sub_floor"])
-    b = float(input_bound)
-    n_len = int(reduction_len)
-    trace: list[dict[str, Any]] = []
-
-    def _rec(step: str, st: _FPResult) -> _FPResult:
-        trace.append({
-            "step": step,
-            "dtype": st.dtype,
-            "lo": st.lo,
-            "hi": st.hi,
-            "atol": st.atol,
-            "rtol": st.rtol,
-            "domain_valid": st.domain_valid,
-            "may_overflow": st.may_overflow,
-        })
-        return st
-
-    def _finish_output(acc_st: _FPResult) -> _FPResult:
-        st = acc_st
-        if atomic_writers > 1 and st.domain_valid:
-            st = _rec(f"atomic_add_x{atomic_writers}", _apply_permutation_invariant_atomics(st, atomic_writers, accum_dtype))
-        if st.domain_valid and st.dtype != dtype:
-            st = _rec(f"cvt_out_{dtype}", _fp_step_op("cvt", [st], dtype))
-        return st
-
-    if k == "rope":
-        rk_l = _FPState(-b, b, 0.0, 0.0, accum_dtype)
-        rk_r = _FPState(-b, b, 0.0, 0.0, accum_dtype)
-        c_in = _FPState(-1.0, 1.0, 0.0, 0.0, accum_dtype)
-        s_in = _FPState(-1.0, 1.0, 0.0, 0.0, accum_dtype)
-        tx = _rec("mul_cos", _fp_step_op("mul", [rk_l, c_in], accum_dtype))
-        ty = _rec("mul_sin", _fp_step_op("mul", [rk_r, s_in], accum_dtype))
-        tz = _rec("sub_rot", _fp_step_op("sub", [tx, ty], accum_dtype))
-        return _finish_output(tz), trace
-
-    if k in ("gemm", "conv2d"):
-        theta_k, ovf = _accum_factor(n_len, u_acc)
-        if ovf or theta_k is None:
-            out = _rec(f"{k}_dot_k{n_len}", _fp_invalid(accum_dtype, f"{k} accumulation factor overflows for K={n_len}", may_overflow=True))
-            return out, trace
-        bound_mag = b * b * float(n_len)
-        acc = _rec(
-            f"{k}_dot_k{n_len}",
-            _fp_apply_rounding(-bound_mag, bound_mag, theta_k * bound_mag + float(n_len) * sub_acc, 0.0, accum_dtype, ulp_mult=0.0),
-        )
-        if k == "conv2d" and acc.domain_valid:
-            bias = _FPState(-b, b, 0.0, 0.0, accum_dtype)
-            acc = _rec("conv_bias_add", _fp_step_op("add", [acc, bias], accum_dtype))
-        return _finish_output(acc), trace
-
-    if k == "reduction":
-        if n_len == 1:
-            acc = _rec("identity", _FPState(-b, b, 0.0, 0.0, accum_dtype))
-        else:
-            theta_n, ovf = _accum_factor(n_len - 1, u_acc)
-            if ovf or theta_n is None:
-                out = _rec(f"sum_n{n_len}", _fp_invalid(accum_dtype, f"reduction overflows for n={n_len}", may_overflow=True))
-                return out, trace
-            mag = b * float(n_len)
-            acc = _rec(
-                f"sum_n{n_len}",
-                _fp_apply_rounding(-mag, mag, theta_n * mag + float(n_len) * sub_acc, 0.0, accum_dtype, ulp_mult=0.0),
-            )
-        return _finish_output(acc), trace
-
-    if k == "online_softmax":
-        m_st = _rec("row_max", _FPState(-b, b, 0.0, 0.0, accum_dtype))
-        shifted_raw = _rec("sub_max", _fp_step_op("sub", [_FPState(-b, b, 0.0, 0.0, accum_dtype), m_st], accum_dtype))
-        if not shifted_raw.domain_valid:
-            return shifted_raw, trace
-        # x_i - max(x) <= 0 always holds mathematically
-        shifted = _FPState(max(-2.0 * b, shifted_raw.lo), 0.0, shifted_raw.atol, shifted_raw.rtol, accum_dtype)
-        if approx_exp:
-            log2e = _FPState(math.log2(math.e), math.log2(math.e), 0.0, 0.0, accum_dtype)
-            scaled_x = _rec("mul_log2e", _fp_step_op("mul", [shifted, log2e], accum_dtype))
-            p_st = _rec("ex2_approx", _fp_step_op("ex2_approx", [scaled_x], accum_dtype))
-        else:
-            p_st = _rec("exp_exact", _fp_step_op("exp", [shifted], accum_dtype))
-        if not p_st.domain_valid:
-            return p_st, trace
-        p_st = _FPState(max(0.0, min(p_st.lo, 1.0)), min(p_st.hi, 1.0), p_st.atol, p_st.rtol, accum_dtype)
-        theta_n, ovf = _accum_factor(max(1, n_len - 1), u_acc)
-        if ovf or theta_n is None:
-            return _fp_invalid(accum_dtype, f"softmax denominator accumulation overflows for n={n_len}", may_overflow=True), trace
-        sum_atol = float(n_len) * (p_st.atol + p_st.rtol) + theta_n * float(n_len) + float(n_len) * sub_acc
-        denom = _rec(
-            f"sum_exp_n{n_len}",
-            _fp_apply_rounding(1.0, float(n_len), sum_atol, 0.0, accum_dtype, ulp_mult=0.0),
-        )
-        norm = _rec("div_norm", _fp_step_op("div", [p_st, denom], accum_dtype))
-        if norm.domain_valid:
-            norm = _FPState(max(0.0, norm.lo), min(1.0, norm.hi), norm.atol, norm.rtol, accum_dtype)
-        return _finish_output(norm), trace
-
-    if k == "lse_reduce":
-        # FlashDecoding split-KV LSE merge: O = sum_{s=1}^S softmax(LSE_s) * O_part_s, O_part_s in [-b, b] (MATH-08)
-        w_st, sub_tr = _eval_named_fp_pattern("online_softmax", accum_dtype, accum_dtype, n_len, b, approx_exp, 1)
-        trace.extend(sub_tr)
-        if isinstance(w_st, _FPFailure):
-            return w_st, trace
-        theta_s, ovf = _accum_factor(max(1, n_len - 1), u_acc)
-        if ovf or theta_s is None:
-            return _fp_invalid(accum_dtype, f"lse_reduce accumulation overflows for split_kv={n_len}", may_overflow=True), trace
-        # Weights sum to 1 and each O_part_s in [-b, b], so ideal output lies in [-b, b]!
-        w_err = w_st.atol + w_st.rtol
-        # Each term w_s * O_part_s has error <= w_err * b + u_acc * b; sum over S splits with cancellation bound <= theta_s * b
-        o_atol = float(n_len) * w_err * b + (theta_s + u_acc) * b + float(n_len) * sub_acc
-        o_st = _rec(
-            f"lse_weighted_sum_s{n_len}",
-            _fp_apply_rounding(-b, b, o_atol, 0.0, accum_dtype, ulp_mult=0.0),
-        )
-        return _finish_output(o_st), trace
-
-    if k == "flash_attention":
-        # Separate QK^T head dimension `d_head` from KV sequence length `n_kv` and honor explicit `score_scale` (MATH-07, MATH-08)!
-        d_head = int(head_dim) if head_dim is not None else n_len
-        n_kv = n_len
-        eff_scale = abs(float(score_scale)) if score_scale is not None else (1.0 / math.sqrt(float(max(1, d_head))))
-        theta_d, ovf_d = _accum_factor(d_head, u_acc)
-        if ovf_d or theta_d is None:
-            return _fp_invalid(accum_dtype, f"QK^T dot product overflows for d_head={d_head}", may_overflow=True), trace
-        # True unclipped score bound: |q . k * scale| <= d * b^2 * scale (MATH-07/08!)
-        s_mag = b * b * float(d_head) * eff_scale
-        score_st = _rec(
-            f"qk_dot_d{d_head}",
-            _fp_apply_rounding(-s_mag, s_mag, theta_d * s_mag + float(d_head) * sub_acc, u_acc, accum_dtype, ulp_mult=0.0),
-        )
-        if not score_st.domain_valid:
-            return score_st, trace
-        # Shifted score s - max(s) <= 0 => exp(shifted) in [0, 1] without clipping s_mag!
-        shift_atol = (1.0 + u_acc) * 2.0 * (score_st.atol + score_st.rtol * s_mag) + sub_acc
-        shifted = _FPState(-2.0 * s_mag, 0.0, shift_atol, u_acc, accum_dtype)
-        if approx_exp:
-            log2e = _FPState(math.log2(math.e), math.log2(math.e), 0.0, 0.0, accum_dtype)
-            scaled_x = _rec("mul_log2e", _fp_step_op("mul", [shifted, log2e], accum_dtype))
-            p_st = _rec("ex2_approx", _fp_step_op("ex2_approx", [scaled_x], accum_dtype))
-        else:
-            p_st = _rec("exp_exact", _fp_step_op("exp", [shifted], accum_dtype))
-        if not p_st.domain_valid:
-            return p_st, trace
-        p_st = _FPState(max(0.0, min(p_st.lo, 1.0)), min(p_st.hi, 1.0), p_st.atol, p_st.rtol, accum_dtype)
-        theta_kv, ovf_kv = _accum_factor(n_kv, u_acc)
-        if ovf_kv or theta_kv is None:
-            return _fp_invalid(accum_dtype, f"PV accumulation overflows for n_kv={n_kv}", may_overflow=True), trace
-        # Online-softmax rescaled PV output O = sum_j P_j V_j lies in [-b, b] since sum_j P_j = 1 and V_j in [-b, b]
-        pv_atol = (p_st.atol + p_st.rtol) * b * float(n_kv) + theta_kv * b + float(n_kv) * sub_acc
-        pv_rtol = p_st.rtol + theta_kv + u_acc
-        o_acc = _rec(
-            f"pv_online_accum_n{n_kv}",
-            _fp_apply_rounding(-b, b, pv_atol, pv_rtol, accum_dtype, ulp_mult=0.0),
-        )
-        return _finish_output(o_acc), trace
-
-    if k == "layernorm":
-        eps = 1e-5
-        theta_n, ovf = _accum_factor(n_len, u_acc)
-        if ovf or theta_n is None:
-            return _fp_invalid(accum_dtype, f"layernorm reduction overflows for n={n_len}", may_overflow=True), trace
-        mean_st = _rec(
-            f"mean_n{n_len}",
-            _fp_apply_rounding(-b, b, theta_n * b + float(n_len) * sub_acc, u_acc, accum_dtype, ulp_mult=0.0),
-        )
-        centered = _rec("sub_mean", _fp_step_op("sub", [_FPState(-b, b, 0.0, 0.0, accum_dtype), mean_st], accum_dtype))
-        if not centered.domain_valid:
-            return centered, trace
-        sq = _rec("sq_centered", _fp_step_op("mul", [centered, centered], accum_dtype))
-        if not sq.domain_valid:
-            return sq, trace
-        var_hi = (sq.hi if sq.hi is not None else 4.0 * b * b) + eps
-        var_atol = (sq.atol or 0.0) + (sq.rtol or 0.0) * var_hi + theta_n * var_hi + float(n_len) * sub_acc
-        var_st = _rec(
-            "var_plus_eps",
-            _fp_apply_rounding(eps, var_hi, var_atol, u_acc, accum_dtype, ulp_mult=0.0),
-        )
-        # Note: if var_atol >= eps, rsqrt cannot exclude <= 0 -> mark domain invalid unless eps dominates!
-        inv_std = _rec("rsqrt_var", _fp_step_op("rsqrt_approx" if approx_exp else "rsqrt", [var_st], accum_dtype))
-        if not inv_std.domain_valid:
-            # Conservative fallback when variance error exceeds eps: report honestly!
-            return inv_std, trace
-        norm_raw = _rec("mul_inv_std", _fp_step_op("mul", [centered, inv_std], accum_dtype))
-        if not norm_raw.domain_valid:
-            return norm_raw, trace
-        # Exact mathematical range of unit-variance standardized vector of length n is [-sqrt(n-1), sqrt(n-1)] (MATH-07!)
-        y_max = math.sqrt(max(1.0, float(n_len) - 1.0)) if n_len > 1 else 0.0
-        norm = _FPState(
-            max(norm_raw.lo, -y_max),
-            min(norm_raw.hi, y_max),
-            norm_raw.atol,
-            norm_raw.rtol,
-            accum_dtype,
-        )
-        return _finish_output(norm), trace
-
-    if k == "elementwise":
-        a_st = _FPState(-b, b, 0.0, 0.0, accum_dtype)
-        b_st = _FPState(-b, b, 0.0, 0.0, accum_dtype)
-        c_st = _FPState(-b, b, 0.0, 0.0, accum_dtype)
-        acc = _rec("fma_elem", _fp_step_op("fma", [a_st, b_st, c_st], accum_dtype))
-        return _finish_output(acc), trace
-
-    raise ValueError(
-        f"Unknown kernel FP pattern {kind!r}; supported: gemm, flash_attention, online_softmax, "
-        "lse_reduce, reduction, layernorm, rope, conv2d, elementwise"
+    """Submit one closed transfer program; raw DAG literals stay exact above."""
+    result: Bound
+    trace: list[dict[str, Any]]
+    result, trace = roundoff.estimate(
+        kind.strip().lower(),
+        _binary_format(dtype),
+        _binary_format(accum_dtype),
+        reduction_len,
+        input_bound,
+        approx_exp,
+        atomic_writers,
+        head_dim,
+        score_scale,
+        _binary_format("fp32" if approx_exp else accum_dtype),
     )
+    return _host_bound(result), trace
+
+
+def split_attention_bounds(
+    *,
+    reduction_len: int,
+    head_dim: int,
+    input_bound: float,
+    approx_exp: bool,
+    score_scale: float | None,
+) -> SplitAttentionBounds:
+    """One FP32-output flash-decoding window with at least one active key."""
+    return roundoff.split_attention(
+        reduction_len,
+        head_dim,
+        input_bound,
+        approx_exp,
+        score_scale,
+        _binary_format("fp32"),
+    )
+
+
+def merge_attention_bounds(
+    partials: SplitAttentionBounds, *, dtype: str, split_kv: int, approx_exp: bool
+) -> Bound:
+    """Price a merge against the actual split LSE range and upstream errors."""
+    return roundoff.merge_attention(partials, split_kv, _binary_format(dtype), approx_exp)
 
 
 def infer_fp_error_bound(
@@ -1230,6 +1039,7 @@ def infer_fp_error_bound(
         env: dict[str, _FPResult] = {}
         trace = []
         last_st: _FPResult | None = None
+        st: _FPResult
         for idx, item in enumerate(kind_or_ops):
             if not isinstance(item, dict) or "op" not in item:
                 raise ValueError(f"ops[{idx}] must be a dict containing 'op'")
@@ -1329,9 +1139,10 @@ def infer_fp_error_bound(
         raise ValueError(f"kind_or_ops must be a str or list[dict], got {type(kind_or_ops).__name__}")
 
     within_tol, tol_margin, tol_status = _evaluate_spec_tol_detail(final_st, norm_tol, in_bnd)
+    max_total_err: float | None
     if isinstance(final_st, _FPState):
-        max_abs_y = max(abs(final_st.lo), abs(final_st.hi))
-        max_total_err: float | None = final_st.atol + final_st.rtol * max_abs_y
+        max_abs_y: float = max(abs(final_st.lo), abs(final_st.hi))
+        max_total_err = final_st.atol + final_st.rtol * max_abs_y
         if not math.isfinite(max_total_err):
             max_total_err = None
             final_st = _fp_invalid(final_st.dtype, "total error magnitude overflows IEEE float64", may_overflow=True)
@@ -1339,7 +1150,7 @@ def infer_fp_error_bound(
     else:
         max_total_err = None
 
-    return _ensure_json_finite({
+    report: dict[str, Any] = _ensure_json_finite({
         "kind": kind_label,
         "dtype": dt,
         "accum_dtype": acc_dt,
@@ -1364,3 +1175,4 @@ def infer_fp_error_bound(
         "tol_margin": tol_margin,
         "trace": trace,
     })
+    return report

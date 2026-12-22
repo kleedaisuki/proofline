@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from proofline._native.ptx_program import SiteProgram
+from proofline._native.ptx_registers import Induction
 from proofline.evidence.ptx.guards import _guard_is_divergent_for_cta_bar
 from proofline.evidence.ptx.reader import _decode_ptx_int_literal
 
@@ -57,6 +59,12 @@ class AuditContext:
     ins_env_in: dict[int, dict[str, dict[str, Any]]]
     eff_guards_by_idx: dict[int, list[dict[str, Any]]]
     wait_spin_waits: set[int]
+    outgoing_constants: list[dict[str, int]]
+    inductions: list[Induction | None]
+
+    @property
+    def program(self) -> SiteProgram:
+        return self.kernel["cfg"]["_program"]
 
     def barrier_count(self, ins: dict[str, Any]) -> int | None:
         if ins["family"] not in ("bar_sync", "bar_arrive") or len(ins["operands"]) < 2:

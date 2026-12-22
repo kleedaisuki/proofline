@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from proofline._native import paired
 from proofline.experiments.measurement.contracts import (
     _CUDA_IDLE_OK_RE,
     _CUDA_IDLE_SKIPPED_RE,
@@ -60,11 +61,7 @@ def environment(env: Record, wi: Record) -> Environment | Validation:
     # Lock producer-declared inference sample thresholds
     env_min_iters = env.get("min_inference_iters")
     env_min_blocks = env.get("min_inference_blocks")
-    if (
-        isinstance(env_min_iters, bool)
-        or not isinstance(env_min_iters, int)
-        or env_min_iters != MIN_INFERENCE_ITERS
-    ):
+    if isinstance(env_min_iters, bool) or not isinstance(env_min_iters, int) or env_min_iters != MIN_INFERENCE_ITERS:
         return False, "UNMEASURED", f"missing_or_invalid_env_min_inference_iters({env_min_iters!r})"
     if (
         isinstance(env_min_blocks, bool)
@@ -282,9 +279,7 @@ def environment(env: Record, wi: Record) -> Environment | Validation:
     return Environment(dev_name, canon_env_dk, parsed_env_tdt)
 
 
-def protocol(
-    bench_rep: Record, env: Record, pc: Record, par: Record, bu: Record, cu: Record
-) -> Protocol | Validation:
+def protocol(bench_rep: Record, env: Record, pc: Record, par: Record, bu: Record, cu: Record) -> Protocol | Validation:
     for bk in (
         "timing_valid",
         "ab_ba_balanced",
@@ -361,19 +356,24 @@ def protocol(
     if env["ab_ba_balanced"] is not is_bal or pc["ab_ba_balanced"] is not is_bal:
         return False, "UNMEASURED", "contradictory_ab_ba_balanced_flag"
 
-    if (
-        env["side_stream_escape_detected"]
-        or env["cross_device_escape_detected"]
-        or env.get("cross_device_audit_complete") is False
-        or env["delayed_mutation_detected"]
-        or env["timing_phase_mutation_detected"]
-        or env.get("history_audit_complete") is False
-        or env.get("rng_isolation_intact") is False
-        or env.get("cuda_lazy_init_crossed") is True
-        or env.get("cuda_rng_restore_failed") is True
-        or env.get("mps_rng_capture_failed") is True
-        or env.get("mps_rng_restore_failed") is True
-        or env.get("rng_restore_failed") is True
+    restored: bool = env.get("rng_isolation_intact") is not False and not any(
+        env.get(flag) is True
+        for flag in (
+            "cuda_lazy_init_crossed",
+            "cuda_rng_restore_failed",
+            "mps_rng_capture_failed",
+            "mps_rng_restore_failed",
+            "rng_restore_failed",
+        )
+    )
+    if paired.exclusion(
+        env["cross_device_escape_detected"],
+        env.get("cross_device_audit_complete") is not False,
+        env["side_stream_escape_detected"],
+        env["delayed_mutation_detected"],
+        env["timing_phase_mutation_detected"],
+        env.get("history_audit_complete") is not False,
+        restored,
     ):
         if pc["timing_valid"] is True:
             return False, "UNMEASURED", "contradictory_timing_valid_with_escape_or_mutation_flag"

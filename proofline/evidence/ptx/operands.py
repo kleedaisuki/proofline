@@ -11,7 +11,6 @@ from proofline.evidence.ptx.reader import (
     _decode_ptx_float_literal,
     _decode_ptx_int_literal,
 )
-from proofline.evidence.ptx.witnesses import _signed32
 
 # ---------------------------------------------------------------------------
 # Pillar 1 & 4: Per-Instruction Reaching-Def, 11 PTX Sync/Race/Deadlock Checks,
@@ -20,7 +19,6 @@ from proofline.evidence.ptx.witnesses import _signed32
 
 _FP_CLASS_ALL_FINITE = frozenset({"zero", "subnormal", "normal"})
 _FP_CLASS_UNKNOWN = frozenset({"zero", "subnormal", "normal", "neg_inf", "pos_inf"})
-_TID_ORDER = {"cta_uniform": 0, "warp_uniform": 1, "warp_lane_injective": 2, "lane_injective": 2, "tid_divergent": 3}
 _COMMUTATIVE_ATOMIC_OPS = (".add", ".min", ".max", ".and", ".or", ".xor", ".inc", ".dec")
 
 
@@ -134,6 +132,16 @@ def _extract_src_regs(ins: dict[str, Any], known_shared: set[str]) -> list[str]:
     return regs
 
 
+def _base_displacement(inner: str) -> tuple[str, int] | None:
+    match: re.Match[str] | None = re.fullmatch(
+        r"([%$A-Za-z_][%$A-Za-z0-9_]*)\s*(?:([+-])\s*(0[xX][0-9a-fA-F]+|\d+))?", inner
+    )
+    if match is None:
+        return None
+    magnitude: int = (_decode_ptx_int_literal(match[3]) or 0) if match[3] else 0
+    return match[1], -magnitude if match[2] == "-" else magnitude
+
+
 def _parse_bracket_operand(
     op_str: str,
     env: dict[str, dict[str, Any]],
@@ -150,13 +158,9 @@ def _parse_bracket_operand(
     # TMA tensor descriptor form `[tma_desc, {c0, c1}]` -> base is first comma-part
     if "," in inner:
         inner = inner.split(",", 1)[0].strip()
-    m_off = re.match(r"^([%$A-Za-z_][%$A-Za-z0-9_]*)\s*(?:([+-])\s*(0[xX][0-9a-fA-F]+|\d+))?$", inner)
-    if m_off:
-        base = m_off.group(1)
-        off = 0
-        if m_off.group(2) and m_off.group(3):
-            mag = _decode_ptx_int_literal(m_off.group(3)) or 0
-            off = -mag if m_off.group(2) == "-" else mag
+    relative: tuple[str, int] | None = _base_displacement(inner)
+    if relative is not None:
+        base, off = relative
         if base in known_shared:
             return frozenset({(base, off, False, None)})
         if base in env and env[base].get("ptr_targets"):
@@ -205,41 +209,6 @@ def _parse_bracket_operand(
                 for sym, boff, priv, stride in env[tok]["ptr_targets"]
             )
     return frozenset({("<unknown_shared>", None, False, None)})
-
-
-def _targets_overlap(
-    t1: tuple[str, int | None, bool, int | None],
-    w1: int,
-    t2: tuple[str, int | None, bool, int | None],
-    w2: int,
-) -> bool:
-    s1, o1, p1, _ = t1
-    s2, o2, p2, _ = t2
-    # Any symbolic/unknown/parameter target (`<unknown_shared>`, `<param:...>`) MAY alias any shared symbol! (#73 #10)
-    if s1.startswith("<") or s2.startswith("<"):
-        return True
-    if s1 != s2:
-        return False
-    # For thread-indexed targets (`p1` or `p2`), `o1`/`o2` is a relative per-thread displacement,
-    # NOT an absolute address, so distinct threads can touch overlapping slots in `s1`! (PTX-13)
-    if p1 or p2:
-        return True
-    if o1 is None or o2 is None:
-        return True
-    return o1 < (o2 + max(1, w2)) and o2 < (o1 + max(1, w1))
-
-
-def _target_sets_overlap(
-    ts1: frozenset[tuple[str, int | None, bool, int | None]],
-    w1: int,
-    ts2: frozenset[tuple[str, int | None, bool, int | None]],
-    w2: int,
-) -> bool:
-    for a in ts1:
-        for b in ts2:
-            if _targets_overlap(a, w1, b, w2):
-                return True
-    return False
 
 
 def _mbar_keys_from_ins(
@@ -327,51 +296,6 @@ def _new_reg_val(
     }
 
 
-def _join_reg_val(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
-    if a == b:
-        return a
-    if a["tid_kind"] != b["tid_kind"] and {a["tid_kind"], b["tid_kind"]} == {"lane_injective", "warp_lane_injective"}:
-        tk = "tid_divergent"
-    else:
-        tk = a["tid_kind"] if _TID_ORDER.get(a["tid_kind"], 3) >= _TID_ORDER.get(b["tid_kind"], 3) else b["tid_kind"]
-    return {
-        "def_id": a["def_id"] if a["def_id"] == b["def_id"] else None,
-        "tid_kind": tk,
-        "const_int": a["const_int"] if a["const_int"] == b["const_int"] else None,
-        "const_bool": a["const_bool"] if a["const_bool"] == b["const_bool"] else None,
-        "const_float": a["const_float"] if a["const_float"] == b["const_float"] else None,
-        "raw_bits32": a["raw_bits32"] if a["raw_bits32"] == b["raw_bits32"] else None,
-        "from_bit_mov": bool(a["from_bit_mov"] and b["from_bit_mov"]),
-        "fp_class": a["fp_class"] | b["fp_class"],
-        "from_max": bool(a["from_max"] or b["from_max"]),
-        "neginf_sub_risk": bool(a["neginf_sub_risk"] or b["neginf_sub_risk"]),
-        "neginf_srcs": a["neginf_srcs"] | b["neginf_srcs"],
-        "ptr_targets": a["ptr_targets"] | b["ptr_targets"],
-        "pred_info": a["pred_info"] if a["pred_info"] == b["pred_info"] else ("unknown",),
-        "val_sig": a["val_sig"] if a["val_sig"] == b["val_sig"] else None,
-        "is_tid_x": bool(a["is_tid_x"] and b["is_tid_x"]),
-        "is_tid_y": bool(a["is_tid_y"] and b["is_tid_y"]),
-        "is_tid_z": bool(a["is_tid_z"] and b["is_tid_z"]),
-        "is_warp_id": bool(a["is_warp_id"] and b["is_warp_id"]),
-        "lane_const_off": a["lane_const_off"] if a["lane_const_off"] == b["lane_const_off"] else None,
-        "lane_stride": a["lane_stride"] if a["lane_stride"] == b["lane_stride"] else None,
-        "ctaid_y_dep": bool(a["ctaid_y_dep"] or b["ctaid_y_dep"]),
-        "int32_mul_info": a["int32_mul_info"] or b["int32_mul_info"],
-        "i64_from_i32_mul": a["i64_from_i32_mul"] or b["i64_from_i32_mul"],
-        "from_ftz_ex2": bool(a["from_ftz_ex2"] or b["from_ftz_ex2"]),
-    }
-
-
-def _join_env(e1: dict[str, dict[str, Any]], e2: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    out = dict(e1)
-    for k, v2 in e2.items():
-        if k in out:
-            out[k] = _join_reg_val(out[k], v2)
-        else:
-            out[k] = v2
-    return out
-
-
 def _eval_operand_val(tok: str, env: dict[str, dict[str, Any]], known_shared: set[str]) -> dict[str, Any]:
     s = tok.strip()
     if s in ("%tid.x", "%tid.y", "%tid.z"):
@@ -437,51 +361,3 @@ def _eval_fp_operand_val(
         out["fp_class"] = _classify_float_val(bf)
         return out
     return v
-
-
-def _negate_pred_info(pinfo: tuple[Any, ...]) -> tuple[Any, ...]:
-    """Logical complement of a `setp`/`testp` predicate abstraction for paired `p|q` destinations (PTX-21)."""
-    if not pinfo:
-        return ("unknown",)
-    tag = pinfo[0]
-    if tag == "const_bool":
-        return ("const_bool", not bool(pinfo[1]))
-    if tag == "cta_leader":
-        axes = pinfo[2] if len(pinfo) >= 3 else frozenset({"x"})
-        return ("cta_leader", not bool(pinfo[1]), axes)
-    if tag == "cta_leader_cond":
-        return ("thread_divergent",)
-    if tag == "fp_neginf_eq":
-        return ("fp_neginf_eq", pinfo[1], pinfo[2], not bool(pinfo[3]))
-    if tag == "fp_finite":
-        return ("fp_finite", pinfo[1], pinfo[2], not bool(pinfo[3]))
-    if tag in ("warp_subset", "warp_subset_ge"):
-        return ("warp_uniform",)
-    return pinfo
-
-
-def _normalize_modular_lane_affine(
-    l_off: int | None,
-    l_stride: int | None,
-    bits: int,
-    maxntid: int | None,
-    old_tk: str,
-) -> tuple[str, int | None, int | None, int | None]:
-    """Reduce affine lane offset/stride modulo 2^bits and prove no wraparound collision over launch domain (#83 #4)."""
-    if l_stride is None:
-        return old_tk, None, l_off, None
-    mod_m = 1 << bits
-    m_stride = l_stride % mod_m
-    if m_stride == 0:
-        # Thread term vanished identically modulo 2^bits (e.g. `shl.b32 %r, %tid, 31; shl.b32 %r, %r, 1`)!
-        new_ci: int | None = None
-        if l_off is not None:
-            new_ci = _signed32(l_off & 0xFFFFFFFF) if bits == 32 else (l_off & 0xFFFFFFFFFFFFFFFF)
-        return "cta_uniform", new_ci, None, None
-    s_stride = (m_stride - mod_m) if m_stride >= (mod_m >> 1) else m_stride
-    n_lanes = 32 if old_tk == "warp_lane_injective" else (int(maxntid) if (maxntid is not None and maxntid >= 1) else 1024)
-    period = mod_m // math.gcd(m_stride, mod_m)
-    if n_lanes > period or (abs(s_stride) * max(1, n_lanes - 1)) >= (mod_m >> 1):
-        return "tid_divergent", None, None, None
-    new_off = (_signed32(l_off & 0xFFFFFFFF) if bits == 32 else (l_off & 0xFFFFFFFFFFFFFFFF)) if l_off is not None else None
-    return old_tk, None, new_off, s_stride

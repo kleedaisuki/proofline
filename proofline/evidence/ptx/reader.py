@@ -747,7 +747,9 @@ def _scan_module_toplevel(cleaned: str) -> dict[str, Any]:
 
         # Quote-aware directives (`.loc`, `.section`, `.pragma`): stop before any top-level `.entry`/`.func`!
         if kw_low in (".loc", ".section", ".pragma"):
-            cur = kw_end
+            # A section is a named block, not a line directive. LLVM NVPTX
+            # emits its opening brace on a fresh line (PTX ISA §11.6.2).
+            cur = _skip_ws(cleaned, kw_end) if kw_low == ".section" else kw_end
             in_str = False
             while cur < n:
                 ch = cleaned[cur]
@@ -781,6 +783,11 @@ def _scan_module_toplevel(cleaned: str) -> dict[str, Any]:
                     if w_ahead.lower() in (".entry", ".func", ".visible", ".weak", ".extern"):
                         break
                 if ch == "\n":
+                    if kw_low == ".section":
+                        opening: int = _skip_ws(cleaned, cur + 1)
+                        if opening < n and cleaned[opening] == "{":
+                            cur = opening
+                            continue
                     cur += 1
                     break
                 if ch == ";":

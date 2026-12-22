@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from proofline._native import attribution
 from proofline.config import settings
 from proofline.evidence._shapes import _prod
 from proofline.hardware.devices import GPU, dtype_bytes, parse_device_spec
@@ -132,12 +133,15 @@ def analyze_inductor_gap(
         or (canon.get("canonical_stats") or {}).get("canonical_nodes")
         or canon.get("n_nodes", 1)
     )
-    extra_launches = max(0, int(ind["n_kernels"]) - canon_nodes)
-    extra_launch_us = float(extra_launches) * float(device.tau_graph) * 1e6
-    canon_q_mb = float(canon["Q_canonical_min_MB"])
-    extra_spill_mb = max(0.0, float(ind["intermediate_alloc_MB"]) * 2.0 - canon_q_mb)
-    extra_spill_us = (extra_spill_mb * 1e6 / max(float(device.BW), 1e-9)) * 1e6
-    est_inductor_overhead_us = extra_launch_us + extra_spill_us
+    canon_q_mb: float = float(canon["Q_canonical_min_MB"])
+    gap: attribution.FusionGap = attribution.estimate_fusion_gap(
+        launches=int(ind["n_kernels"]),
+        canonical_nodes=canon_nodes,
+        intermediate_mb=float(ind["intermediate_alloc_MB"]),
+        canonical_traffic_mb=canon_q_mb,
+        launch_seconds=float(device.tau_graph),
+        bytes_per_second=float(device.BW),
+    )
     t_canon_us = float(canon.get("T_canonical_abs_us", canon.get("T_canonical_stage_us", 0.0)))
 
     return {
@@ -145,17 +149,17 @@ def analyze_inductor_gap(
         "device": device.name,
         "inductor_kernels": ind["n_kernels"],
         "canonical_optimal_nodes": canon_nodes,
-        "extra_kernel_launches": extra_launches,
+        "extra_kernel_launches": gap.extra_launches,
         "n_fusion_breaks": ind["n_fusion_breaks"],
         "fusion_breaks": ind["fusion_breaks"],
         "extern_epilogue_candidates": ind["extern_epilogue_candidates"],
         "inductor_intermediate_alloc_MB": ind["intermediate_alloc_MB"],
         "canonical_Q_min_MB": round(canon_q_mb, 4),
         "T_canonical_floor_us": round(t_canon_us, 3),
-        "est_inductor_fusion_gap_us": round(est_inductor_overhead_us, 3),
+        "est_inductor_fusion_gap_us": round(gap.total_us, 3),
         "breakdown_us": {
-            "extra_launch_us": round(extra_launch_us, 3),
-            "extra_hbm_spill_us": round(extra_spill_us, 3),
+            "extra_launch_us": round(gap.launch_us, 3),
+            "extra_hbm_spill_us": round(gap.spill_us, 3),
         },
         "triton_kernel_details": ind_kernels["kernels"],
     }

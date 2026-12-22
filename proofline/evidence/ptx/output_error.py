@@ -145,6 +145,11 @@ def check_output_error(ctx: AuditContext, *, spec_tol: dict[str, Any] | None, in
                 ec = ins_env_in.get(cur["idx"], {})
                 for sr in _extract_src_regs(cur, known_shared):
                     did = ec.get(sr, {}).get("def_id")
+                    # A copy after a branch still carries the merged value.
+                    # The backward slice reports the missing definition at its
+                    # consumer instead of silently dropping this store.
+                    if did is None and sr in ec and sr in fp_reg_names:
+                        return True
                     pi = all_def_by_reg_idx.get((sr, did)) if did is not None else None
                     if pi is not None:
                         stk.append(pi)
@@ -344,6 +349,26 @@ def check_output_error(ctx: AuditContext, *, spec_tol: dict[str, Any] | None, in
                 o_within: bool | None = False if spec_tol is not None else None
                 o_margin: float | None = None
                 o_status: str | None = "unproved" if spec_tol is not None else None
+                if u_reason is not None and u_reason.startswith("cfg_join:"):
+                    # An epilogue may consume a loop-carried accumulator. A
+                    # unique *output* definition does not disambiguate its input.
+                    # Retain this failure alongside any independently valid
+                    # outputs, including when no tolerance has been requested.
+                    ctx.report.complete = False
+                    unmodeled_ops.append(u_reason)
+                    register: str = u_reason.removeprefix("cfg_join:")
+                    o_st = _fp_invalid(
+                        _ptx_op_to_fp_kind(out_ins)[1],
+                        f"unresolved CFG join on FP register '{register}' feeding '{d_key[0]}'",
+                    )
+                    if spec_tol is None:
+                        ctx.report.add(
+                            "PTX-FP-JOIN-UNPROVED", "fp_tolerance", "medium", out_ins["line"],
+                            f"FP output '{d_key[0]}' depends on merged register '{register}'; "
+                            "its numerical bound is unproved.",
+                            instr_idx=out_ins["idx"], detail_key=f"fp_join:{out_ins['idx']}:{register}",
+                            reference="arXiv:2612.05654 §4.4",
+                        )
                 if spec_tol is not None:
                     ctx.report.complete = False
                 out_evals.append({

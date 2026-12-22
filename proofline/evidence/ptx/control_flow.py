@@ -2,11 +2,35 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from proofline._native import ptx
+from proofline._native import ptx, ptx_program
+from proofline._native.ptx_program import PollKind, PollSite
 
 if TYPE_CHECKING:
     class _ClassifiedLoop(ptx.Loop):
         is_wait_spin: bool
+
+
+_POLL: frozenset[str] = frozenset(("mbar_try_wait", "mbar_test_wait"))
+_OTHER: PollSite = PollSite(PollKind.OTHER)
+_EXCLUDED: PollSite = PollSite(PollKind.EXCLUDED)
+
+
+def _poll_site(ins: dict[str, Any], labels: dict[str, int]) -> PollSite:
+    family: str = ins["family"]
+    operands: list[str] = ins["operands"]
+    first: str = operands[0].strip() if operands else ""
+    if family in _POLL:
+        return PollSite(PollKind.WAIT, first) if first else _OTHER
+    if family == "branch":
+        return PollSite(PollKind.BRANCH, "", ins["pred"] or "", bool(ins["pred_neg"]), labels.get(first))
+    opcode: str = ins["opcode"].lower()
+    if family == "mov" and opcode.startswith("mov.pred") or family == "other" and opcode.startswith("not.pred"):
+        if len(operands) < 2:
+            return _OTHER
+        src: str = operands[1].strip()
+        invert: bool = opcode.startswith("not.pred") != src.startswith("!")
+        return PollSite(PollKind.COPY, first, src.removeprefix("!").strip(), invert)
+    return _OTHER if family == "other" else _EXCLUDED
 
 
 def _ancestors(parents: list[int | None]) -> dict[int, set[int]]:
@@ -180,81 +204,17 @@ def _build_cfg_and_loops(
             nxt = u + 1 if u + 1 < n_b else exit_id
             _add_edge(u, nxt)
 
-    flow: ptx.ControlFlow = ptx.analyze_cfg(list(succs.values()))
-    loops: list[_ClassifiedLoop] = []
+    program: ptx_program.SiteProgram = ptx_program.SiteProgram(list(succs.values()), [*sorted_leaders, len(insns)])
+    flow: ptx.ControlFlow = program.flow
+    raw_loops: list[ptx.Loop] = flow.loops
+    flags: list[bool] = [False] * len(raw_loops)
+    if raw_loops and any(ins["family"] in _POLL for ins in insns):
+        flags = program.wait_spins([_poll_site(ins, label_to_bb) for ins in insns])
+    loops: list[_ClassifiedLoop] = [
+        {**loop, "is_wait_spin": spin}
+        for loop, spin in zip(raw_loops, flags, strict=True)
+    ]
     reachable: set[int] = set(flow.preorder)
-
-    # Classify wait-spin loops strictly: supports BOTH `mbarrier.try_wait` and `mbarrier.test_wait` polling back-edges,
-    # INCLUDING predicate copies/inversions (`mov.pred %p2, %p1` / `not.pred %p2, %p1`)! (PTX-16, #73 #16)
-    for lp in flow.loops:
-        lp_insns = [ii for bid in lp["blocks"] for ii in blocks[bid]["insns"]]
-        fams = {ii["family"] for ii in lp_insns}
-        poll_pol: dict[str, bool] = {}  # pred_reg -> True iff ready when predicate is True
-        for ii in lp_insns:
-            if ii["family"] in ("mbar_try_wait", "mbar_test_wait") and ii["operands"]:
-                poll_pol[ii["operands"][0].strip()] = True
-        # Fixpoint propagate readiness predicates across `mov.pred` and `not.pred`
-        # Reassigned predicate registers can form cycles (including self-negation).
-        # A conflicting inferred polarity cannot certify a polling back-edge.
-        changed_pol = True
-        ambiguous: set[str] = set()
-        while changed_pol:
-            changed_pol = False
-            for ii in lp_insns:
-                op_l = ii["opcode"].lower()
-                ops_i = ii["operands"]
-                if len(ops_i) < 2:
-                    continue
-                if (ii["family"] == "mov" and op_l.startswith("mov.pred")) or op_l.startswith("not.pred"):
-                    dst_p = ops_i[0].strip()
-                    src_raw = ops_i[1].strip()
-                    inv = op_l.startswith("not.pred")
-                    if src_raw.startswith("!"):
-                        inv = not inv
-                        src_raw = src_raw[1:].strip()
-                    if dst_p in ambiguous:
-                        continue
-                    if src_raw in ambiguous:
-                        ambiguous.add(dst_p)
-                        poll_pol.pop(dst_p, None)
-                        changed_pol = True
-                    elif src_raw in poll_pol:
-                        new_pol = (not poll_pol[src_raw]) if inv else poll_pol[src_raw]
-                        if dst_p in poll_pol and poll_pol[dst_p] != new_pol:
-                            ambiguous.add(dst_p)
-                            del poll_pol[dst_p]
-                            changed_pol = True
-                        elif dst_p not in poll_pol:
-                            poll_pol[dst_p] = new_pol
-                            changed_pol = True
-        back_edge_polls_ready = False
-        lp_bset = set(lp["blocks"])
-        for latch in lp["latches"]:
-            last = blocks[latch]["insns"][-1]
-            if last["family"] == "branch" and last["pred"] in poll_pol:
-                ready_when_true = poll_pol[last["pred"]]
-                if bool(last["pred_neg"]) == ready_when_true:
-                    back_edge_polls_ready = True
-        if not back_edge_polls_ready:
-            # Also recognize inverted-polarity spin loops: `@%ready bra EXIT; ... bra HEADER;`
-            for bid in lp["blocks"]:
-                if not blocks[bid]["insns"]:
-                    continue
-                last = blocks[bid]["insns"][-1]
-                if last["family"] == "branch" and last["pred"] in poll_pol and last["operands"]:
-                    ready_when_true = poll_pol[last["pred"]]
-                    if bool(last["pred_neg"]) != ready_when_true:
-                        tgt_b = label_to_bb.get(last["operands"][0].strip())
-                        if tgt_b is not None and tgt_b not in lp_bset and any(nb in lp_bset for nb in succs.get(bid, [])):
-                            back_edge_polls_ready = True
-                            break
-        mov_ok = all(ii["opcode"].lower().startswith("mov.pred") for ii in lp_insns if ii["family"] == "mov")
-        is_wait_spin: bool = bool(
-            back_edge_polls_ready
-            and mov_ok
-            and fams.issubset({"mbar_try_wait", "mbar_test_wait", "branch", "mov", "other"})
-        )
-        loops.append({**lp, "is_wait_spin": is_wait_spin})
 
     return {
         "blocks": blocks,
@@ -266,6 +226,7 @@ def _build_cfg_and_loops(
         "edge_conds": edge_conds,
         "reachable": reachable,
         "_flow": flow,
+        "_program": program,
         "loops": loops,
         "unresolved_branches": unresolved_branches,
     }
@@ -273,6 +234,7 @@ def _build_cfg_and_loops(
 
 def expand_dominance(cfg: dict[str, Any]) -> None:
     """Materialize transitive sets only for users of the public parser API."""
+    cfg.pop("_program", None)
     flow: ptx.ControlFlow | None = cfg.pop("_flow", None)
     if flow is None:
         return  # Empty kernels already have the public graph representation.

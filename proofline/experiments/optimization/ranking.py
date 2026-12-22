@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import torch.nn as nn
 
+from proofline._native import autoloop as loop
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
 from proofline.config import settings
 from proofline.experiments.bench import build_workload_identity
-from proofline.experiments.optimization.frontier import classify_candidates
 from proofline.experiments.optimization.memory import (
     _estimate_module_peak_mem_mb,
     _extract_peak_mem_mb,
@@ -32,6 +33,79 @@ from proofline.experiments.optimization.workload import (
 from proofline.graph.meter import _parse_dtype, analyze
 from proofline.graph.trace import require_complete_report
 from proofline.hardware.devices import GPU, _dtype_key
+
+
+@dataclass(frozen=True, slots=True)
+class _Priced:
+    index: int
+    identifier: str
+    kind: str
+    signature: str
+    tags: list[str]
+    notes: str
+    binding: str
+    estimate: float
+    memory: float | None
+    budget: float | None
+    metrics: dict[str, Any]
+    module: loop.Demand | None
+
+    def native(self) -> loop.Estimate:
+        return loop.Estimate(self.identifier, self.estimate, self.memory, self.budget, self.module)
+
+    def report(self, decision: loop.Assessment, baseline: Mapping[str, Any], minimum: float) -> dict[str, Any]:
+        reason: loop.Exclusion = decision.exclusion
+        speedup: float | None = decision.speedup
+        row: dict[str, Any] = {
+            "id": self.identifier,
+            "pattern_sig": self.signature,
+            "tags": self.tags,
+            "notes": self.notes,
+            "binding": self.binding,
+            "feasible": reason not in (loop.Exclusion.UNKNOWN_MEMORY, loop.Exclusion.OVER_BUDGET),
+            "est_latency_us": round(self.estimate, 4),
+            "calibrated_latency_us": round(decision.calibrated_us, 4),
+            "est_speedup_vs_baseline_x": round(speedup, 4) if speedup is not None else None,
+            "est_mem_mb": round(self.memory, 4) if self.memory is not None else None,
+        }
+        if reason == loop.Exclusion.UNKNOWN_MEMORY:
+            row.update(
+                prune_reason="PRUNED_UNKNOWN_MEMORY",
+                prune_detail=f"Unknown candidate memory footprint cannot verify budget={self.budget:.2f} MB",
+            )
+        elif reason == loop.Exclusion.OVER_BUDGET:
+            row.update(
+                prune_reason="PRUNED_EXCEEDS_MEMORY_BUDGET",
+                prune_detail=f"est_mem={self.memory:.2f} MB > budget={self.budget:.2f} MB",
+            )
+        elif reason == loop.Exclusion.OFF_BOTTLENECK:
+            reduced: list[str] = []
+            for key, changed in (("W_GFLOP", decision.less_work), ("Q_MB", decision.less_traffic)):
+                if changed:
+                    reduced.append(f"{key} ({baseline[key]:.4g}->{self.metrics[key]:.4g})")
+            row.update(
+                prune_reason="PRUNED_NON_BOTTLENECK_NO_GAIN",
+                prune_detail=f"Baseline is {baseline['bound']}-bound; candidate reduced {' and '.join(reduced)} "
+                f"without alleviating the active bottleneck (est speedup {speedup:.3f}x)",
+            )
+        elif reason == loop.Exclusion.BELOW_SPEEDUP:
+            if self.module is None:
+                row["kind"] = self.kind
+            row.update(
+                prune_reason="PRUNED_BELOW_MIN_SPEEDUP",
+                prune_detail=f"est speedup {speedup:.3f}x < min_expected_speedup_x={minimum:.3f}x",
+            )
+        else:
+            row.update(
+                kind=self.kind,
+                est_latency_us_raw=self.estimate,
+                calibrated_latency_us_raw=decision.calibrated_us,
+                est_mem_mb_raw=self.memory,
+                mem_domain="module_working_set" if self.module is not None else "kernel_workspace",
+                metrics=self.metrics,
+                pareto_optimal=decision.optimal,
+            )
+        return row
 
 
 def rank_candidates(
@@ -127,8 +201,8 @@ def rank_candidates(
                 bl_tag_rules.append((b_tags, reason_s, entry_dt))
 
     seen_ids: set[str] = set()
-    feasible_records: list[dict[str, Any]] = []
-    pruned_records: list[dict[str, Any]] = []
+    priced: list[_Priced] = []
+    rejected: list[dict[str, Any] | None] = [None] * len(candidates)
 
     for idx, raw_cand in enumerate(candidates):
         if not isinstance(raw_cand, Mapping):
@@ -184,7 +258,7 @@ def rank_candidates(
             })
             if binding is not None:
                 rec["binding"] = binding
-            pruned_records.append(rec)
+            rejected[idx] = rec
 
         if bl_reason is not None:
             _add_pruned("PRUNED_BLACKLISTED_PATTERN", f"Matches blacklisted failure pattern ({bl_reason})")
@@ -337,95 +411,15 @@ def rank_candidates(
                     mem_mb=est_mem, binding=c_bound,
                 )
                 continue
-            cal_us = online_calibrator.predict_us(est_us) if online_calibrator else est_us
-            sp_x_raw = (base_cal_us / cal_us) if (base_cal_us is not None and base_cal_us > 0.0 and cal_us > 0.0) else None
-            sp_x = sp_x_raw if (sp_x_raw is not None and math.isfinite(sp_x_raw)) else None
-            if cand_mem_budget is not None and est_mem is None:
-                _add_pruned(
-                    "PRUNED_UNKNOWN_MEMORY",
-                    f"Unknown candidate memory footprint cannot verify budget={cand_mem_budget:.2f} MB",
-                    est_us=est_us, cal_us=cal_us, sp_x=sp_x, binding=c_bound,
-                )
-                continue
-            if cand_mem_budget is not None and est_mem is not None and est_mem > cand_mem_budget:
-                _add_pruned(
-                    "PRUNED_EXCEEDS_MEMORY_BUDGET",
-                    f"est_mem={est_mem:.2f} MB > budget={cand_mem_budget:.2f} MB",
-                    est_us=est_us, cal_us=cal_us, sp_x=sp_x, mem_mb=est_mem, binding=c_bound,
-                )
-                continue
-
-            # Non-bottleneck no-op filter: e.g., baseline is launch/memory-bound, candidate only trimmed non-bottleneck resources without meaningful latency gain
-            is_non_bottleneck_noop = False
-            trimmed_parts: list[str] = []
-            if reject_non_bottleneck_only and sp_x is not None and sp_x < max(1.01, min_sp):
-                w_reduced = bool(base_w is not None and c_w is not None and c_w < base_w * ratios["reduction_ratio"])
-                q_reduced = bool(base_q is not None and c_q is not None and c_q < base_q * ratios["reduction_ratio"])
-                if base_bound == "launch" and (base_ops is None or c_ops is None or c_ops >= base_ops) and (w_reduced or q_reduced):
-                    is_non_bottleneck_noop = True
-                elif (
-                    base_bound == "memory"
-                    and w_reduced
-                    and (base_q is None or c_q is None or c_q >= base_q * 0.99)
-                    and (base_ops is None or c_ops is None or c_ops >= base_ops)
-                ):
-                    is_non_bottleneck_noop = True
-                elif (
-                    base_bound == "compute"
-                    and q_reduced
-                    and (base_w is None or c_w is None or c_w >= base_w * 0.99)
-                ):
-                    is_non_bottleneck_noop = True
-                if is_non_bottleneck_noop:
-                    if w_reduced and base_w is not None and c_w is not None:
-                        trimmed_parts.append(f"W_GFLOP ({base_w:.4g}->{c_w:.4g})")
-                    if q_reduced and base_q is not None and c_q is not None:
-                        trimmed_parts.append(f"Q_MB ({base_q:.4g}->{c_q:.4g})")
-
-            if is_non_bottleneck_noop:
-                trimmed_desc = " and ".join(trimmed_parts) if trimmed_parts else "non-bottleneck work"
-                _add_pruned(
-                    "PRUNED_NON_BOTTLENECK_NO_GAIN",
-                    f"Baseline is {base_bound}-bound; candidate reduced {trimmed_desc} "
-                    f"without alleviating the active bottleneck (est speedup {sp_x:.3f}x)",
-                    feasible=True, est_us=est_us, cal_us=cal_us, sp_x=sp_x, mem_mb=est_mem, binding=c_bound,
-                )
-                continue
-
-            if sp_x is not None and sp_x < min_sp:
-                _add_pruned(
-                    "PRUNED_BELOW_MIN_SPEEDUP",
-                    f"est speedup {sp_x:.3f}x < min_expected_speedup_x={min_sp:.3f}x",
-                    feasible=True, est_us=est_us, cal_us=cal_us, sp_x=sp_x, mem_mb=est_mem, binding=c_bound,
-                )
-                continue
-
-            feasible_records.append(
+            priced.append(_Priced(
+                idx, cid, "module", pat_sig, tags, notes, c_bound, est_us, est_mem, cand_mem_budget,
                 {
-                    "id": cid,
-                    "kind": "module",
-                    "pattern_sig": pat_sig,
-                    "tags": tags,
-                    "notes": notes,
-                    "feasible": True,
-                    "est_latency_us": round(est_us, 4),
-                    "est_latency_us_raw": est_us,
-                    "calibrated_latency_us": round(cal_us, 4),
-                    "calibrated_latency_us_raw": cal_us,
-                    "est_speedup_vs_baseline_x": round(sp_x, 4) if sp_x is not None else None,
-                    "est_mem_mb": round(est_mem, 4) if est_mem is not None else None,
-                    "est_mem_mb_raw": est_mem,
-                    "mem_domain": "module_working_set",
-                    "binding": c_bound,
-                    "metrics": {
-                        "W_GFLOP": c_w,
-                        "Q_MB": c_q,
-                        "n_ops": c_ops,
-                        "T_eager_us": _opt_finite_nonneg(c_an.get("T_eager_us")),
-                        "T_abs_floor_fwd_us": _opt_finite_nonneg(c_an.get("T_abs_floor_fwd_us")),
-                    },
-                }
-            )
+                    "W_GFLOP": c_w, "Q_MB": c_q, "n_ops": c_ops,
+                    "T_eager_us": _opt_finite_nonneg(c_an.get("T_eager_us")),
+                    "T_abs_floor_fwd_us": _opt_finite_nonneg(c_an.get("T_abs_floor_fwd_us")),
+                },
+                loop.Demand(c_w, c_q, c_ops),
+            ))
         else:
             # Low-level schedule / Triton config candidate
             s_kind = str(raw_cand.get("kind") or "schedule")
@@ -467,86 +461,54 @@ def rank_candidates(
                 )
                 continue
             est_us = float(s_eval["est_latency_us"])
-            cal_us = online_calibrator.predict_us(est_us) if online_calibrator else est_us
-            sp_x_raw = (base_cal_us / cal_us) if (base_cal_us is not None and base_cal_us > 0.0 and cal_us > 0.0) else None
-            sp_x = sp_x_raw if (sp_x_raw is not None and math.isfinite(sp_x_raw)) else None
-            s_mem = _opt_finite_nonneg(s_eval.get("est_mem_mb"))
-            if sp_x is not None and sp_x < min_sp:
-                _add_pruned(
-                    "PRUNED_BELOW_MIN_SPEEDUP",
-                    f"est speedup {sp_x:.3f}x < min_expected_speedup_x={min_sp:.3f}x",
-                    kind=s_kind, feasible=True, est_us=est_us, cal_us=cal_us, sp_x=sp_x, mem_mb=s_mem, binding=s_eval["binding"],
-                )
-                continue
-            feasible_records.append(
-                {
-                    "id": cid,
-                    "kind": str(raw_cand.get("kind") or "schedule"),
-                    "pattern_sig": pat_sig,
-                    "tags": tags,
-                    "notes": notes,
-                    "feasible": True,
-                    "est_latency_us": round(est_us, 4),
-                    "est_latency_us_raw": est_us,
-                    "calibrated_latency_us": round(cal_us, 4),
-                    "calibrated_latency_us_raw": cal_us,
-                    "est_speedup_vs_baseline_x": round(sp_x, 4) if sp_x is not None else None,
-                    "est_mem_mb": round(s_mem, 4) if s_mem is not None else None,
-                    "est_mem_mb_raw": s_mem,
-                    "mem_domain": "kernel_workspace",
-                    "binding": s_eval["binding"],
-                    "metrics": s_eval.get("metrics", {}),
-                }
+            priced.append(_Priced(
+                idx, cid, s_kind, pat_sig, tags, notes, s_eval["binding"], est_us,
+                _opt_finite_nonneg(s_eval.get("est_mem_mb")), cand_mem_budget, s_eval.get("metrics", {}), None,
+            ))
+
+    bottleneck: loop.Bottleneck = getattr(loop.Bottleneck, base_bound.upper(), loop.Bottleneck.OTHER)
+    shortlist: loop.Shortlist = loop.shortlist(
+        loop.Baseline(base_est_us, loop.Demand(base_w, base_q, base_ops), bottleneck),
+        [item.native() for item in priced],
+        loop.Screening(top_k, min_sp, ratios["reduction_ratio"], reject_non_bottleneck_only, prune_pareto_dominated),
+        online_calibrator._model() if online_calibrator else None,
+    )
+    base_cal_us = shortlist.baseline_us
+    # Keep preflight and metric exclusions in input order; frontier removals follow,
+    # then top-k overflow in rank order, as in existing persisted reports.
+    assessments: list[loop.Assessment] = shortlist.assessments
+    base_metrics: dict[str, Any] = {"bound": base_bound, "W_GFLOP": base_w, "Q_MB": base_q}
+    rows: list[dict[str, Any]] = []
+    dominated: list[dict[str, Any]] = []
+    pareto_ids: list[str] = []
+    for item, decision in zip(priced, assessments, strict=True):
+        row: dict[str, Any] = item.report(decision, base_metrics, min_sp)
+        rows.append(row)
+        if decision.optimal:
+            pareto_ids.append(item.identifier)
+        if decision.exclusion == loop.Exclusion.DOMINATED:
+            row.update(
+                prune_reason="PRUNED_PARETO_DOMINATED",
+                prune_detail=(
+                    "Strictly dominated: another feasible candidate has 0 MB memory and strictly lower calibrated_latency_us"
+                    if item.memory is None else
+                    "Strictly dominated in (calibrated_latency_us, est_mem_mb) by another feasible candidate"
+                ),
             )
-
-    pareto_ids, provably_dom_ids = classify_candidates(
-        feasible_records, lat_key="calibrated_latency_us_raw", mem_key="est_mem_mb_raw"
-    )
-    for rec in feasible_records:
-        rec["pareto_optimal"] = rec["id"] in pareto_ids
-
-    if prune_pareto_dominated:
-        survivors: list[dict[str, Any]] = []
-        for rec in feasible_records:
-            if rec["id"] not in provably_dom_ids:
-                survivors.append(rec)
-            else:
-                if rec.get("est_mem_mb_raw") is None:
-                    p_detail = (
-                        "Strictly dominated: another feasible candidate has 0 MB memory and strictly lower calibrated_latency_us"
-                    )
-                else:
-                    p_detail = "Strictly dominated in (calibrated_latency_us, est_mem_mb) by another feasible candidate"
-                pruned_records.append(
-                    {
-                        **rec,
-                        "prune_reason": "PRUNED_PARETO_DOMINATED",
-                        "prune_detail": p_detail,
-                    }
-                )
-        feasible_records = survivors
-
-    # Sort primarily by calibrated latency (ascending), tie-break by Pareto optimality, then memory, then ID
-    feasible_records.sort(
-        key=lambda r: (
-            float(r["calibrated_latency_us_raw"]),
-            0 if r["pareto_optimal"] else 1,
-            float(r["est_mem_mb_raw"]) if r.get("est_mem_mb_raw") is not None else float("inf"),
-            r["id"],
-        )
-    )
-
-    kept = feasible_records[:top_k]
-    for rank_i, rec in enumerate(kept, start=1):
-        rec["rank"] = rank_i
-    for overflow in feasible_records[top_k:]:
-        pruned_records.append(
-            {
-                **overflow,
-                "prune_reason": "PRUNED_BELOW_TOP_K",
-                "prune_detail": f"Ranked outside top_k={top_k}",
-            }
-        )
+            dominated.append(row)
+        elif "prune_reason" in row:
+            rejected[item.index] = row
+    pruned_records: list[dict[str, Any]] = [record for record in rejected if record is not None]
+    pruned_records.extend(dominated)
+    kept: list[dict[str, Any]] = []
+    for rank, position in enumerate(shortlist.ranked, start=1):
+        row = rows[position]
+        if assessments[position].exclusion == loop.Exclusion.OVERFLOW:
+            row.update(prune_reason="PRUNED_BELOW_TOP_K", prune_detail=f"Ranked outside top_k={top_k}")
+            pruned_records.append(row)
+        else:
+            row["rank"] = rank
+            kept.append(row)
 
     total_n = len(candidates)
     pruned_n = len(pruned_records)

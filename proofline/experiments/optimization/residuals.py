@@ -1,14 +1,15 @@
-"""Policy, sample ownership and selection over native cross-validation scores."""
+"""Portable observations and report formatting for the native residual model."""
 
 from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from proofline._compat import publish_records
-from proofline._native import calibration
+from proofline._native import calibration, residual
 from proofline.config import load_config
 from proofline.experiments.optimization.policy import RESIDUALS, ResidualPolicy
 from proofline.experiments.optimization.runtime import (
@@ -21,20 +22,20 @@ from proofline.experiments.optimization.runtime import (
 from proofline.hardware.profiles import decode_profile
 
 
+def _legacy_policy() -> Mapping[str, Any]:
+    # v2.1 sessions predate policy snapshots. Resolve shipped defaults, even
+    # when the active project overrides the policy.
+    return load_config(discover=False).catalog("residuals")["online"]
+
+
 class OnlineResidualCalibrator:
     """Online residual calibrator mapping zero-GPU predicted latency to measured latency.
 
-    Strict anti-self-deception guarantees (on observed calibration samples):
-    - Accepts ONLY verified finite positive `(predicted_us, measured_us)` samples.
-    - Leaves predictions untouched (`alpha=1.0, beta_us=0.0`) with `< 2` samples.
-    - Evaluates leave-one-out (LOO) MAPE for both affine `(alpha, beta)` and
-      median-ratio `(alpha, 0)` fits; automatically falls back to median-ratio
-      or identity unless BOTH aggregate in-sample and LOO MAPE on the observed
-      samples strictly improve over raw predictions.
-    - Note: LOO gating bounds observed-sample aggregate MAPE only; like any
-      global linear/scale fit, `predict_us` extrapolates outside
-      `observed_predicted_range_us` and cannot guarantee per-point accuracy on
-      out-of-distribution workloads.
+    Samples are finite positive prediction/measurement pairs. The native
+    service compares a median-ratio fit (at least two pairs) and an affine
+    fit (at least three), requiring a strict leave-one-out MAPE improvement.
+    The winning fit must also improve in-sample MAPE. Otherwise the identity
+    is retained. Predictions outside the observed range are extrapolations.
     """
 
     def __init__(
@@ -43,9 +44,11 @@ class OnlineResidualCalibrator:
         *,
         policy: ResidualPolicy | str = "online",
     ) -> None:
-        self._policy: ResidualPolicy = RESIDUALS[policy] if isinstance(policy, str) else policy
+        self._policy: ResidualPolicy = (
+            RESIDUALS[policy] if isinstance(policy, str) else policy
+        )
         self._samples: list[dict[str, Any]] = []
-        self._cached_fit: dict[str, Any] | None = None
+        self._cached_fit: residual.ResidualModel | None = None
         if samples:
             for s in samples:
                 if isinstance(s, Mapping):
@@ -64,10 +67,10 @@ class OnlineResidualCalibrator:
         candidate_id: str = "",
         bound: str = "unknown",
     ) -> None:
-        p = _finite_pos(predicted_us, "predicted_us")
-        m = _finite_pos(measured_us, "measured_us")
-        raw_ratio = m / p
-        rec = {
+        p: float = _finite_pos(predicted_us, "predicted_us")
+        m: float = _finite_pos(measured_us, "measured_us")
+        raw_ratio: float = m / p
+        rec: dict[str, Any] = {
             "candidate_id": str(candidate_id),
             "predicted_us": p,
             "measured_us": m,
@@ -97,80 +100,66 @@ class OnlineResidualCalibrator:
     def n_samples(self) -> int:
         return len(self._samples)
 
-    @staticmethod
-    def _clone_fit_dict(d: Mapping[str, Any]) -> dict[str, Any]:
-        out = dict(d)
-        rng = out.get("observed_predicted_range_us")
-        if isinstance(rng, list):
-            out["observed_predicted_range_us"] = list(rng)
-        return out
+    def __getstate__(self) -> dict[str, Any]:
+        # Derived native state has process-local identity. Store the same
+        # empty cache accepted by Python-only readers during a rollback.
+        return {**vars(self), "_cached_fit": None}
 
-    def fit_parameters(self) -> dict[str, Any]:
-        if self._cached_fit is not None:
-            return self._clone_fit_dict(self._cached_fit)
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        vars(self).update(state)
+        if "_policy" not in state:
+            self._policy = ResidualPolicy(**_legacy_policy())
+        self._cached_fit = None
 
+    def _model(self) -> residual.ResidualModel:
+        cached: residual.ResidualModel | None = self._cached_fit
+        if cached is not None and cached.sample_count == self.n_samples:
+            return cached
         pairs: list[tuple[float, float]] = [
             (s["predicted_us"], s["measured_us"]) for s in self._samples
         ]
-        n: int = len(pairs)
         policy: ResidualPolicy = self._policy
-        scores: calibration.Scores = calibration.cross_validate(
+        model: residual.ResidualModel = residual.fit_residual(
             pairs,
             policy.scale_min,
             policy.scale_max,
             policy.affine_min,
             policy.affine_max,
+            policy.min_fit_gain_pct,
+            policy.min_loo_gain_pct,
         )
-        raw_mape: float = scores.raw_mape
-        best_mode: str = "identity"
-        best_loo: float = raw_mape
-        best: calibration.Fit | None = None
-        # The selection rule belongs to the application. Under the persisted
-        # contract a failed in-sample check reverts to identity, not runner-up.
-        for mode, fit, required in (
-            ("median_scale", scores.median, 2),
-            ("affine", scores.affine, 3),
-        ):
-            if n >= required and fit.loo_mape + policy.min_loo_gain_pct < best_loo:
-                best_mode, best_loo, best = mode, fit.loo_mape, fit
-        if best is not None and (
-            (best.scale == 1.0 and best.offset == 0.0)
-            or best.train_mape + policy.min_fit_gain_pct >= raw_mape
-        ):
-            best_mode, best_loo, best = "identity", raw_mape, None
+        self._cached_fit = model
+        return model
 
-        obs_pred_range: list[float] | None = (
-            [round(min(pairs)[0], 6), round(max(pairs)[0], 6)] if pairs else None
-        )
-        res: dict[str, Any] = {
-            "status": "uncalibrated" if n < 2 else ("calibrated" if best else "identity_kept"),
-            "mode": best_mode,
-            "n_samples": n,
-            "alpha": best.scale if best else 1.0,
-            "beta_us": best.offset if best else 0.0,
-            "raw_mape_pct": round(raw_mape, 3),
-            "calibrated_mape_pct": round(best.train_mape if best else raw_mape, 3),
-            "loo_mape_pct": round(best_loo, 3),
-            "observed_predicted_range_us": obs_pred_range,
-            "improved": best is not None,
+    def fit_parameters(self) -> dict[str, Any]:
+        model: residual.ResidualModel = self._model()
+        fit: calibration.Fit = model.fit
+        mode: str = model.mode
+        improved: bool = mode != "identity"
+        observed: tuple[float, float] | None = model.predicted_range_us
+        return {
+            "status": "uncalibrated"
+            if model.sample_count < 2
+            else ("calibrated" if improved else "identity_kept"),
+            "mode": mode,
+            "n_samples": model.sample_count,
+            "alpha": fit.scale,
+            "beta_us": fit.offset,
+            "raw_mape_pct": round(model.raw_mape, 3),
+            "calibrated_mape_pct": round(fit.train_mape, 3),
+            "loo_mape_pct": round(fit.loo_mape, 3),
+            "observed_predicted_range_us": (
+                [round(x, 6) for x in observed] if observed else None
+            ),
+            "improved": improved,
         }
-        self._cached_fit = res
-        return self._clone_fit_dict(res)
 
     def predict_us(self, raw_predicted_us: float) -> float:
-        p = _finite_nonneg(raw_predicted_us, "raw_predicted_us")
-        fit = self.fit_parameters()
-        if fit["mode"] == "identity":
-            return p
-        if p == 0.0 and fit["mode"] != "affine":
-            return 0.0
-        out = float(fit["alpha"]) * p + float(fit["beta_us"])
-        if not math.isfinite(out):
-            out = 1e308
-        return max(0.0, out)
+        p: float = _finite_nonneg(raw_predicted_us, "raw_predicted_us")
+        return self._model().predict_us(p)
 
     def summary(self) -> dict[str, Any]:
-        fit = self.fit_parameters()
+        fit: dict[str, Any] = self.fit_parameters()
         fit["samples"] = [dict(s) for s in self._samples]
         return fit
 
@@ -179,17 +168,15 @@ class OnlineResidualCalibrator:
         return {**self.summary(), "policy": dataclasses.asdict(self._policy)}
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any] | None) -> "OnlineResidualCalibrator":
+    def from_dict(cls, data: Mapping[str, Any] | None) -> OnlineResidualCalibrator:
         if not isinstance(data, Mapping):
             return cls()
         raw_samples: Any = data.get("samples")
         saved_policy: Any = data.get("policy")
         if saved_policy is None:
-            # v2.1 sessions predate policy snapshots. Keep the historical
-            # bounds even if today's project overrides the online policy.
-            saved_policy = load_config(discover=False).catalog("residuals")["online"]
+            saved_policy = _legacy_policy()
         if not isinstance(saved_policy, Mapping):
-            raise ValueError("calibrator.policy must be a mapping")
+            raise ValueError("calibrator.policy must be a mapping")  # noqa: TRY004 - saved session protocol
         return cls(
             raw_samples if isinstance(raw_samples, list) else None,
             policy=ResidualPolicy(**saved_policy),

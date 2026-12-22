@@ -5,7 +5,7 @@ from typing import Any
 from proofline.evidence.ptx.addresses import check_addresses
 from proofline.evidence.ptx.audit_context import AuditContext, AuditReport
 from proofline.evidence.ptx.barriers import check_barriers
-from proofline.evidence.ptx.dataflow import _compute_reaching_env
+from proofline.evidence.ptx.dataflow import RegisterTrace, reaching_definitions
 from proofline.evidence.ptx.elections import check_elections
 from proofline.evidence.ptx.float_values import check_float_values
 from proofline.evidence.ptx.guards import (
@@ -81,8 +81,11 @@ def _analyze_ptx_kernel(
         )
 
     # 1. Per-instruction forward reaching definitions & versioned CFG guards
-    ins_env_in, env_conv = _compute_reaching_env(cfg, known_shared, maxntid=maxntid, launch_dims=launch_dims)
-    if not env_conv:
+    definitions: RegisterTrace = reaching_definitions(
+        cfg, known_shared, maxntid=maxntid, launch_dims=launch_dims
+    )
+    ins_env_in: dict[int, dict[str, dict[str, Any]]] = definitions.inputs
+    if not definitions.converged:
         report.complete = False
         report.budget_exhausted = True
         report.add(
@@ -120,7 +123,10 @@ def _analyze_ptx_kernel(
         bid = ins_to_bb[ins["idx"]]
         eff_guards_by_idx[ins["idx"]] = _effective_guards_for_ins(ins, bid, bb_guards, ins_env_in.get(ins["idx"], {}))
 
-    ctx: AuditContext = AuditContext(report, kernel, known_shared, reach_insns, ins_env_in, eff_guards_by_idx, wait_spin_waits)
+    ctx: AuditContext = AuditContext(
+        report, kernel, known_shared, reach_insns, ins_env_in,
+        eff_guards_by_idx, wait_spin_waits, definitions.outgoing_constants, definitions.inductions,
+    )
     check_synchronization(ctx)
     check_barriers(ctx)
     exemptions: list[dict[str, Any]] = check_shared_memory(ctx)

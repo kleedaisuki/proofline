@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline.config import settings
 from proofline.evidence._fp_bounds import _validate_input_bound, infer_fp_error_bound
 from proofline.evidence.formats import FP_ANALYSIS, AnalysisPolicy
+
+if TYPE_CHECKING:
+    from proofline._native.roundoff import Bound, SplitAttentionBounds
 
 # ---------------------------------------------------------------------------
 # Lean 4 TensorLean Spec.KernelSpec Skeleton Emitter (MATH-18, MATH-21, #51 #14)
@@ -80,6 +83,37 @@ def _parse_tensor_descriptor(desc: Any, field_name: str, pos: int) -> tuple[str,
     toks = raw.split(None, 1)
     name = toks[0] if toks else f"{field_name}_{pos}"
     return name, raw
+
+
+def _replay_split(fp: dict[str, Any], sigma: float) -> dict[str, Any]:
+    """Reprice a wider split-attention domain from its original scale and geometry."""
+    from proofline.evidence._fp_bounds import (
+        merge_attention_bounds,
+        split_attention_bounds,
+    )
+
+    signature: dict[str, Any] = fp["partial"] if fp["kind"] == "lse_reduce" else fp
+    partials: SplitAttentionBounds = split_attention_bounds(
+        reduction_len=signature["reduction_len"],
+        head_dim=signature["head_dim"],
+        score_scale=signature["score_scale"],
+        input_bound=sigma,
+        approx_exp=signature["approx_exp"],
+    )
+    result: Bound = partials.aggregate
+    if fp["kind"] == "lse_reduce" and result.domain_valid and not result.may_overflow:
+        result = merge_attention_bounds(
+            partials, dtype=fp["dtype"], split_kv=fp["reduction_len"], approx_exp=fp["approx_exp"]
+        )
+    return {
+        "dtype": result.dtype,
+        "accum_dtype": "fp32",
+        "reduction_len": fp["reduction_len"],
+        "domain_valid": result.domain_valid,
+        "may_overflow": result.may_overflow,
+        "atol": result.atol,
+        "rtol": result.rtol,
+    }
 
 
 def emit_tensorlean_spec(
@@ -259,6 +293,10 @@ def emit_tensorlean_spec(
                             input_bound=sig,
                             atomic_writers=int(fp_b.get("atomic_writers", 1) or 1),
                         )
+                    elif fp_b.get("kind") == "flash_decoding_split_kv" or (
+                        fp_b.get("kind") == "lse_reduce" and "partial" in fp_b
+                    ):
+                        re_b = _replay_split(fp_b, sig)
                     elif str(fp_b.get("kind", "")) in (
                         "gemm", "conv2d", "flash_attention", "online_softmax", "layernorm",
                         "reduction", "rope", "elementwise", "lse_reduce",
@@ -287,7 +325,7 @@ def emit_tensorlean_spec(
 
         if fp_eff is not None and fp_eff.get("atol") is not None and fp_eff.get("rtol") is not None:
             f_mach_str = (
-                f"GPU {backend} execution ({fp_eff.get('dtype', dtype_lbl)} accum={fp_eff.get('accum_dtype', 'fp32')}) "
+                f"GPU {backend} execution ({fp_eff.get('output_dtype', fp_eff.get('dtype', dtype_lbl))} accum={fp_eff.get('accum_dtype', 'fp32')}) "
                 f"[inferred atol<={_lean_float_exact(float(fp_eff['atol']))}, "
                 f"rtol<={_lean_float_exact(float(fp_eff['rtol']))}, "
                 f"red_len={fp_eff.get('reduction_len')}]"
