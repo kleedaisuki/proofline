@@ -188,7 +188,7 @@ def description() -> dict[str, Any]:
 
 
 def _monoid(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.commands.verbs.discover import _discover_monoid
     from proofline.discovery.monoid_policy import POLICIES, MonoidPolicy
 
@@ -225,7 +225,7 @@ def _monoid(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _egraph(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.discovery.alg_discover import discover_egraph_rewrites
 
     policy: dict[str, Any] = effective_settings("discover")
@@ -252,7 +252,7 @@ def _egraph(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _einsum(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.discovery.alg_discover import (
         solve_einsum_and_hbl_io,
         synthesize_einsum_kernel,
@@ -283,7 +283,7 @@ def _einsum(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _expr(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.discovery.alg_discover import discover_egraph_from_expr
 
     policy: dict[str, Any] = effective_settings("discover")
@@ -306,7 +306,7 @@ def _expr(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _semiring(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.discovery.alg_discover import analyze_semiring_and_recurrence
 
     policy: dict[str, Any] = effective_settings("discover")
@@ -328,7 +328,7 @@ def _semiring(args: dict[str, Any]) -> dict[str, Any]:
 
 def _fx(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.discovery.alg_discover import (
         detect_recurrence_semiring_in_module,
         discover_fx_rewrites,

@@ -41,7 +41,7 @@ def _dense_in_order(
     sh: tuple[int, ...], st: tuple[int, ...], order: Sequence[int]
 ) -> bool:
     """Verify exact dense contiguity along physical dimension order `fastest -> slowest`, ignoring size<=1 dims."""
-    expected = 1
+    expected: int = 1
     for d in order:
         if sh[d] <= 1:
             continue
@@ -59,9 +59,27 @@ def classify_tensor_layout(
     is_channels_last: bool | None = None,
 ) -> str:
     """Classify a tensor's physical memory layout from its shape and strides (None-safe)."""
-    sh = _int_tuple_or_none(shape)
+    sh: tuple[int, ...] | None = _int_tuple_or_none(shape)
     if sh is None:
         return "unknown"
+    st: tuple[int, ...] | None = _int_tuple_or_none(strides)
+    try:
+        order: str = _layout.classify(
+            sh, st, is_contiguous is True, is_channels_last is True
+        )
+        return order
+    except TypeError:
+        # Metadata is normalized to plain integers above. Only symbolic
+        # extents or strides outside the native signed range take this path.
+        return _symbolic_layout(sh, st, is_contiguous, is_channels_last)
+
+
+def _symbolic_layout(
+    sh: tuple[int, ...],
+    st: tuple[int, ...] | None,
+    is_contiguous: bool | None,
+    is_channels_last: bool | None,
+) -> str:
     if any(s < 0 for s in sh):
         return "invalid_shape"
     if any(s == 0 for s in sh):
@@ -69,7 +87,6 @@ def classify_tensor_layout(
     if len(sh) == 0:
         return "scalar_contiguous"
 
-    st = _int_tuple_or_none(strides)
     if st is None or len(st) != len(sh):
         if is_channels_last is True:
             return "channels_last_nhwc"
@@ -82,9 +99,9 @@ def classify_tensor_layout(
     if any(st[i] == 0 and sh[i] > 1 for i in range(len(sh))):
         return "broadcast_stride0"
 
-    ndim = len(sh)
-    is_rm = _dense_in_order(sh, st, tuple(range(ndim - 1, -1, -1)))
-    is_nhwc = ndim == 4 and _dense_in_order(sh, st, (1, 3, 2, 0))
+    ndim: int = len(sh)
+    is_rm: bool = _dense_in_order(sh, st, tuple(range(ndim - 1, -1, -1)))
+    is_nhwc: bool = ndim == 4 and _dense_in_order(sh, st, (1, 3, 2, 0))
 
     # When both row-major and NHWC hold (e.g., C==1 or H==W==1), prefer explicit hint or row-major
     if is_nhwc and is_rm:
@@ -135,6 +152,102 @@ def _unavailable_width(
     }
 
 
+def _symbolic_alignment(
+    sh: tuple[int, ...],
+    st: tuple[int, ...],
+    eb: int,
+    off_i: int,
+    ax: int,
+    ideal_w: int,
+    base_align_cap: int | None,
+) -> tuple[int, int, bool]:
+    """Preserve arbitrary-precision lengths and addresses on the host."""
+    ndim: int = len(sh)
+    base_off_b: int = off_i * eb
+    outer_row_bytes: list[int] = [
+        st[d] * eb for d in range(ndim) if d != ax and sh[d] > 1
+    ]
+    inner_bytes: int = sh[ax] * eb
+
+    # gcd is the complete set of alignment constraints; only its low bits
+    # affect power-of-two accesses, even for symbolic offsets beyond 64 bits.
+    alignment: int = math.gcd(base_align_cap or 0, base_off_b, *outer_row_bytes)
+    limit: int = min(ideal_w, inner_bytes)
+    if limit.bit_length() > 64:
+        # Express a synthetic giant vector in larger units without truncating
+        # any alignment requirement. Scalar accesses remain the fallback.
+        aligned_limit: int = min(limit, alignment & -alignment) if alignment else limit
+        scale: int = max(0, aligned_limit.bit_length() - 64)
+        chosen: int = (
+            eb
+            if eb & (eb - 1) or aligned_limit < eb
+            else (
+                _layout.vector_width(max(1, eb >> scale), aligned_limit >> scale, 0)
+                << scale
+            )
+        )
+    else:
+        chosen = _layout.vector_width(eb, limit, alignment & _U64_MAX)
+
+    # Only recommend inner-dim padding when padding can actually unblock alignment (not fixed offset/base misalign!)
+    pad_to: int | None = None
+    align_elems: int = ideal_w // math.gcd(ideal_w, eb)
+    base_can_align: bool = (base_off_b % ideal_w) == 0 and (
+        base_align_cap is None or (base_align_cap % ideal_w) == 0
+    )
+    if base_can_align and sh[ax] % align_elems:
+        pad_to = ((sh[ax] + align_elems - 1) // align_elems) * align_elems
+
+    # TMA descriptors also require positive outer strides.
+    tma_16b_ok: bool = (
+        alignment % 16 == 0
+        and inner_bytes % 16 == 0
+        and all(rb > 0 for rb in outer_row_bytes)
+    )
+
+    return chosen, pad_to - sh[ax] if pad_to is not None else 0, tma_16b_ok
+
+
+def _vector_blocker(
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    axis: int,
+    element: int,
+    offset: int | None,
+    width: int,
+    ideal: int,
+    base: int | None = None,
+) -> str | None:
+    if strides[axis] != 1:
+        return f"non_unit_stride(axis={axis}, stride={strides[axis]})"
+    if offset is None:
+        return "alignment_unknown_missing_storage_offset"
+    if width >= ideal:
+        return None
+    inner: int = shape[axis] * element
+    if inner < ideal:
+        return f"inner_extent_shorter_than_vector({inner}B < {ideal}B)"
+    if base is not None and base % ideal:
+        return f"storage_base_misaligned({base}B < {ideal}B)"
+    origin: int = offset * element
+    if origin % ideal:
+        return f"storage_offset_misaligned({origin}B % {ideal}B != 0)"
+    for d, stride in enumerate(strides):
+        if d != axis and shape[d] > 1 and (stride * element) % ideal:
+            return f"outer_stride_misaligned({abs(stride) * element}B % {ideal}B != 0)"
+    return "sub_vector_width"
+
+
+def _warp_assumption(
+    lanes: int, axis: int, elements: int, sector: int, offset: int | None
+) -> str:
+    location: str = "unknown(assumed 0 mod sector)" if offset is None else f"{offset}B"
+    return (
+        f"modeled sector footprint: {lanes}-lane warp mapped consecutively along axis {axis} "
+        f"({elements} elem/lane), {sector}B sectors, base_offset={location}"
+    )
+
+
 def max_legal_vector_width(
     shape: Sequence[int] | None,
     strides: Sequence[int] | None,
@@ -154,8 +267,8 @@ def max_legal_vector_width(
       - unknown `storage_offset_elems=None` never treated as aligned `0`
       - strict positive outer strides required for `tma_16b_aligned`
     """
-    eb = _require_pos_int(elem_bytes, "elem_bytes")
-    ideal_w = max(eb, _require_pos_int(max_vec_bytes, "max_vec_bytes"))
+    eb: int = _require_pos_int(elem_bytes, "elem_bytes")
+    ideal_w: int = max(eb, _require_pos_int(max_vec_bytes, "max_vec_bytes"))
     if storage_base_align_bytes is not None:
         base_align_cap = _require_pos_int(
             storage_base_align_bytes, "storage_base_align_bytes"
@@ -163,8 +276,8 @@ def max_legal_vector_width(
     else:
         base_align_cap = None
 
-    sh = _int_tuple_or_none(shape)
-    st = _int_tuple_or_none(strides)
+    sh: tuple[int, ...] | None = _int_tuple_or_none(shape)
+    st: tuple[int, ...] | None = _int_tuple_or_none(strides)
     offset_known: bool = storage_offset_elems is not None
     if sh is None:
         return _unavailable_width(
@@ -205,7 +318,7 @@ def max_legal_vector_width(
             "missing_stride_metadata",
         )
 
-    align_note = (
+    align_note: str = (
         f"known_storage_base_align_{base_align_cap}B"
         if base_align_cap is not None
         else f"conditional_on_{ideal_w}B_aligned_storage_base"
@@ -224,12 +337,12 @@ def max_legal_vector_width(
             "tma_16b_aligned": False,
             "storage_offset_known": storage_offset_elems is not None,
             "alignment_assumption": align_note,
-            "blocker": f"non_unit_stride(axis={ax}, stride={st[ax]})",
+            "blocker": _vector_blocker(sh, st, ax, eb, None, eb, ideal_w),
             "recommended_inner_pad_to": None,
             "evidence": "DERIVED",
         }
 
-    off_i = _int_or_none(storage_offset_elems)
+    off_i: int | None = _int_or_none(storage_offset_elems)
     if off_i is None:
         return _unavailable_width(
             ideal_w,
@@ -240,66 +353,28 @@ def max_legal_vector_width(
     if off_i < 0:
         raise ValueError(f"storage_offset_elems must be >= 0, got {off_i}")
 
-    base_off_b = off_i * eb
-    outer_row_bytes: list[int] = [
-        st[d] * eb for d in range(ndim) if d != ax and sh[d] > 1
-    ]
-    inner_bytes = sh[ax] * eb
-
-    # gcd is the complete set of alignment constraints; only its low bits
-    # affect power-of-two accesses, even for symbolic offsets beyond 64 bits.
-    alignment: int = math.gcd(base_align_cap or 0, base_off_b, *outer_row_bytes)
-    limit: int = min(ideal_w, inner_bytes)
-    if limit.bit_length() > 64:
-        # Express a synthetic giant vector in larger units without truncating
-        # any alignment requirement. Scalar accesses remain the fallback.
-        aligned_limit: int = min(limit, alignment & -alignment) if alignment else limit
-        scale: int = max(0, aligned_limit.bit_length() - 64)
-        chosen: int = (
-            eb
-            if eb & (eb - 1) or aligned_limit < eb
-            else (
-                _layout.vector_width(max(1, eb >> scale), aligned_limit >> scale, 0)
-                << scale
-            )
+    chosen: int
+    padding: int
+    tma_16b_ok: bool
+    try:
+        chosen, padding, tma_16b_ok = _layout.alignment(
+            sh, st, eb, off_i, ax, ideal_w, base_align_cap
         )
-    else:
-        chosen = _layout.vector_width(eb, limit, alignment & _U64_MAX)
-
+    except TypeError:
+        chosen, padding, tma_16b_ok = _symbolic_alignment(
+            sh, st, eb, off_i, ax, ideal_w, base_align_cap
+        )
+    pad_to: int | None = sh[ax] + padding if padding else None
     vec_elems: int = chosen // eb
     full_vecs: int
     tail_elems: int
     full_vecs, tail_elems = divmod(sh[ax], vec_elems)
-    exact_mult = tail_elems == 0
+    exact_mult: bool = tail_elems == 0
 
-    blocker: str | None = None
-    if chosen < ideal_w:
-        if inner_bytes < ideal_w:
-            blocker = f"inner_extent_shorter_than_vector({inner_bytes}B < {ideal_w}B)"
-        elif base_align_cap is not None and (base_align_cap % ideal_w) != 0:
-            blocker = f"storage_base_misaligned({base_align_cap}B < {ideal_w}B)"
-        elif (base_off_b % ideal_w) != 0:
-            blocker = f"storage_offset_misaligned({base_off_b}B % {ideal_w}B != 0)"
-        elif alignment % ideal_w:
-            bad_rb: int = next(abs(rb) for rb in outer_row_bytes if rb % ideal_w)
-            blocker = f"outer_stride_misaligned({bad_rb}B % {ideal_w}B != 0)"
-        else:
-            blocker = "sub_vector_width"
-
-    # Only recommend inner-dim padding when padding can actually unblock alignment (not fixed offset/base misalign!)
-    pad_to: int | None = None
-    align_elems = ideal_w // math.gcd(ideal_w, eb)
-    base_can_align = (base_off_b % ideal_w) == 0 and (
-        base_align_cap is None or (base_align_cap % ideal_w) == 0
-    )
-    if base_can_align and sh[ax] % align_elems:
-        pad_to = ((sh[ax] + align_elems - 1) // align_elems) * align_elems
-
-    # TMA descriptors also require positive outer strides.
-    tma_16b_ok: bool = (
-        alignment % 16 == 0
-        and inner_bytes % 16 == 0
-        and all(rb > 0 for rb in outer_row_bytes)
+    blocker: str | None = (
+        _vector_blocker(sh, st, ax, eb, off_i, chosen, ideal_w, base_align_cap)
+        if chosen < ideal_w
+        else None
     )
 
     return {
@@ -337,13 +412,13 @@ def analyze_warp_coalescing(
     `0 <= sector_utilization_pct <= 100`, `sector_amplification_x >= 1.0`, and explicit `broadcast_reuse_x`.
     Separates full-vector lanes from scalar tail lanes instead of fabricating mixed-width warp instructions.
     """
-    eb = _require_pos_int(elem_bytes, "elem_bytes")
-    ws = _require_pos_int(warp_size, "warp_size")
-    sb = _require_pos_int(sector_bytes, "sector_bytes")
-    ve = _require_pos_int(vector_elems, "vector_elems")
+    eb: int = _require_pos_int(elem_bytes, "elem_bytes")
+    ws: int = _require_pos_int(warp_size, "warp_size")
+    sb: int = _require_pos_int(sector_bytes, "sector_bytes")
+    ve: int = _require_pos_int(vector_elems, "vector_elems")
 
-    sh = _int_tuple_or_none(shape)
-    st = _int_tuple_or_none(strides)
+    sh: tuple[int, ...] | None = _int_tuple_or_none(shape)
+    st: tuple[int, ...] | None = _int_tuple_or_none(strides)
     if sh is None or st is None or len(sh) != len(st) or len(sh) == 0:
         return {
             "warp_axis": warp_axis,
@@ -384,20 +459,20 @@ def analyze_warp_coalescing(
             "assumption": "empty_tensor_no_active_lanes",
         }
 
-    off_b = _int_or_none(base_offset_bytes)
-    offset_known = off_b is not None
-    eff_base_b = off_b if off_b is not None else 0
+    off_b: int | None = _int_or_none(base_offset_bytes)
+    offset_known: bool = off_b is not None
+    eff_base_b: int = off_b if off_b is not None else 0
 
-    dim_len = sh[ax]
-    lane_stride_elems = st[ax]
+    dim_len: int = sh[ax]
+    lane_stride_elems: int = st[ax]
     if ve > 1 and lane_stride_elems != 1:
         raise ValueError(
             f"vector_elems={ve} > 1 requires unit stride along warp_axis={ax}, got stride={lane_stride_elems}"
         )
 
     # Full vectors are one uniform instruction; scalar tails issue separately.
-    full_vec_lanes = min(ws, dim_len // ve)
-    tail_elems = dim_len - full_vec_lanes * ve if full_vec_lanes < ws else 0
+    full_vec_lanes: int = min(ws, dim_len // ve)
+    tail_elems: int = dim_len - full_vec_lanes * ve if full_vec_lanes < ws else 0
     if ve > 1 and full_vec_lanes > 0:
         # Model the full-width vectorized warp instruction strictly; report tail separately
         active_lanes = full_vec_lanes
@@ -428,10 +503,10 @@ def analyze_warp_coalescing(
         active_lanes, origin % sb, step, span_b, sb
     )
     ideal_sectors: int = (unique_bytes + sb - 1) // sb
-    requested_bytes = sectors_touched * sb
-    util_pct = 100.0 * float(unique_bytes) / float(max(1, requested_bytes))
-    amp_x = float(sectors_touched) / float(ideal_sectors)
-    reuse_x = float(logical_bytes) / float(max(1, unique_bytes))
+    requested_bytes: int = sectors_touched * sb
+    util_pct: float = 100.0 * float(unique_bytes) / float(max(1, requested_bytes))
+    amp_x: float = float(sectors_touched) / float(ideal_sectors)
+    reuse_x: float = float(logical_bytes) / float(max(1, unique_bytes))
 
     return {
         "warp_axis": ax,
@@ -451,8 +526,5 @@ def analyze_warp_coalescing(
         "has_overlapping_lane_writes_risk": bool(reuse_x > 1.0),
         "base_offset_known": offset_known,
         "evidence": "DERIVED",
-        "assumption": (
-            f"modeled sector footprint: {active_lanes}-lane warp mapped consecutively along axis {ax} "
-            f"({eff_ve} elem/lane), {sb}B sectors, base_offset={'unknown(assumed 0 mod sector)' if not offset_known else f'{eff_base_b}B'}"
-        ),
+        "assumption": _warp_assumption(active_lanes, ax, eff_ve, sb, off_b),
     }

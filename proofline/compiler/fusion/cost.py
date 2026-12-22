@@ -36,6 +36,7 @@ def aggregate_cost(
             by_id=problem.by_id,
             roles=problem.roles,
             eval_inv_ids=partition.eval_inv_ids,
+            spatial=partition.spatial,
             node_to_out_kidx=forward.node_to_out_kidx,
             cut_edges=boundary.cut_edges,
             device=problem.device,

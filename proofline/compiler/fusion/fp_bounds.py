@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline.compiler.fusion.contracts import KernelContract
 from proofline.compiler.fusion.roles import _REDUCE_NAMES, _RESAMPLE_UP_NAMES
@@ -11,6 +11,9 @@ from proofline.graph.autodiff_bounds import (
     OpNode,
 )
 from proofline.hardware.arch_specs import ARCHITECTURES, ArchCapability
+
+if TYPE_CHECKING:
+    from proofline._native.roundoff import Bound, SplitAttentionBounds
 
 
 def _extract_contract_reduction_len(knodes: list[OpNode]) -> int | None:
@@ -94,17 +97,143 @@ def _extract_contract_reduction_len(knodes: list[OpNode]) -> int | None:
     return None
 
 
+def _split_domain_issue(
+    tile: dict[str, Any], count: int, width: int, keys: int
+) -> str | None:
+    """Establish whether each row intersects every contiguous KV shard."""
+    if tile.get("has_attn_mask"):
+        return "arbitrary attn_mask may mask all keys in a split (empty-split LSE = -inf)"
+    last_start: int = (count - 1) * width
+    if last_start >= keys:
+        return "last KV split has no keys (empty-split LSE = -inf)"
+    queries: int = int(tile.get("n_q", 1))
+    aligned: bool = str(tile.get("causal_alignment", "top_left")).lower() == "bottom_right"
+    offset: int = keys - queries if aligned else 0
+    left: int
+    right: int
+    left, right = tile.get("window_size", (-1, -1))
+    # Both band endpoints increase with the query index. Only the first
+    # row vs. last shard and the last row vs. first shard can be limiting.
+    if tile.get("is_causal") and offset < last_start:
+        return "causal mask leaves one or more KV splits empty for query rows (empty-split LSE = -inf)"
+    if (right >= 0 and offset + right < last_start) or (
+        left >= 0 and offset + queries - 1 - left >= width
+    ):
+        return "sliding window leaves one or more KV splits empty (empty-split LSE = -inf)"
+    return None
+
+
+def _envelope(bound: Bound, issue: str | None = None) -> dict[str, Any]:
+    valid: bool = issue is None and bound.domain_valid
+    return {
+        "domain_valid": valid,
+        "domain_issue": issue or bound.domain_issue,
+        "lo": bound.lo if valid else None,
+        "hi": bound.hi if valid else None,
+        "atol": bound.atol if valid else None,
+        "rtol": bound.rtol if valid else None,
+        "max_total_error": bound.max_total_error if valid else None,
+    }
+
+
+def _attach_split_bounds(
+    main: KernelContract,
+    merge: KernelContract | None,
+    *,
+    dtype: str,
+    head_dim: int,
+    keys: int,
+    count: int,
+    input_bound: float,
+    approx_exp: bool,
+    score_scale: float | None,
+) -> None:
+    from proofline.evidence._fp_bounds import (
+        merge_attention_bounds,
+        split_attention_bounds,
+    )
+
+    tile: dict[str, Any] = main.tile_config
+    width: int = (keys + count - 1) // count
+    issue: str | None = _split_domain_issue(tile, count, width, keys)
+    partials: SplitAttentionBounds = split_attention_bounds(
+        reduction_len=width,
+        head_dim=head_dim,
+        input_bound=input_bound,
+        approx_exp=approx_exp,
+        score_scale=score_scale,
+    )
+    aggregate: Bound = partials.aggregate
+    valid: bool = issue is None and aggregate.domain_valid and not aggregate.may_overflow
+    signature: dict[str, Any] = {
+        "reduction_len": width,
+        "head_dim": head_dim,
+        "score_scale": partials.score_scale,
+        "approx_exp": approx_exp,
+    }
+    main.fp_error_bound = {
+        "status": "available" if valid else "unavailable",
+        "kind": "flash_decoding_split_kv",
+        "dtype": dtype,
+        "output_dtype": "fp32",
+        "accum_dtype": "fp32",
+        "full_n_kv": keys,
+        "split_kv": count,
+        "has_attn_mask": bool(tile.get("has_attn_mask")),
+        "is_causal": bool(tile.get("is_causal")),
+        "input_bound": input_bound,
+        "may_overflow": aggregate.may_overflow,
+        "permutation_invariant": False,
+        **signature,
+        **_envelope(aggregate, issue),
+        "max_total_error": partials.max_total_error if valid else None,
+        "outputs": {
+            name: {"dtype": "fp32", "reduction_len": width, **_envelope(output, issue)}
+            for name, output in (("O_part", partials.output), ("LSE", partials.lse))
+        },
+    }
+    if merge is None:
+        return
+    if not valid:
+        merge.fp_error_bound = {
+            "status": "unavailable",
+            "reason": f"FlashDecoding LSE merge requires finite partials: {issue or aggregate.domain_issue}",
+            "dtype": dtype,
+        }
+        return
+    # The merge reduces FP32 partials, not the original Q/K/V operands.
+    # Retain the producer signature so a wider replay can reconstruct both.
+    merged: Bound = merge_attention_bounds(
+        partials, dtype=dtype, split_kv=count, approx_exp=approx_exp
+    )
+    merge.fp_error_bound = {
+        "status": "available" if merged.domain_valid and not merged.may_overflow else "unavailable",
+        "kind": "lse_reduce",
+        "dtype": dtype,
+        "accum_dtype": "fp32",
+        "reduction_len": count,
+        "head_dim": None,
+        "score_scale": None,
+        "input_bound": input_bound,
+        "approx_exp": approx_exp,
+        "may_overflow": merged.may_overflow,
+        "permutation_invariant": True,
+        "partial": signature,
+        **_envelope(merged),
+    }
+
+
 def _attach_contract_fp_bound(
     kc: KernelContract,
     dtype: str,
     arch: str,
     *,
     knodes: list[OpNode] | None = None,
+    merge: KernelContract | None = None,
 ) -> None:
     """Attach TensorLean Section 4.4 inductive FP round-off bound summary using real contract dimensions & op semantics."""
     from proofline.evidence._fp_bounds import (
         _CANON_DTYPE,
-        _FP_FORMAT_PARAMS,
         infer_fp_error_bound,
     )
 
@@ -112,7 +241,6 @@ def _attach_contract_fp_bound(
     ops_low = [str(o).lower() for o in kc.op_names]
     tc = kc.tile_config or {}
     backend = str(kc.backend).lower()
-    title_low = str(kc.title).lower()
 
     def _unavailable(reason: str) -> None:
         kc.fp_error_bound = {
@@ -120,6 +248,8 @@ def _attach_contract_fp_bound(
             "reason": reason,
             "dtype": str(dtype),
         }
+        if merge is not None:
+            merge.fp_error_bound = dict(kc.fp_error_bound)
 
     dt_key = str(dtype).lower().strip()
     if dt_key not in _CANON_DTYPE:
@@ -152,142 +282,15 @@ def _attach_contract_fp_bound(
         approx_exp = capability.approximate_exp if capability is not None else False
 
         if split_kv > 1:
-            # FlashDecoding Split-KV kernel writes BOTH `O_part` (fp32) and `LSE` (fp32) over per-split length!
-            per_split_nkv = max(1, math.ceil(full_nkv / split_kv))
-            has_mask = bool(tc.get("has_attn_mask", False))
-            has_causal_empty = False
-            if bool(tc.get("is_causal", False)):
-                align_c = str(tc.get("causal_alignment", "top_left")).lower()
-                nq_c = int(tc.get("n_q", 1) or 1)
-                last_split_start = (split_kv - 1) * per_split_nkv
-                if align_c == "top_left":
-                    has_causal_empty = last_split_start > 0
-                else:
-                    has_causal_empty = last_split_start > max(0, full_nkv - nq_c)
-            has_empty_split = has_mask or has_causal_empty
-            o_part_bnd = infer_fp_error_bound(
-                "flash_attention",
-                dtype=safe_dt,
-                accum_dtype="fp32",
-                reduction_len=per_split_nkv,
-                head_dim=head_dim,
-                input_bound=input_bound,
-                approx_exp=approx_exp,
-                atomic_writers=1,
+            _attach_split_bounds(
+                kc, merge, dtype=safe_dt, head_dim=head_dim, keys=full_nkv,
+                count=split_kv, input_bound=input_bound, approx_exp=approx_exp,
                 score_scale=score_scale,
             )
-            eff_sc = abs(score_scale) if score_scale is not None else (1.0 / math.sqrt(float(head_dim)))
-            s_mag = float(head_dim) * input_bound * input_bound * eff_sc
-            u_f32 = float(_FP_FORMAT_PARAMS["fp32"]["u"])
-            score_trace = next((s for s in o_part_bnd.get("trace", []) if s.get("step") == "score_scale"), None)
-            if score_trace and score_trace.get("atol") is not None and score_trace.get("rtol") is not None:
-                ds_lse = float(score_trace["atol"]) + float(score_trace["rtol"]) * s_mag
-            else:
-                ds_lse = (float(head_dim) * u_f32) * s_mag
-            # Arbitrary `attn_mask` OR causal masking with empty splits can mask ALL keys in a split (LSE = -inf)! (#73 #5, #83 #9)
-            lse_domain_issue: str | None = None
-            if has_empty_split:
-                lse_lo = None
-                lse_hi = None
-                lse_atol = None
-                lse_rtol = None
-                lse_max_err = None
-                lse_valid = False
-                lse_domain_issue = (
-                    "arbitrary attn_mask may mask all keys in a split (empty-split LSE = -inf)"
-                    if has_mask
-                    else "causal mask leaves one or more KV splits empty for query rows (empty-split LSE = -inf)"
-                )
-            else:
-                # LogSumExp is 1-Lipschitz in L_inf wrt scores, plus FP32 exp/sum/log rounding
-                lse_lo = -s_mag
-                lse_hi = s_mag + math.log(float(per_split_nkv))
-                lse_atol = ds_lse + float(per_split_nkv + (4 if approx_exp else 2)) * u_f32
-                lse_rtol = 2.0 * u_f32
-                lse_max_err = lse_atol + lse_rtol * max(abs(lse_lo), abs(lse_hi))
-                lse_valid = bool(o_part_bnd["domain_valid"] and math.isfinite(lse_hi) and math.isfinite(lse_max_err) and lse_hi <= float(_FP_FORMAT_PARAMS["fp32"]["max_val"]))
-            o_lo = o_part_bnd["lo"] if not has_empty_split else None
-            o_hi = o_part_bnd["hi"] if not has_empty_split else None
-            o_valid = bool(o_part_bnd["domain_valid"] and not has_empty_split)
-            agg_lo = min(o_lo, lse_lo) if (o_valid and o_lo is not None and lse_valid and lse_lo is not None) else None
-            agg_hi = max(o_hi, lse_hi) if (o_valid and o_hi is not None and lse_valid and lse_hi is not None) else None
-            agg_atol = max(float(o_part_bnd["atol"]), lse_atol) if (o_valid and o_part_bnd["atol"] is not None and lse_valid and lse_atol is not None) else None
-            agg_rtol = max(float(o_part_bnd["rtol"]), lse_rtol) if (o_valid and o_part_bnd["rtol"] is not None and lse_valid and lse_rtol is not None) else None
-            agg_max_err = max(float(o_part_bnd["max_total_error"]), lse_max_err) if (o_valid and o_part_bnd["max_total_error"] is not None and lse_valid and lse_max_err is not None) else None
-            kc.fp_error_bound = {
-                "status": "available" if (o_valid and lse_valid) else "unavailable",
-                "kind": "flash_decoding_split_kv",
-                "dtype": safe_dt,
-                "output_dtype": "fp32",
-                "accum_dtype": "fp32",
-                "reduction_len": per_split_nkv,
-                "full_n_kv": full_nkv,
-                "split_kv": split_kv,
-                "head_dim": head_dim,
-                "score_scale": eff_sc,
-                "has_attn_mask": has_mask,
-                "is_causal": bool(tc.get("is_causal", False)),
-                "input_bound": input_bound,
-                "approx_exp": approx_exp,
-                "domain_valid": bool(o_valid and lse_valid),
-                "may_overflow": bool(o_part_bnd["may_overflow"] or (not has_empty_split and not lse_valid)),
-                "domain_issue": lse_domain_issue or o_part_bnd.get("domain_issue"),
-                "lo": agg_lo,
-                "hi": agg_hi,
-                "atol": agg_atol,
-                "rtol": agg_rtol,
-                "max_total_error": agg_max_err,
-                "permutation_invariant": False,
-                "outputs": {
-                    "O_part": {
-                        "dtype": "fp32",
-                        "reduction_len": per_split_nkv,
-                        "lo": o_lo,
-                        "hi": o_hi,
-                        "atol": o_part_bnd["atol"] if o_valid else None,
-                        "rtol": o_part_bnd["rtol"] if o_valid else None,
-                        "max_total_error": o_part_bnd["max_total_error"] if o_valid else None,
-                        "domain_valid": o_valid,
-                        "domain_issue": lse_domain_issue if has_empty_split else o_part_bnd.get("domain_issue"),
-                    },
-                    "LSE": {
-                        "dtype": "fp32",
-                        "reduction_len": per_split_nkv,
-                        "lo": lse_lo if lse_valid else None,
-                        "hi": lse_hi if lse_valid else None,
-                        "atol": lse_atol if lse_valid else None,
-                        "rtol": lse_rtol if lse_valid else None,
-                        "max_total_error": lse_max_err if lse_valid else None,
-                        "domain_valid": lse_valid,
-                        "domain_issue": lse_domain_issue,
-                    },
-                },
-            }
             return
 
         kind = "flash_attention"
         red_len = full_nkv
-    elif "lse reduce" in title_low or "flash_decoding_lse_reduce" in ops_low:
-        # FlashDecoding split-KV LSE merge outputs weighted O in [-input_bound, input_bound], NOT a [0, 1] probability!
-        raw_skv = tc.get("split_kv")
-        if not isinstance(raw_skv, int) or raw_skv <= 0:
-            _unavailable("lse_reduce contract lacks positive split_kv count")
-            return
-        if bool(tc.get("has_attn_mask", False)):
-            _unavailable("FlashDecoding LSE merge receives split-KV LSE inputs that may be -inf under arbitrary attn_mask")
-            return
-        if bool(tc.get("is_causal", False)) and raw_skv > 1:
-            nkv_r = int(tc.get("n_kv", raw_skv) or raw_skv)
-            per_sp_r = max(1, math.ceil(nkv_r / raw_skv))
-            align_r = str(tc.get("causal_alignment", "top_left")).lower()
-            nq_r = int(tc.get("n_q", 1) or 1)
-            last_sp_r = (raw_skv - 1) * per_sp_r
-            causal_empty_r = (last_sp_r > 0) if align_r == "top_left" else (last_sp_r > max(0, nkv_r - nq_r))
-            if causal_empty_r:
-                _unavailable("FlashDecoding LSE merge receives split-KV LSE inputs that are -inf on causally empty splits")
-                return
-        kind = "lse_reduce"
-        red_len = int(raw_skv)
     elif backend == "triton_global_fft":
         _unavailable("FFT round-off is not modeled by scalar reduction templates")
         return

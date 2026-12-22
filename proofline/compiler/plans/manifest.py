@@ -3,22 +3,150 @@
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any
 
+from proofline._native import op_coverage
+from proofline._native import step_bounds as native
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
 from proofline.compiler.plans.constraints import (
+    _BACKWARD_TIMINGS,
     _EVAL_IMPLIED_BP_PHASES,
     _FWD_BP_PHASES,
     _TRAIN_BP_PHASES,
     _TRAIN_IMPLIED_BP_PHASES,
     _is_bounds_consistent,
     _is_valid_training_step_summary,
-    _kernel_has_raw_lat,
     _raw_disp_pair_consistent,
     _raw_first,
     _strict_opt_bool,
-    _validate_kernel_lat_entry,
 )
+
+
+def _phase_totals(record: dict[str, Any], step: bool) -> native.PhaseTotals:
+    time: str = "t_step_{}_us" if step else "T_{}_est_us"
+    traffic: str = "total_hbm_{}_mb" if step else "HBM_{}_MB"
+
+    def read(key: str) -> float | None:
+        return _opt_finite_nonneg(_raw_first(record, key + "_raw", key))
+
+    fused: str = time.format("fused")
+    return native.PhaseTotals(
+        native.Duration(read(fused), record.get(fused + "_raw") is not None),
+        read(time.format("unfused")),
+        read(traffic.format("fused")),
+        read(traffic.format("unfused")),
+    )
+
+
+def _check_step(
+    bp: dict[str, Any],
+    ts: dict[str, Any],
+    has_work: bool,
+    backward_count: int,
+    latencies: list[float],
+    raw_latencies: list[float],
+    errors: list[str],
+) -> None:
+    explicit_zero: bool = not isinstance(ts.get("n_bwd_kernels"), bool) and ts.get("n_bwd_kernels") == 0
+    durations: list[native.Duration] = []
+    for display in _BACKWARD_TIMINGS:
+        raw: str = display + "_raw"
+        for key in (raw, display):
+            if ts.get(key) is not None and _opt_finite_nonneg(ts[key]) is None:
+                errors.append(f"invalid_bwd_time_field({key})")
+        if raw in ts and ts[raw] is None and ts.get(display) is not None:
+            errors.append(f"null_raw_with_display_bwd_time({raw})")
+        if not _raw_disp_pair_consistent(ts, raw, display):
+            errors.append(f"raw_display_bwd_time_mismatch({raw})")
+        duration: float | None = _opt_finite_nonneg(_raw_first(ts, raw, display))
+        durations.append(native.Duration(duration, ts.get(raw) is not None))
+        if (raw in ts and _opt_finite_nonneg(ts[raw]) != 0) or (
+            ts.get(display) is not None and _opt_finite_nonneg(ts[display]) != 0
+        ):
+            explicit_zero = False
+    overlapped, serial, dx, dw = durations
+    total: float | None
+    try:
+        total = math.fsum(latencies)
+    except OverflowError:
+        total = None
+    schedule: native.BackwardSchedule = native.BackwardSchedule(
+        overlapped,
+        serial,
+        dx,
+        dw,
+        backward_count,
+        len(latencies) - len(raw_latencies),
+        max(latencies, default=None),
+        max(raw_latencies, default=None),
+        total,
+        explicit_zero and overlapped.us == 0,
+    )
+    facts: native.StepBounds = native.StepBounds(
+        has_work,
+        _phase_totals(bp, False),
+        _phase_totals(ts, True),
+        schedule,
+        bp.get("T_unfused_est_us_raw") is not None or bp.get("T_unfused_est_us") is not None,
+        bp.get("HBM_unfused_MB_raw") is not None or bp.get("HBM_unfused_MB") is not None,
+    )
+    for violation in native.verify_step_bounds(facts):
+        code: str = violation.code
+        if violation.actual is not None:
+            operator: str = "+" if code == "training_step_required_seq_sum_overflow" else "<"
+            code = f"{code}({violation.actual}{operator}{violation.required})"
+        errors.append(code)
+
+
+def _coverage(
+    cached: Any,
+    kernels: list[Any],
+    declared: int | None,
+    required: set[int] | None,
+    universe: set[int] | None,
+    allow_hoist: bool,
+    has_work: bool,
+    errors: list[str],
+) -> tuple[op_coverage.OperationCoverage, dict[int, str], list[int]]:
+    if cached is not None and not isinstance(cached, list):
+        errors.append("invalid_nonlist_eval_cached_subgraphs")
+    groups: list[Any] = cached if isinstance(cached, list) else []
+    # The report count is a cardinality rather than an allocation request.
+    # An unrepresentable count necessarily mismatches this in-memory manifest.
+    coverage, original = op_coverage.read_coverage(
+        has_work,
+        allow_hoist,
+        min(declared, sys.maxsize) if declared is not None else None,
+        required,
+        universe,
+        groups,
+        kernels,
+    )
+    if coverage.cache_forbidden:
+        errors.append("eval_cached_subgraphs_forbidden_outside_eval_forward_mode")
+
+    def diagnostic(failure: op_coverage.GroupFailure, *, cache: bool) -> str:
+        index: int = failure.group
+        prefix: str = "eval_cached" if cache else "fwd_kernel"
+        if failure.reason == op_coverage.CoverageError.EMPTY:
+            if not cache:
+                return f"missing_or_empty_fwd_kernel_op_ids[{index}]"
+            if not isinstance(groups[index], dict) or not groups[index]:
+                return f"invalid_eval_cached_subgraph[{index}]"
+            return f"empty_eval_cached_op_ids[{index}]"
+        if failure.operation is None:
+            return f"invalid_{prefix}_op_id[{index}]"
+        op: int = original[failure.operation]
+        if failure.reason == op_coverage.CoverageError.OUTSIDE_GRAPH:
+            return f"{prefix}_op_id_not_in_dag({op})"
+        return f"duplicate_{prefix}_op_id({op})"
+
+    errors.extend(diagnostic(failure, cache=True) for failure in coverage.cached_errors)
+    forward_errors: dict[int, str] = {
+        failure.group: diagnostic(failure, cache=False) for failure in coverage.forward_errors
+    }
+    return coverage, forward_errors, original
 
 
 def _validate_blueprint_completeness(
@@ -103,9 +231,9 @@ def _validate_blueprint_completeness(
             expected_phases = _TRAIN_BP_PHASES if include_backward else _FWD_BP_PHASES
             if rp_low not in expected_phases:
                 errors.append(f"blueprint_phase_contradicts_scope({raw_phase_chk!r})")
-            elif rp_low in _EVAL_IMPLIED_BP_PHASES and not bool(eval_mode):
-                errors.append(f"blueprint_phase_eval_mismatch({raw_phase_chk!r})")
-            elif rp_low in _TRAIN_IMPLIED_BP_PHASES and bool(eval_mode):
+            elif (rp_low in _EVAL_IMPLIED_BP_PHASES and not bool(eval_mode)) or (
+                rp_low in _TRAIN_IMPLIED_BP_PHASES and bool(eval_mode)
+            ):
                 errors.append(f"blueprint_phase_eval_mismatch({raw_phase_chk!r})")
     if "eval_mode" in bp_raw and bp_raw.get("eval_mode") is not None:
         if not isinstance(bp_raw.get("eval_mode"), bool):
@@ -115,124 +243,33 @@ def _validate_blueprint_completeness(
                 f"blueprint_eval_mode_contradicts_scope({bp_raw.get('eval_mode')!r}!=expected_{bool(eval_mode)})"
             )
 
-    # Extract validated eval-cached op IDs (strictly forbidden in non-eval or training mode)
-    covered_cache_ids: set[int] = set()
-    eval_cache_valid = True
-    raw_cached = bp_raw.get("eval_cached_subgraphs")
-    if raw_cached is not None and not isinstance(raw_cached, list):
-        eval_cache_valid = False
-        errors.append("invalid_nonlist_eval_cached_subgraphs")
-    elif isinstance(raw_cached, list) and len(raw_cached) > 0:
-        if not eval_mode or include_backward:
-            eval_cache_valid = False
-            errors.append("eval_cached_subgraphs_forbidden_outside_eval_forward_mode")
-        else:
-            for sg_idx, sg in enumerate(raw_cached):
-                if not isinstance(sg, dict) or len(sg) == 0:
-                    eval_cache_valid = False
-                    errors.append(f"invalid_eval_cached_subgraph[{sg_idx}]")
-                    continue
-                nids = sg.get("op_ids") if isinstance(sg.get("op_ids"), list) else sg.get("node_ids")
-                if not isinstance(nids, list) or len(nids) == 0:
-                    eval_cache_valid = False
-                    errors.append(f"empty_eval_cached_op_ids[{sg_idx}]")
-                    continue
-                for nid in nids:
-                    if isinstance(nid, bool) or not isinstance(nid, int) or nid < 0:
-                        eval_cache_valid = False
-                        errors.append(f"invalid_eval_cached_op_id[{sg_idx}]")
-                        break
-                    if all_dag_op_ids is not None and nid not in all_dag_op_ids:
-                        eval_cache_valid = False
-                        errors.append(f"eval_cached_op_id_not_in_dag({nid})")
-                        break
-                    if nid in covered_cache_ids:
-                        eval_cache_valid = False
-                        errors.append(f"duplicate_eval_cached_op_id({nid})")
-                        break
-                    covered_cache_ids.add(nid)
+    coverage, forward_errors, original = _coverage(
+        bp_raw.get("eval_cached_subgraphs"),
+        fwd_ks,
+        decl_n_ops,
+        required_dag_op_ids,
+        all_dag_op_ids,
+        eval_mode and not include_backward,
+        raw_dag_has_work,
+        errors,
+    )
+    seen_kernels: set[str] = set()
+    forward: op_coverage.KernelLedger = op_coverage.read_ledger(fwd_ks, "fwd", seen_kernels, forward_errors)
+    errors.extend(forward.errors)
+    n_infeasible: int = forward.infeasible
 
-    seen_fwd_kids: set[str] = set()
-    covered_fwd_ids: set[int] = set()
-    fwd_kernel_lats: list[float] = []
-    n_infeasible = 0
-    for idx_k, kc in enumerate(fwd_ks):
-        if not isinstance(kc, dict) or len(kc) == 0:
-            errors.append(f"corrupt_or_empty_fwd_kernel_entry[{idx_k}]")
-            continue
-        kid = kc.get("kernel_id")
-        if not isinstance(kid, str) or not kid.strip():
-            errors.append(f"missing_fwd_kernel_id[{idx_k}]")
-        else:
-            kid_s = kid.strip()
-            if kid_s in seen_fwd_kids:
-                errors.append(f"duplicate_fwd_kernel_id({kid_s})")
-            seen_fwd_kids.add(kid_s)
-        if "infeasible" not in kc or not isinstance(kc["infeasible"], bool):
-            errors.append(f"missing_or_nonbool_fwd_infeasible_flag[{idx_k}]")
-        elif kc["infeasible"]:
-            n_infeasible += 1
-        k_lat = _validate_kernel_lat_entry(kc, idx_k, "fwd", errors)
-        if k_lat is not None:
-            fwd_kernel_lats.append(k_lat)
-        # Require explicit non-empty disjoint op_ids binding on every forward kernel!
-        k_op_ids = kc.get("op_ids")
-        if not isinstance(k_op_ids, list) or len(k_op_ids) == 0:
-            errors.append(f"missing_or_empty_fwd_kernel_op_ids[{idx_k}]")
-        else:
-            seen_local_oids: set[int] = set()
-            for oid in k_op_ids:
-                if isinstance(oid, bool) or not isinstance(oid, int) or oid < 0:
-                    errors.append(f"invalid_fwd_kernel_op_id[{idx_k}]")
-                    break
-                if all_dag_op_ids is not None and oid not in all_dag_op_ids:
-                    errors.append(f"fwd_kernel_op_id_not_in_dag({oid})")
-                    break
-                if oid in seen_local_oids or oid in covered_fwd_ids:
-                    errors.append(f"duplicate_fwd_kernel_op_id({oid})")
-                    break
-                seen_local_oids.add(oid)
-                covered_fwd_ids.add(oid)
-
-    if eval_cache_valid and covered_cache_ids:
-        overlap_ids = sorted(covered_fwd_ids & covered_cache_ids)
-        if overlap_ids:
-            errors.append(f"fwd_kernel_and_eval_cache_overlap({overlap_ids[:8]})")
-
-    all_covered_ids = covered_fwd_ids | (covered_cache_ids if eval_cache_valid else set())
-    if raw_dag_has_work:
-        if len(fwd_ks) == 0:
-            # Empty forward kernels ONLY allowed when eval hoist covers ALL required DAG ops by exact identity!
-            if required_dag_op_ids is not None:
-                hoist_ok = bool(
-                    eval_mode
-                    and not include_backward
-                    and eval_cache_valid
-                    and len(covered_cache_ids) > 0
-                    and required_dag_op_ids.issubset(covered_cache_ids)
-                )
-            else:
-                hoist_ok = bool(
-                    eval_mode
-                    and not include_backward
-                    and eval_cache_valid
-                    and decl_n_ops is not None
-                    and decl_n_ops > 0
-                    and len(covered_cache_ids) == decl_n_ops
-                )
-            if not hoist_ok:
-                errors.append("empty_fwd_kernels_for_nonempty_dag")
-        else:
-            if required_dag_op_ids is not None:
-                missing_ops = sorted(required_dag_op_ids - all_covered_ids)
-                if missing_ops:
-                    errors.append(f"uncovered_dag_op_ids({missing_ops[:8]})")
-            elif decl_n_ops is None:
-                # Without an external DAG, whole-plan completeness requires an explicit valid n_ops_unfused
-                errors.append("missing_declared_n_ops_unfused_without_dag")
-    # Unify declared `n_ops_unfused` vs actual covered op count across ALL paths (non-empty, full-cache, AND zero-work)
-    if decl_n_ops is not None and len(all_covered_ids) != decl_n_ops:
-        errors.append(f"op_coverage_count_mismatch(covered={len(all_covered_ids)}, declared={decl_n_ops})")
+    if coverage.overlap:
+        overlap_ids: list[int] = sorted(original[i] for i in coverage.overlap)
+        errors.append(f"fwd_kernel_and_eval_cache_overlap({overlap_ids[:8]})")
+    if coverage.missing_forward:
+        errors.append("empty_fwd_kernels_for_nonempty_dag")
+    elif coverage.missing:
+        missing_ops: list[int] = sorted(original[i] for i in coverage.missing)
+        errors.append(f"uncovered_dag_op_ids({missing_ops[:8]})")
+    if coverage.missing_declaration:
+        errors.append("missing_declared_n_ops_unfused_without_dag")
+    if coverage.size_mismatch:
+        errors.append(f"op_coverage_count_mismatch(covered={coverage.covered}, declared={decl_n_ops})")
 
     # Reject any explicitly supplied invalid forward cost field AND enforce required fused forward costs when work exists
     for _fc_k in (
@@ -276,41 +313,21 @@ def _validate_blueprint_completeness(
             errors.append(f"null_raw_with_display_{_base_lbl}")
 
     bwd_ks: list[Any] = []
-    seen_bwd_kids: set[str] = set()
-    bwd_kernel_lats: list[float] = []
     if include_backward:
-        raw_bwd = bp_raw.get("backward_kernels")
+        raw_bwd: Any = bp_raw.get("backward_kernels")
         if not isinstance(raw_bwd, list):
             errors.append("missing_or_nonlist_backward_kernels")
         else:
             bwd_ks = raw_bwd
-            for idx_b, bk in enumerate(bwd_ks):
-                if not isinstance(bk, dict) or len(bk) == 0:
-                    errors.append(f"corrupt_or_empty_bwd_kernel_entry[{idx_b}]")
-                    continue
-                bkid = bk.get("kernel_id")
-                if not isinstance(bkid, str) or not bkid.strip():
-                    errors.append(f"missing_bwd_kernel_id[{idx_b}]")
-                else:
-                    bkid_s = bkid.strip()
-                    if bkid_s in seen_bwd_kids or bkid_s in seen_fwd_kids:
-                        errors.append(f"duplicate_bwd_kernel_id({bkid_s})")
-                    seen_bwd_kids.add(bkid_s)
-                if "infeasible" not in bk or not isinstance(bk["infeasible"], bool):
-                    errors.append(f"missing_or_nonbool_bwd_infeasible_flag[{idx_b}]")
-                elif bk["infeasible"]:
-                    n_infeasible += 1
-                bk_lat = _validate_kernel_lat_entry(bk, idx_b, "bwd", errors)
-                if bk_lat is not None:
-                    bwd_kernel_lats.append(bk_lat)
+        backward: op_coverage.KernelLedger = op_coverage.read_ledger(bwd_ks, "bwd", seen_kernels, {})
+        errors.extend(backward.errors)
+        n_infeasible += backward.infeasible
+    fwd_time: float | None = _opt_finite_nonneg(_raw_first(bp_raw, "T_fused_est_us_raw", "T_fused_est_us"))
+    peak: float | None = max(forward.timings, default=None)
+    if fwd_time is not None and peak is not None and not _is_bounds_consistent(fwd_time, peak, has_work=peak > 0):
+        errors.append(f"fwd_total_below_single_kernel({fwd_time}<{peak})")
 
-        # Forward phase total must contain every declared forward kernel latency!
-        fw_f_chk = _opt_finite_nonneg(_raw_first(bp_raw, "T_fused_est_us_raw", "T_fused_est_us"))
-        if fw_f_chk is not None and fwd_kernel_lats:
-            max_fkl = max(fwd_kernel_lats)
-            if not _is_bounds_consistent(fw_f_chk, max_fkl, has_work=(max_fkl > 0.0)):
-                errors.append(f"fwd_total_below_single_kernel({fw_f_chk}<{max_fkl})")
-
+    if include_backward:
         ts_raw = bp_raw.get("training_step_summary")
         if ts_raw is None:
             if raw_dag_has_work or len(bwd_ks) > 0:
@@ -328,262 +345,18 @@ def _validate_blueprint_completeness(
                 nb_ts = ts_raw["n_bwd_kernels"]
                 if isinstance(nb_ts, bool) or not isinstance(nb_ts, int) or nb_ts != len(bwd_ks):
                     errors.append("training_summary_n_bwd_mismatch")
-            # Validate ALL supplied backward timing fields UNCONDITIONALLY even when bwd_ks is non-empty!
-            bwd_t_vals: list[float] = []
-            for bk_r, bk_d in (
-                ("t_bwd_fused_overlapped_us_raw", "t_bwd_fused_overlapped_us"),
-                ("t_bwd_fused_serial_us_raw", "t_bwd_fused_serial_us"),
-                ("t_bwd_dx_critical_us_raw", "t_bwd_dx_critical_us"),
-                ("t_bwd_dw_parallel_us_raw", "t_bwd_dw_parallel_us"),
-            ):
-                if bk_r in ts_raw and ts_raw[bk_r] is not None and _opt_finite_nonneg(ts_raw[bk_r]) is None:
-                    errors.append(f"invalid_bwd_time_field({bk_r})")
-                if bk_d in ts_raw and ts_raw[bk_d] is not None and _opt_finite_nonneg(ts_raw[bk_d]) is None:
-                    errors.append(f"invalid_bwd_time_field({bk_d})")
-                if (bk_r in ts_raw and ts_raw[bk_r] is None) and (bk_d in ts_raw and ts_raw[bk_d] is not None):
-                    errors.append(f"null_raw_with_display_bwd_time({bk_r})")
-                if not _raw_disp_pair_consistent(ts_raw, bk_r, bk_d):
-                    errors.append(f"raw_display_bwd_time_mismatch({bk_r})")
-                bv_any = _opt_finite_nonneg(_raw_first(ts_raw, bk_r, bk_d))
-                if bv_any is not None:
-                    bwd_t_vals.append(bv_any)
-            if raw_dag_has_work and len(bwd_ks) > 0 and bwd_t_vals and not any(v > 0.0 for v in bwd_t_vals):
-                errors.append("all_zero_bwd_times_with_nonempty_bwd_kernels")
-            bwd_ov_req_v = _opt_finite_nonneg(
-                _raw_first(ts_raw, "t_bwd_fused_overlapped_us_raw", "t_bwd_fused_overlapped_us")
+            _check_step(
+                bp_raw,
+                ts_raw,
+                raw_dag_has_work,
+                len(bwd_ks),
+                backward.timings,
+                backward.raw,
+                errors,
             )
-            if raw_dag_has_work and len(bwd_ks) > 0 and (bwd_ov_req_v is None or bwd_ov_req_v <= 0.0):
-                errors.append("zero_or_missing_bwd_overlapped_with_nonempty_bwd_kernels")
-            if (not raw_dag_has_work) and any(v > 0.0 for v in bwd_t_vals):
-                errors.append("nonzero_bwd_times_on_zero_work_blueprint")
-            # Stage containment: training step time >= max(fwd, bwd) AND >= fwd + max(overlapped, dx_critical, max_bwd_kernel)!
-            ts_f_v = _opt_finite_nonneg(_raw_first(ts_raw, "t_step_fused_us_raw", "t_step_fused_us"))
-            fw_f_v = fw_f_chk
-            if fw_f_v is None:
-                errors.append("missing_or_invalid_fwd_fused_time_for_training")
-            elif ts_f_v is not None and not _is_bounds_consistent(ts_f_v, fw_f_v, has_work=(fw_f_v > 0.0)):
-                errors.append(f"training_step_fused_below_fwd_fused({ts_f_v}<{fw_f_v})")
-            if bwd_kernel_lats:
-                max_bkl = max(bwd_kernel_lats)
-                try:
-                    sum_bkl: float | None = math.fsum(bwd_kernel_lats)
-                except OverflowError:
-                    sum_bkl = None
-                    errors.append("bwd_kernels_sum_overflow")
-                if sum_bkl is not None and not math.isfinite(sum_bkl):
-                    sum_bkl = None
-                    errors.append("bwd_kernels_sum_nonfinite")
-                if bwd_ov_req_v is not None and not _is_bounds_consistent(
-                    bwd_ov_req_v, max_bkl, has_work=(max_bkl > 0.0)
-                ):
-                    errors.append(f"bwd_overlapped_below_single_bwd_kernel({bwd_ov_req_v}<{max_bkl})")
-                bwd_ser_req_v = _opt_finite_nonneg(
-                    _raw_first(ts_raw, "t_bwd_fused_serial_us_raw", "t_bwd_fused_serial_us")
-                )
-                if bwd_ser_req_v is not None and sum_bkl is not None:
-                    bser_raw_ok = bool(
-                        ("t_bwd_fused_serial_us_raw" in ts_raw and ts_raw["t_bwd_fused_serial_us_raw"] is not None)
-                        and all(
-                            _kernel_has_raw_lat(bk)
-                            for bk in bwd_ks
-                            if isinstance(bk, dict) and _validate_kernel_lat_entry(bk, 0, "bwd_s_chk", []) is not None
-                        )
-                    )
-                    if bser_raw_ok:
-                        if not _is_bounds_consistent(bwd_ser_req_v, sum_bkl, has_work=(sum_bkl > 0.0)):
-                            errors.append(f"bwd_serial_below_bwd_kernels_sum({bwd_ser_req_v}<{sum_bkl})")
-                    else:
-                        n_disp_ser = sum(
-                            1
-                            for bk in bwd_ks
-                            if isinstance(bk, dict)
-                            and _validate_kernel_lat_entry(bk, 0, "bwd_s_chk2", []) is not None
-                            and not _kernel_has_raw_lat(bk)
-                        ) + (
-                            0
-                            if (
-                                "t_bwd_fused_serial_us_raw" in ts_raw
-                                and ts_raw["t_bwd_fused_serial_us_raw"] is not None
-                            )
-                            else 1
-                        )
-                        disp_ser_tol = (
-                            min(max(1e-3, 0.02 * sum_bkl), max(1e-3, 0.0051 * max(1, n_disp_ser)))
-                            if sum_bkl > 0.0
-                            else 0.0
-                        )
-                        if (sum_bkl > 0.0 and bwd_ser_req_v <= 0.0) or ((bwd_ser_req_v + disp_ser_tol) < sum_bkl):
-                            errors.append(f"bwd_serial_below_bwd_kernels_sum({bwd_ser_req_v}<{sum_bkl})")
-                if ts_f_v is not None and not _is_bounds_consistent(ts_f_v, max_bkl, has_work=(max_bkl > 0.0)):
-                    errors.append(f"training_step_fused_below_single_bwd_kernel({ts_f_v}<{max_bkl})")
-            bwd_ser_req_v = _opt_finite_nonneg(_raw_first(ts_raw, "t_bwd_fused_serial_us_raw", "t_bwd_fused_serial_us"))
-            bwd_dx_req_v = _opt_finite_nonneg(_raw_first(ts_raw, "t_bwd_dx_critical_us_raw", "t_bwd_dx_critical_us"))
-            bwd_dw_req_v = _opt_finite_nonneg(_raw_first(ts_raw, "t_bwd_dw_parallel_us_raw", "t_bwd_dw_parallel_us"))
-            if (
-                bwd_ov_req_v is not None
-                and bwd_dx_req_v is not None
-                and not _is_bounds_consistent(bwd_ov_req_v, bwd_dx_req_v, has_work=(bwd_dx_req_v > 0.0))
-            ):
-                errors.append(f"bwd_overlapped_below_dx_critical({bwd_ov_req_v}<{bwd_dx_req_v})")
-            if (
-                bwd_ser_req_v is not None
-                and bwd_ov_req_v is not None
-                and not _is_bounds_consistent(bwd_ser_req_v, bwd_ov_req_v, has_work=(bwd_ov_req_v > 0.0))
-            ):
-                errors.append(f"bwd_serial_below_bwd_overlapped({bwd_ser_req_v}<{bwd_ov_req_v})")
-            if (
-                bwd_ser_req_v is not None
-                and bwd_dx_req_v is not None
-                and not _is_bounds_consistent(bwd_ser_req_v, bwd_dx_req_v, has_work=(bwd_dx_req_v > 0.0))
-            ):
-                errors.append(f"bwd_serial_below_dx_critical({bwd_ser_req_v}<{bwd_dx_req_v})")
-            if (
-                bwd_ser_req_v is not None
-                and bwd_dw_req_v is not None
-                and not _is_bounds_consistent(bwd_ser_req_v, bwd_dw_req_v, has_work=(bwd_dw_req_v > 0.0))
-            ):
-                errors.append(f"bwd_serial_below_dw_parallel({bwd_ser_req_v}<{bwd_dw_req_v})")
-            fw_is_raw = "T_fused_est_us_raw" in bp_raw and bp_raw["T_fused_est_us_raw"] is not None
-            step_is_raw = "t_step_fused_us_raw" in ts_raw and ts_raw["t_step_fused_us_raw"] is not None
-            bwd_seq_checks: list[tuple[float | None, bool, str]] = []
-            for bwd_lb_rk, bwd_lb_dk, bwd_lb_nm in (
-                ("t_bwd_fused_overlapped_us_raw", "t_bwd_fused_overlapped_us", "bwd_overlapped"),
-                ("t_bwd_dx_critical_us_raw", "t_bwd_dx_critical_us", "bwd_dx_critical"),
-            ):
-                bwd_lb_v = _opt_finite_nonneg(_raw_first(ts_raw, bwd_lb_rk, bwd_lb_dk))
-                b_raw_flag = bool(bwd_lb_rk in ts_raw and ts_raw[bwd_lb_rk] is not None)
-                bwd_seq_checks.append((bwd_lb_v, b_raw_flag, bwd_lb_nm))
-            raw_bwd_lats = [
-                v
-                for v in (
-                    _validate_kernel_lat_entry(bk, 0, "bwd_chk", [])
-                    for bk in bwd_ks
-                    if isinstance(bk, dict) and _kernel_has_raw_lat(bk)
-                )
-                if v is not None
-            ]
-            if raw_bwd_lats:
-                bwd_seq_checks.append((max(raw_bwd_lats), True, "max_bwd_kernel_raw"))
-            if bwd_kernel_lats:
-                max_bkl = max(bwd_kernel_lats)
-                if (not raw_bwd_lats) or max_bkl > max(raw_bwd_lats):
-                    bwd_seq_checks.append((max_bkl, False, "max_bwd_kernel"))
-            for bwd_lb_v, bwd_lb_is_raw, bwd_lb_nm in bwd_seq_checks:
-                if bwd_lb_v is not None and ts_f_v is not None:
-                    if not _is_bounds_consistent(ts_f_v, bwd_lb_v, has_work=(bwd_lb_v > 0.0)):
-                        errors.append(f"training_step_fused_below_{bwd_lb_nm}({ts_f_v}<{bwd_lb_v})")
-                    elif fw_f_v is not None and (fw_f_v > 0.0 or bwd_lb_v > 0.0):
-                        req_seq_sum = fw_f_v + bwd_lb_v
-                        if not math.isfinite(req_seq_sum):
-                            errors.append(f"training_step_required_seq_sum_overflow({fw_f_v}+{bwd_lb_v})")
-                            continue
-                        b_all_raw = fw_is_raw and step_is_raw and bwd_lb_is_raw
-                        if b_all_raw:
-                            seq_tol = (
-                                min(1e-9 * max(1.0, req_seq_sum), 0.25 * min(fw_f_v, bwd_lb_v))
-                                if (fw_f_v > 0.0 and bwd_lb_v > 0.0)
-                                else (1e-9 * max(1.0, req_seq_sum))
-                            )
-                        else:
-                            disp_sum = (
-                                (0.0 if fw_is_raw else fw_f_v)
-                                + (0.0 if bwd_lb_is_raw else bwd_lb_v)
-                                + (0.0 if step_is_raw else ts_f_v)
-                            )
-                            seq_tol = min(1e-3, 1e-3 * disp_sum)
-                            if (
-                                (not step_is_raw or (not fw_is_raw and not bwd_lb_is_raw))
-                                and fw_f_v > 0.0
-                                and bwd_lb_v > 0.0
-                                and ts_f_v > fw_f_v
-                                and ts_f_v > bwd_lb_v
-                            ):
-                                seq_tol = max(seq_tol, 0.0101 if disp_sum >= 0.2 else (0.05 * disp_sum))
-                            if (not fw_is_raw) and fw_f_v > 0.0:
-                                seq_tol = min(seq_tol, 0.25 * fw_f_v)
-                            if (not bwd_lb_is_raw) and bwd_lb_v > 0.0:
-                                seq_tol = min(seq_tol, 0.25 * bwd_lb_v)
-                        both_raw_fw_step = fw_is_raw and step_is_raw
-                        both_raw_bwd_step = bwd_lb_is_raw and step_is_raw
-                        if (
-                            (ts_f_v < (req_seq_sum - seq_tol))
-                            or (both_raw_fw_step and fw_f_v > 0.0 and bwd_lb_v > 0.0 and ts_f_v <= fw_f_v)
-                            or (both_raw_bwd_step and fw_f_v > 0.0 and bwd_lb_v > 0.0 and ts_f_v <= bwd_lb_v)
-                        ):
-                            errors.append(f"training_step_fused_below_fwd_plus_{bwd_lb_nm}({ts_f_v}<{req_seq_sum})")
-            ts_u_v = _opt_finite_nonneg(_raw_first(ts_raw, "t_step_unfused_us_raw", "t_step_unfused_us"))
-            has_fw_u_decl = ("T_unfused_est_us_raw" in bp_raw and bp_raw["T_unfused_est_us_raw"] is not None) or (
-                "T_unfused_est_us" in bp_raw and bp_raw["T_unfused_est_us"] is not None
-            )
-            fw_u_v = _opt_finite_nonneg(_raw_first(bp_raw, "T_unfused_est_us_raw", "T_unfused_est_us"))
-            if has_fw_u_decl and fw_u_v is None:
-                errors.append("invalid_or_null_raw_fwd_unfused_time_for_training")
-            elif (
-                ts_u_v is not None
-                and fw_u_v is not None
-                and not _is_bounds_consistent(ts_u_v, fw_u_v, has_work=(fw_u_v > 0.0))
-            ):
-                errors.append(f"training_step_unfused_below_fwd_unfused({ts_u_v}<{fw_u_v})")
-            ts_hbm_f = _opt_finite_nonneg(_raw_first(ts_raw, "total_hbm_fused_mb_raw", "total_hbm_fused_mb"))
-            fw_hbm_f = _opt_finite_nonneg(_raw_first(bp_raw, "HBM_fused_MB_raw", "HBM_fused_MB"))
-            if fw_hbm_f is None:
-                errors.append("missing_or_invalid_fwd_hbm_fused_for_training")
-            elif ts_hbm_f is not None and not _is_bounds_consistent(ts_hbm_f, fw_hbm_f, has_work=(fw_hbm_f > 0.0)):
-                errors.append(f"training_step_hbm_fused_below_fwd_hbm({ts_hbm_f}<{fw_hbm_f})")
-            ts_hbm_u = _opt_finite_nonneg(_raw_first(ts_raw, "total_hbm_unfused_mb_raw", "total_hbm_unfused_mb"))
-            has_fw_hbm_u_decl = ("HBM_unfused_MB_raw" in bp_raw and bp_raw["HBM_unfused_MB_raw"] is not None) or (
-                "HBM_unfused_MB" in bp_raw and bp_raw["HBM_unfused_MB"] is not None
-            )
-            fw_hbm_u = _opt_finite_nonneg(_raw_first(bp_raw, "HBM_unfused_MB_raw", "HBM_unfused_MB"))
-            if has_fw_hbm_u_decl and fw_hbm_u is None:
-                errors.append("invalid_or_null_raw_fwd_hbm_unfused_for_training")
-            elif (
-                ts_hbm_u is not None
-                and fw_hbm_u is not None
-                and not _is_bounds_consistent(ts_hbm_u, fw_hbm_u, has_work=(fw_hbm_u > 0.0))
-            ):
-                errors.append(f"training_step_hbm_unfused_below_fwd_hbm({ts_hbm_u}<{fw_hbm_u})")
-
-        if raw_dag_has_work and len(bwd_ks) == 0:
-            bwd_ov_raw = (
-                _opt_finite_nonneg(_raw_first(ts_raw, "t_bwd_fused_overlapped_us_raw", "t_bwd_fused_overlapped_us"))
-                if isinstance(ts_raw, dict)
-                else None
-            )
-            any_pos_or_bad_bwd_t = False
-            if isinstance(ts_raw, dict):
-                for bk_r, bk_d in (
-                    ("t_bwd_fused_overlapped_us_raw", "t_bwd_fused_overlapped_us"),
-                    ("t_bwd_fused_serial_us_raw", "t_bwd_fused_serial_us"),
-                    ("t_bwd_dx_critical_us_raw", "t_bwd_dx_critical_us"),
-                    ("t_bwd_dw_parallel_us_raw", "t_bwd_dw_parallel_us"),
-                ):
-                    if bk_r in ts_raw:
-                        bv_r = _opt_finite_nonneg(ts_raw[bk_r])
-                        if bv_r is None or bv_r > 0.0:
-                            any_pos_or_bad_bwd_t = True
-                            break
-                    if bk_d in ts_raw and ts_raw[bk_d] is not None:
-                        bv_d = _opt_finite_nonneg(ts_raw[bk_d])
-                        if bv_d is None or bv_d > 0.0:
-                            any_pos_or_bad_bwd_t = True
-                            break
-            explicit_zero_bwd = bool(
-                isinstance(ts_raw, dict)
-                and not isinstance(ts_raw.get("n_bwd_kernels"), bool)
-                and ts_raw.get("n_bwd_kernels") == 0
-                and bwd_ov_raw == 0.0
-                and not any_pos_or_bad_bwd_t
-            )
-            if not explicit_zero_bwd:
-                errors.append("missing_backward_kernels_for_training_work")
+        elif raw_dag_has_work and not bwd_ks:
+            errors.append("missing_backward_kernels_for_training_work")
     else:
-        # Forward scope still checks per-kernel latency containment against T_fused_est_us!
-        fw_f_only = _opt_finite_nonneg(_raw_first(bp_raw, "T_fused_est_us_raw", "T_fused_est_us"))
-        if fw_f_only is not None and fwd_kernel_lats:
-            max_fkl_o = max(fwd_kernel_lats)
-            if not _is_bounds_consistent(fw_f_only, max_fkl_o, has_work=(max_fkl_o > 0.0)):
-                errors.append(f"fwd_total_below_single_kernel({fw_f_only}<{max_fkl_o})")
         # Bidirectional scope consistency: forward-only request rejects non-empty backward kernels or training summary
         raw_bwd_fwd = bp_raw.get("backward_kernels")
         if raw_bwd_fwd is not None:
@@ -615,7 +388,7 @@ def _validate_blueprint_completeness(
         "n_infeasible_kernels": n_infeasible,
         "whole_plan_feasible": whole_plan_feasible,
         "partial_only": bool(bp_generated and not whole_plan_feasible),
-        "n_covered_ops": len(all_covered_ids),
+        "n_covered_ops": coverage.covered,
         "fwd_kernels": fwd_ks,
         "bwd_kernels": bwd_ks,
     }

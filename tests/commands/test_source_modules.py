@@ -63,3 +63,29 @@ def test_failed_import_releases_its_module_name(tmp_path: Path) -> None:
     source.write_text("model_name: str = __name__\n", encoding="utf-8")
     assert load_source_file(str(source)).model_name == source.stem
     assert source.stem not in sys.modules
+
+
+def test_check_uses_project_local_imports_in_constructor_and_forward(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for label, width in (("left", 8), ("right", 17)):
+        project: Path = tmp_path / label / "project"
+        project.mkdir(parents=True)
+        (project / "__init__.py").write_text("from .model import Model\n")
+        (project / "settings.py").write_text(f"width = {width}\n")
+        (project / "layer.py").write_text("from torch.nn.functional import linear\n")
+        entry: Path = project / "model.py"
+        entry.write_text(
+            "from torch import nn\n"
+            "class Model(nn.Module):\n"
+            "    def __init__(self):\n"
+            "        super().__init__()\n"
+            "        from .settings import width\n"
+            "        self.layer = nn.Linear(4, width, bias=False)\n"
+            "    def forward(self, x):\n"
+            "        from .layer import linear\n"
+            "        return linear(x, self.layer.weight)\n"
+        )
+        main(["check", f"{entry}:Model", "--input", "16,4", "--json"])
+        report: dict[str, Any] = json.loads(capsys.readouterr().out)
+        assert report["ok"] and report["W_GFLOP"] == 2 * 16 * 4 * width / 1e9

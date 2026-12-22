@@ -9,7 +9,7 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import _parse_single_gpu_spec
+from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.commands.options import CommandParser
 from proofline.commands.verbs.arguments import (
     _materialize_fx_cli_inputs,
@@ -224,7 +224,7 @@ def _cmd_forge(argv: list[str]) -> None:
             with open(out_p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(str(rep["code"]))
     elif a.forge_action == "fx-codegen":
-        from proofline.commands.models import _instantiate_model
+        from proofline.host.models import _instantiate_model
         from proofline.compiler.fx_triton_codegen import (
             format_fx_codegen_report,
             lower_fx_module_to_triton,

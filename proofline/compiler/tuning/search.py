@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
+from proofline._native import tuning
 from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline.compiler.forge.policy import TUNING
 from proofline.config import effective_settings, load_config
@@ -184,19 +186,7 @@ def _physical_config_signature(cfg: Mapping[str, Any]) -> str:
 
 
 def _step_down_reg_cliff(cur_regs: int) -> int:
-    cliffs: tuple[int, ...] = TUNING["default"].register_cliffs
-    for r in cliffs:
-        if r < cur_regs:
-            return r
-    return cliffs[-1]
-
-
-def _step_up_reg_cliff(cur_regs: int) -> int:
-    cliffs: tuple[int, ...] = TUNING["default"].register_cliffs
-    for r in reversed(cliffs):
-        if r > cur_regs:
-            return r
-    return cliffs[0]
+    return tuning.lower_registers(cur_regs, TUNING["default"].register_cliffs)
 
 
 def _safe_stability_dtype(dtype: Any) -> str:

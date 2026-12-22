@@ -38,7 +38,7 @@ def description() -> dict[str, Any]:
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
     from dataclasses import replace
 
-    from proofline.commands.application import CheckRequest, diff
+    from proofline.host.analysis import CheckRequest, diff
     from proofline.presentation.reporting import format_diff_markdown
 
     policy: dict[str, Any] = effective_settings("diff")

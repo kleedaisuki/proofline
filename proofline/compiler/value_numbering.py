@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from proofline._native.identities import AlgebraOp, Constant, Identity, simplify
 from proofline.compiler.rewrite_policy import RewritePolicy
 from proofline.config import settings
 from proofline.graph import meter as torch_meter
@@ -19,6 +20,31 @@ from proofline.graph.autodiff_bounds import (
 )
 from proofline.graph.custom_ops import CustomOpCost, is_tracer_paused
 from proofline.graph.operator_policy import work
+from proofline.semantics.overload import OverloadEffects, overload_effects
+
+_ALGEBRA: dict[str, AlgebraOp] = {
+    "add": AlgebraOp.ADD,
+    "sub": AlgebraOp.SUBTRACT,
+    "mul": AlgebraOp.MULTIPLY,
+    "div": AlgebraOp.DIVIDE,
+    "true_divide": AlgebraOp.DIVIDE,
+    **dict.fromkeys(("mm", "matmul", "bmm", "mv"), AlgebraOp.PRODUCT),
+    **dict.fromkeys(("linear", "convolution", "_convolution"), AlgebraOp.AFFINE),
+}
+_CONSTANTS: dict[str | None, Constant] = {
+    "zero": Constant.ZERO,
+    "one": Constant.ONE,
+    None: Constant.UNKNOWN,
+}
+
+
+def _storage_key(tensor: torch.Tensor) -> int:
+    # Meta tensors can all have data_ptr 0. Storage identity is meaningful even
+    # then, unlike the address or a value number shared by two equal expressions.
+    try:
+        return int(tensor.untyped_storage()._cdata)
+    except (RuntimeError, NotImplementedError):
+        return id(tensor)
 
 
 def _freeze_arg(val: Any, vmap: dict[int, int]) -> Any:
@@ -51,6 +77,16 @@ class _ValInfo:
     is_model_input: bool
 
 
+def _record_activation(attrs: dict[str, Any], inputs: list[_ValInfo]) -> None:
+    # Storage identity deduplicates reads. Sibling projections also need
+    # value identity: a square transpose preserves shape and storage.
+    for activation in inputs:
+        if not activation.is_param and activation.const_kind is None:
+            attrs["input_root_id"] = activation.base_vn
+            attrs["input_root_sig"] = (activation.base_vn, activation.vn)
+            return
+
+
 class _CanonicalTraceMeter(TorchDispatchMode):
     """Traces PyTorch ops while eliminating zero/identity ops and hash-consing CSE duplicates."""
 
@@ -70,6 +106,10 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         self._intern_table: dict[Any, int] = {}
         self._cse_table: dict[Any, tuple[tuple[int, ...], int]] = {}
         self._next_vn: int = 1
+        self.effect_roots: set[int] = set()
+        self._external: set[int] = set()
+        self._overwritten: set[int] = set()
+        self._aliases: dict[int, dict[int, torch.Tensor]] | None = None
 
         self.nodes: list[OpNode] = []
         self.ext_inputs_bytes: dict[int, int] = {}
@@ -100,7 +140,10 @@ class _CanonicalTraceMeter(TorchDispatchMode):
 
     def _bind_tensor(self, t: torch.Tensor, info: _ValInfo) -> _ValInfo:
         tid = id(t)
-        self._live_tensors.append(t)
+        if tid not in self._vinfo:
+            self._live_tensors.append(t)
+        if self._aliases is not None:
+            self._aliases.setdefault(_storage_key(t), {})[tid] = t
         self._vinfo[tid] = info
         self._vn_lookup[tid] = info.vn
         return info
@@ -124,12 +167,14 @@ class _CanonicalTraceMeter(TorchDispatchMode):
                     is_model_input=True,
                 ),
             )
+            self._external.add(id(t))
             self.ext_inputs_bytes[vn] = nb
 
     def register_params(self, model: nn.Module) -> float:
         tot = 0
         for idx, p in enumerate(list(model.parameters()) + list(model.buffers())):
             nb = torch_meter._tensor_nbytes(p)
+            self._external.add(id(p))
             is_p = isinstance(p, nn.Parameter)
             vn = self._alloc_vn(("param" if is_p else "buffer", idx, id(p)))
             self._bind_tensor(
@@ -247,6 +292,8 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         if cached is None or len(cached[0]) != len(outputs):
             return False
         values, producer = cached
+        if not self._overwritten.isdisjoint(values):
+            return False
         self.cse_eliminated_flops += work
         self.cse_eliminated_ops += 1
         self._bind_output_values(outputs, values, producer)
@@ -355,9 +402,7 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         }
         if cost.extra_attrs:
             node_attrs.update(cost.extra_attrs)
-        act_roots = [inf.base_vn for inf in in_infos if not inf.is_param and inf.const_kind is None]
-        if act_roots:
-            node_attrs["input_root_id"] = act_roots[0]
+        _record_activation(node_attrs, in_infos)
         if cost.unit_flops is not None:
             node_attrs["unit_flops"] = dict(cost.unit_flops)
 
@@ -397,67 +442,80 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         inputs: list[_ValInfo],
         output: torch.Tensor,
     ) -> _ValInfo | Literal["zero"] | None:
-        """Return the representative value; the caller owns accounting and binding."""
+        """Translate ATen operands; the same algebra selects executable FX edits."""
+        op: AlgebraOp | None = _ALGEBRA.get(short)
         left: _ValInfo = inputs[0]
-        if (
-            len(inputs) == 1
-            and left.const_kind == "zero"
-            and (
-                short in self.policy.zero_preserving
-                or kind in ("fft", "pool_interp")
+        if op is None:
+            if len(inputs) != 1 or left.const_kind != "zero" or not (
+                short in self.policy.zero_preserving or kind in ("fft", "pool_interp")
                 or short in ("sum", "mean", "cumsum")
-            )
-        ):
-            return "zero"
-        if kind in ("gemm", "conv") and len(inputs) >= 2:
-            if short in ("mm", "matmul", "bmm", "mv"):
-                if left.const_kind == "zero" or inputs[1].const_kind == "zero":
-                    return "zero"
-            elif short in ("linear", "convolution", "_convolution") and left.const_kind == "zero":
-                if len(inputs) < 3 or len(args) < 3 or args[2] is None or inputs[2].const_kind == "zero":
-                    return "zero"
-                # A nonzero bias is broadcast rather than computed.
-                return inputs[2]
-        if short not in ("add", "sub", "mul", "div", "true_divide"):
+            ):
+                return None
+            op = AlgebraOp.ZERO_PRESERVING
+        if short == "div" and kwargs.get("rounding_mode") is not None:
             return None
 
         def same(index: int) -> bool:
             return tensors[index].shape == output.shape and tensors[index].dtype == output.dtype
 
+        pair: bool = len(inputs) >= 2
         alpha: Any = kwargs.get("alpha", 1.0)
-        if len(inputs) == 1:
-            if len(args) < 2 or not isinstance(args[1], (int, float)):
-                return None
-            scalar: float = float(args[1])
-            if short == "mul" and scalar == 0:
-                return "zero"
-            if short in ("add", "sub") and scalar * alpha == 0 and same(0):
-                return left
-            if short in ("mul", "div", "true_divide") and scalar == 1 and same(0):
-                return left
+        if not isinstance(alpha, (int, float)):
             return None
-
-        right: _ValInfo = inputs[1]
-        if short in ("add", "sub"):
-            if short == "add":
-                if left.const_kind == right.const_kind == "zero":
-                    return "zero"
-                if left.const_kind == "zero" and alpha == 1 and same(1):
-                    return right
-            elif left.vn == right.vn and alpha == 1:
-                return "zero"
-            if right.const_kind == "zero" and same(0):
-                return left
-        elif short == "mul":
-            if left.const_kind == "zero" or right.const_kind == "zero":
-                return "zero"
-            if left.const_kind == "one" and same(1):
-                return right
-            if right.const_kind == "one" and same(0):
-                return left
-        elif right.const_kind == "one" and same(0):
+        right: Constant = Constant.UNKNOWN
+        if pair:
+            right = _CONSTANTS[inputs[1].const_kind]
+        elif len(args) > 1 and isinstance(args[1], (int, float)):
+            if args[1] == 0:
+                right = Constant.ZERO
+            elif args[1] == 1:
+                right = Constant.ONE
+        decision: Identity = simplify(
+            op, _CONSTANTS[left.const_kind], right, same(0), pair and same(1),
+            pair and left.vn == inputs[1].vn, float(alpha),
+            len(inputs) >= 3 and len(args) >= 3 and args[2] is not None and inputs[2].const_kind != "zero",
+        )
+        if decision == Identity.LEFT:
             return left
-        return None
+        if decision == Identity.RIGHT:
+            return inputs[1]
+        if decision == Identity.BIAS:
+            return inputs[2]
+        return "zero" if decision == Identity.ZERO else None
+
+    def _record_write(self, tensor: torch.Tensor, producer: int) -> None:
+        """Version real aliases but keep unrelated equal-valued tensors independent."""
+        if self._aliases is None:
+            # Pure programs need no storage index.
+            self._aliases = {}
+            for bound in self._live_tensors:
+                self._aliases.setdefault(_storage_key(bound), {})[id(bound)] = bound
+        aliases: dict[int, torch.Tensor] = self._aliases[_storage_key(tensor)]
+        if not self._external.isdisjoint(aliases):
+            self.effect_roots.add(producer)
+        base: _ValInfo = self._get_info(tensor)
+        if base.producer_nid != producer:
+            # For operators that write arguments without returning them.
+            self._bind_output_values([tensor], (self._alloc_vn(),), producer)
+            base = self._get_info(tensor)
+        for alias in aliases.values():
+            if alias is tensor:
+                continue
+            self._bind_tensor(
+                alias,
+                _ValInfo(
+                    vn=self._alloc_vn(),
+                    base_vn=base.vn,
+                    base_shape=base.base_shape,
+                    base_dtype=base.base_dtype,
+                    is_pure_reshape=False,
+                    const_kind=None,
+                    producer_nid=producer,
+                    nbytes=torch_meter._tensor_nbytes(alias),
+                    is_param=False,
+                    is_model_input=False,
+                ),
+            )
 
     def __torch_dispatch__(
         self, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None
@@ -477,6 +535,29 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         in_tensors = list(torch_meter._iter_tensors((args, kwargs)))
         out_tensors = list(torch_meter._iter_tensors(out))
         in_infos = [self._get_info(t) for t in in_tensors]
+
+        # Schema writes include out= overloads and mutations through views. A
+        # storage update creates fresh value numbers for every alias, while RNG
+        # consumption is observable even when its resulting tensor is discarded.
+        effects: OverloadEffects = overload_effects(func)
+        if effects.mutable or effects.seeded:
+            # Snapshot before publishing an in-place result. A previous CSE
+            # entry may describe the storage being overwritten by this call.
+            destinations: list[torch.Tensor] = []
+            for index, name in effects.writes:
+                value: Any = args[index] if index < len(args) else kwargs.get(name)
+                for target in torch_meter._iter_tensors(value):
+                    destinations.append(target)
+                    self._overwritten.add(self._get_info(target).base_vn)
+            producer: int = len(self.nodes)
+            work: float = float(torch_meter._op_flops(fname, kind, args, kwargs, out))
+            self._emit_aten_node(short, kind, args, kwargs, in_tensors, in_infos, out_tensors, work, None)
+            self.nodes[producer].attrs["effectful"] = True
+            if effects.seeded:
+                self.effect_roots.add(producer)
+            for target in destinations:
+                self._record_write(target, producer)
+            return out
 
         # 1. Constant tensor factories (zeros / ones / full(0|1))
         if short in ("zeros", "zeros_like", "new_zeros"):
@@ -700,9 +781,7 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         }
         if sparse_vn_bytes is not None:
             node_attrs["sparse_param_vn_bytes"] = sparse_vn_bytes
-        act_roots = [inf.base_vn for inf in in_infos if not inf.is_param and inf.const_kind is None]
-        if act_roots:
-            node_attrs["input_root_id"] = act_roots[0]
+        _record_activation(node_attrs, in_infos)
         if any(t.is_complex() for t in in_tensors) or any(t.is_complex() for t in out_tensors):
             node_attrs["is_complex"] = True
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from proofline._compat import publish_records
+from proofline._native import saturation as native
 from proofline._native import training
 from proofline.config import settings
 from proofline.fleet.training_policy import (
@@ -110,26 +111,18 @@ def _job(w: ConcurrentWorkloadSpec) -> training.Job:
     )
 
 
-def share_weights(workloads: Sequence[ConcurrentWorkloadSpec], mode: str) -> bool:
-    return mode == "shared_process_packed" and all(
-        w.phase == "forward" and w.name == workloads[0].name for w in workloads
-    )
-
-
-def evaluate(
+def plan_workloads(
     workloads: Sequence[ConcurrentWorkloadSpec],
     device: GPU,
     mode: str,
     reserve: float,
     context_mib: float | None = None,
-) -> training.Bound:
-    if not workloads:
-        raise ValueError("workloads must be non-empty")
-    return training.concurrent(
+) -> native.CoSchedule:
+    return native.co_schedule(
         _resources(device, reserve, context_mib),
-        [_job(w) for w in workloads],
+        [native.Workload(w.name, w.phase == "forward", int(w.batch_size), _job(w)) for w in workloads],
         mode == "shared_process_packed",
-        share_weights(workloads, mode),
+        concurrency().serial_tolerance,
     )
 
 
@@ -150,46 +143,42 @@ def analyze_concurrent_workloads(
     """
     device: GPU = gpu or default_device()
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
-    bound: training.Bound = evaluate(workloads, device, mode, vram_reserve_gib, cuda_context_mib_per_extra_proc)
-    return format_bound(bound, workloads, device, mode, vram_reserve_gib)
+    plan: native.CoSchedule = plan_workloads(
+        workloads, device, mode, vram_reserve_gib, cuda_context_mib_per_extra_proc
+    )
+    return format_bound(plan, workloads, device, mode, vram_reserve_gib)
 
 
 def format_bound(
-    bound: training.Bound,
+    plan: native.CoSchedule,
     workloads: Sequence[ConcurrentWorkloadSpec],
     device: GPU,
     mode: str,
     reserve: float,
 ) -> dict[str, Any]:
+    bound: training.Bound = plan.bound
     roofs_us: dict[str, float] = {key: value * 1e6 for key, value in zip(_ROOFS, bound.ceilings)}
-    dominant_bottleneck: str = max(roofs_us, key=roofs_us.__getitem__)
-    t_conc_us: float = roofs_us[dominant_bottleneck]
-    t_serial_sum_us: float = bound.serial * 1e6
-    speedup_vs_serial: float = t_serial_sum_us / max(t_conc_us, 1e-12)
-    slower_than_serial: bool = t_conc_us > t_serial_sum_us * (1.0 + concurrency().serial_tolerance)
     total_samples: int = sum(int(w.batch_size) for w in workloads)
-    t_eager_conc_est_us: float = t_conc_us + bound.launch * 1e6
+    summary: native.ConcurrentSummary = plan.summary
     usable_vram_b: float = device.usable_vram_bytes(reserve_gib=reserve)
     return {
         "device": device.name,
         "mode": mode,
         "n_workloads": len(workloads),
         "total_samples_per_round": total_samples,
-        "T_serial_queue_us": round(t_serial_sum_us, 3),
-        "T_concurrent_floor_us": round(t_conc_us, 3),
-        "T_eager_concurrent_est_us": round(t_eager_conc_est_us, 3),
-        "speedup_vs_serial_x": round(speedup_vs_serial, 3),
-        "slower_than_serial": slower_than_serial,
-        "dominant_shared_bottleneck": dominant_bottleneck,
+        "T_serial_queue_us": round(bound.serial * 1e6, 3),
+        "T_concurrent_floor_us": round(summary.seconds * 1e6, 3),
+        "T_eager_concurrent_est_us": round(summary.eager * 1e6, 3),
+        "speedup_vs_serial_x": round(summary.speedup, 3),
+        "slower_than_serial": summary.slower,
+        "dominant_shared_bottleneck": _ROOFS[summary.bottleneck],
         "l2_thrashing_cliff_triggered": bound.evicted,
         "vram_spill_cliff_triggered": bound.spill > 0,
         "total_peak_vram_GiB": round(bound.peak / _GIB, 3),
         "usable_vram_GiB": round(usable_vram_b / _GIB, 3),
         "vram_spill_GiB": round(bound.spill / _GIB, 3),
-        "aggregate_samples_per_sec_ceiling": round(1e6 * float(total_samples) / max(t_conc_us, 1e-9), 2),
-        "aggregate_samples_per_sec_eager_est": round(
-            1e6 * float(total_samples) / max(t_eager_conc_est_us, 1e-9), 2
-        ),
+        "aggregate_samples_per_sec_ceiling": round(summary.throughput, 2),
+        "aggregate_samples_per_sec_eager_est": round(summary.eager_throughput, 2),
         "unit_roofs_us": {k: round(v, 3) for k, v in roofs_us.items()},
     }
 
@@ -209,45 +198,38 @@ def sweep_optimal_job_packing(
         max_jobs = settings("fleet_api")["packing_max_jobs"]
     if vram_reserve_gib is None:
         vram_reserve_gib = settings("fleet_api")["packing_reserve_gib"]
-    rows: list[dict[str, Any]] = []
-    best_mp_p: int = 1
-    best_mp_tps: float = 0.0
-    best_pack_p: int = 1
-    best_pack_tps: float = 0.0
-    min_gain: float = 1.0 + concurrency().packing_min_gain
-    points: list[tuple[training._Point, training._Point]] = training.sweep(
+    plan: native.PackingPlan = native.pack(
         _resources(device, vram_reserve_gib),
         _job(single_job),
-        max(1, int(max_jobs)),
+        int(single_job.batch_size),
         single_job.phase == "forward",
+        native.PackingPolicy(max(1, int(max_jobs)), concurrency().packing_min_gain),
     )
-    for p, (independent, packed) in enumerate(points, start=1):
-        mp_s, roof, mp_peak, mp_spill, evicted = independent
-        pack_s, _, pack_peak, pack_spill, _ = packed
-        samples: int = int(single_job.batch_size) * p
-        mp_tps: float = round(1e6 * samples / max(mp_s * 1e6, 1e-9), 2)
-        pk_tps: float = round(1e6 * samples / max(pack_s * 1e6, 1e-9), 2)
-        if not mp_spill and mp_tps > best_mp_tps * min_gain:
-            best_mp_tps = mp_tps
-            best_mp_p = p
-        if not pack_spill and pk_tps > best_pack_tps * min_gain:
-            best_pack_tps = pk_tps
-            best_pack_p = p
+    return format_packing(plan, single_job, device)
+
+
+def format_packing(
+    plan: native.PackingPlan, single_job: ConcurrentWorkloadSpec, device: GPU
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for p, row in enumerate(plan.rows, start=1):
+        mp_us, mp_rate, mp_gib, spill, roof, packed_us, packed_rate, packed_gib, evicted = row
         rows.append(
             {
                 "concurrency_P": p,
-                "multiprocess_floor_us": round(mp_s * 1e6, 3),
-                "multiprocess_samples_per_s": mp_tps,
-                "multiprocess_vram_GiB": round(mp_peak / _GIB, 3),
-                "multiprocess_vram_spill": mp_spill,
+                "multiprocess_floor_us": mp_us,
+                "multiprocess_samples_per_s": mp_rate,
+                "multiprocess_vram_GiB": mp_gib,
+                "multiprocess_vram_spill": spill,
                 "multiprocess_bottleneck": _ROOFS[roof],
-                "packed_vmap_floor_us": round(pack_s * 1e6, 3),
-                "packed_vmap_samples_per_s": pk_tps,
-                "packed_vram_GiB": round(pack_peak / _GIB, 3),
+                "packed_vmap_floor_us": packed_us,
+                "packed_vmap_samples_per_s": packed_rate,
+                "packed_vram_GiB": packed_gib,
                 "l2_thrashing": evicted,
             }
         )
-
+    best_mp_tps: float = plan.independent.samples_per_second
+    best_pack_tps: float = plan.packed.samples_per_second
     solo_tps: float = rows[0]["multiprocess_samples_per_s"]
     return {
         "job": single_job.name,
@@ -255,10 +237,10 @@ def sweep_optimal_job_packing(
         "dtype": single_job.dtype,
         "locked_batch_size": single_job.batch_size,
         "solo_samples_per_sec_ceiling": solo_tps,
-        "optimal_multiprocess_P": best_mp_p,
+        "optimal_multiprocess_P": plan.independent.jobs,
         "optimal_multiprocess_samples_per_sec": round(best_mp_tps, 2),
         "multiprocess_gain_vs_solo_x": round(best_mp_tps / max(solo_tps, 1e-9), 2),
-        "optimal_packed_vmap_P": best_pack_p,
+        "optimal_packed_vmap_P": plan.packed.jobs,
         "optimal_packed_vmap_samples_per_sec": round(best_pack_tps, 2),
         "packed_gain_vs_solo_x": round(best_pack_tps / max(solo_tps, 1e-9), 2),
         "curve": rows,

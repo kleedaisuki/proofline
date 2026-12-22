@@ -442,7 +442,7 @@ def solve_remat_min_cut(monoid_spec: dict[str, Any], hbm_report: dict[str, Any],
     axis = monoid_spec.get("reduction_axis")
     if axis not in dims or not monoid_spec.get("branches"):
         raise ValueError("Missing reduction axis or branches")
-    from proofline._native import monoids
+    from proofline._native import monoids, scans
 
     policy: MonoidPolicy = POLICIES["policy"]
     branches: list[monoids.Branch] = []
@@ -475,23 +475,26 @@ def solve_remat_min_cut(monoid_spec: dict[str, Any], hbm_report: dict[str, Any],
         )
         for b in policy.cuts.values()
     ]
-    costs: list[monoids.Cut] = monoids.checkpoint_costs(
-        reduction, branches, boundaries, _rate(device, dtype), device.BW
+    decision: scans.CheckpointPlan = scans.choose_checkpoint(
+        reduction, branches, boundaries, _rate(device, dtype), device.BW,
+        tuple(policy.cuts).index("intermediates_full"),
     )
     cuts: list[dict[str, Any]] = []
-    for (label, boundary), cost in zip(policy.cuts.items(), costs, strict=True):
+    for (label, boundary), cost in zip(policy.cuts.items(), decision.cuts, strict=True):
         saved: list[str] = [] if boundary.save == "none" else [boundary.save, "output"]
         traffic: float = cost.traffic
         cuts.append(dict(name=label, save_set=label, saved_tensors=saved,
                          hbm_bytes_fwd_plus_bwd=int(traffic) if traffic % 1 == 0 else traffic,
                          recompute_flops=int(cost.replay_work), t_mem_us=cost.memory_seconds * 1e6,
                          t_comp_us=cost.compute_seconds * 1e6, total_cost_us=cost.seconds * 1e6))
-    reference: dict[str, Any] = next(c for c in cuts if c["name"] == "intermediates_full")
-    best: dict[str, Any] = min(cuts, key=lambda c: c["total_cost_us"])
-    return sanitize_json(dict(recommended_save_set=best["name"], saved_tensors=best["saved_tensors"],
-                              cuts=cuts, hbm_saved_vs_full_x=reference["hbm_bytes_fwd_plus_bwd"] /
-                              best["hbm_bytes_fwd_plus_bwd"],
-                              cost_speedup_vs_full_x=reference["total_cost_us"]/best["total_cost_us"]))
+    best: dict[str, Any] = cuts[decision.winner]
+    return sanitize_json({
+        "recommended_save_set": best["name"],
+        "saved_tensors": best["saved_tensors"],
+        "cuts": cuts,
+        "hbm_saved_vs_full_x": decision.traffic_ratio,
+        "cost_speedup_vs_full_x": decision.time_ratio,
+    })
 
 
 def _sample(torch, root, dims, axis, scale, seed, spec=None):

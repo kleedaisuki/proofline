@@ -46,11 +46,9 @@ class MicroarchPolicy:
     attention_softmax_flops: float
 
     def tile_side(self, on_chip_bytes: float, element_bytes: int) -> float:
-        budget: float = max(self.tile_memory_floor, on_chip_bytes) / (
-            self.tile_buffers * element_bytes
-        )
-        side: float = 2 ** math.floor(math.log2(math.sqrt(budget)))
-        return min(self.tile_side_max, max(self.tile_side_min, side))
+        from proofline._native import silicon
+
+        return silicon.Policy(self).tile_side(on_chip_bytes, element_bytes)
 
 
 def _number(key: str, value: Any) -> float:
@@ -69,7 +67,13 @@ def _mixes(key: str, rows: Mapping[str, Any]) -> Mapping[str, Mix]:
     if not isinstance(rows, Mapping):
         raise TypeError(f"{key} must map classification names to [tensor, ALU, SFU] fractions")
     if key == "mix":
-        required: set[str] = {"softmax", "norm", "attention", "complex_sfu", "mixed_sfu"}
+        required: set[str] = {
+            "softmax",
+            "norm",
+            "attention",
+            "complex_sfu",
+            "mixed_sfu",
+        }
         if required != rows.keys():
             raise ValueError(f"{key}: expected {sorted(required)}; use kind_mix for new stages")
     for kind, values in rows.items():

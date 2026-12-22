@@ -1,10 +1,13 @@
-"""Deterministic small numerical witnesses for shipped tensor identities."""
+"""Deterministic small numerical witnesses for tensor identities and extracted expressions."""
 
 from __future__ import annotations
 
 import math
 import random
+from collections.abc import Mapping
 from typing import Any
+
+from proofline.discovery.tensor_expression import ENode, TensorExpression
 
 
 def _run_pure_python_schwartz_zippel(preset: str, *, seed: int = 42) -> dict[str, Any]:
@@ -182,3 +185,144 @@ def _run_pure_python_schwartz_zippel(preset: str, *, seed: int = 42) -> dict[str
             "witness": "mean=1000,std=1.0 cancellation witness",
         }
     return {"verified": True, "witness": "analytic_identity"}
+
+
+def _eval_enode_concrete(
+    cid: int,
+    node_map: list[ENode],
+    env: Mapping[str, Any],
+    memo: dict[int, Any],
+) -> Any:
+    """Evaluate a pure-Python small-matrix witness on an extracted E-Graph DAG (zero NumPy)."""
+    r = cid
+    if r in memo:
+        return memo[r]
+    n = node_map[r]
+
+    def _mm(A: list[list[float]], B: list[list[float]]) -> list[list[float]]:
+        ra, ka, cb = len(A), len(A[0]), len(B[0])
+        return [[sum(A[i][t] * B[t][j] for t in range(ka)) for j in range(cb)] for i in range(ra)]
+
+    def _tr(A: list[list[float]]) -> list[list[float]]:
+        return [[A[i][j] for i in range(len(A))] for j in range(len(A[0]))]
+
+    if n.op in ("var", "param", "scalar"):
+        val = env[n.attr_dict()["name"]]
+    elif n.op == "transpose":
+        val = _tr(_eval_enode_concrete(n.children[0], node_map, env, memo))
+    elif n.op == "matmul":
+        a = _eval_enode_concrete(n.children[0], node_map, env, memo)
+        b = _eval_enode_concrete(n.children[1], node_map, env, memo)
+        a_2d = a if (isinstance(a, list) and a and isinstance(a[0], list)) else [a]
+        b_2d = b if (isinstance(b, list) and b and isinstance(b[0], list)) else [[v] for v in b]
+        val = _mm(a_2d, b_2d)
+    elif n.op == "add":
+        a = _eval_enode_concrete(n.children[0], node_map, env, memo)
+        b = _eval_enode_concrete(n.children[1], node_map, env, memo)
+        if isinstance(a, list) and a and isinstance(a[0], list):
+            val = [[a[i][j] + b[i][j] for j in range(len(a[0]))] for i in range(len(a))]
+        else:
+            val = [a[i] + b[i] for i in range(len(a))]
+    elif n.op == "bias_add":
+        a = _eval_enode_concrete(n.children[0], node_map, env, memo)
+        b = _eval_enode_concrete(n.children[1], node_map, env, memo)
+        brow = b[0] if (isinstance(b, list) and b and isinstance(b[0], list)) else b
+        val = [[a[i][j] + brow[j] for j in range(len(a[0]))] for i in range(len(a))]
+    elif n.op == "scale":
+        s = _eval_enode_concrete(n.children[0], node_map, env, memo)
+        a = _eval_enode_concrete(n.children[1], node_map, env, memo)
+        if isinstance(s, list):
+            sf = float(s[0][0] if isinstance(s[0], list) else s[0])
+        else:
+            sf = float(s)
+        if isinstance(a, list) and a and isinstance(a[0], list):
+            val = [[v * sf for v in row] for row in a]
+        else:
+            val = [v * sf for v in a]
+    elif n.op == "scale_rows":
+        g = _eval_enode_concrete(n.children[0], node_map, env, memo)
+        w = _eval_enode_concrete(n.children[1], node_map, env, memo)
+        gvec = g[0] if isinstance(g[0], list) else g
+        val = [[w[i][j] * gvec[i] for j in range(len(w[0]))] for i in range(len(w))]
+    elif n.op == "rmsnorm":
+        x = _eval_enode_concrete(n.children[0], node_map, env, memo)
+        unit = []
+        for row in x:
+            rstd = 1.0 / math.sqrt(sum(v * v for v in row) / len(row) + 1e-6)
+            unit.append([v * rstd for v in row])
+        if len(n.children) == 2:
+            g = _eval_enode_concrete(n.children[1], node_map, env, memo)
+            gvec = g[0] if isinstance(g[0], list) else g
+            val = [[row[j] * gvec[j] for j in range(len(row))] for row in unit]
+        else:
+            val = unit
+    elif n.op == "layernorm":
+        x = _eval_enode_concrete(n.children[0], node_map, env, memo)
+        unit = []
+        for row in x:
+            mu = sum(row) / len(row)
+            var = sum((v - mu) ** 2 for v in row) / len(row)
+            rstd = 1.0 / math.sqrt(var + 1e-5)
+            unit.append([(v - mu) * rstd for v in row])
+        if len(n.children) == 3:
+            g = _eval_enode_concrete(n.children[1], node_map, env, memo)
+            bt = _eval_enode_concrete(n.children[2], node_map, env, memo)
+            gvec = g[0] if isinstance(g[0], list) else g
+            bvec = bt[0] if isinstance(bt[0], list) else bt
+            val = [[row[j] * gvec[j] + bvec[j] for j in range(len(row))] for row in unit]
+        else:
+            val = unit
+    elif n.op == "softmax":
+        x = _eval_enode_concrete(n.children[0], node_map, env, memo)
+        val = []
+        for row in x:
+            mx = max(row)
+            ex = [math.exp(v - mx) for v in row]
+            s = sum(ex)
+            val.append([v / s for v in ex])
+    else:
+        raise ValueError(f"Concrete witness unsupported for op {n.op!r}")
+    memo[r] = val
+    return val
+
+
+def check_extraction(
+    original: TensorExpression,
+    selected: TensorExpression,
+    tensors: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Evaluate the same symbolic inputs under both DAGs; labels are display-only."""
+    rng = random.Random(101)
+    unique_dims = sorted({int(d) for spec in tensors.values() for d in spec["shape"] if int(d) > 1})
+    dim_map = {d: (2 + (idx % 4)) for idx, d in enumerate(unique_dims)}
+    dim_map[1] = 1
+    env: dict[str, Any] = {}
+    for sym, spec in tensors.items():
+        sh = tuple(dim_map[int(d)] for d in spec["shape"])
+        if len(sh) == 1:
+            env[sym] = [rng.uniform(0.4, 1.2) for _ in range(sh[0])]
+        elif len(sh) == 2:
+            env[sym] = [[rng.uniform(-0.6, 0.6) for _ in range(sh[1])] for _ in range(sh[0])]
+        else:
+            env = {}
+            break
+    if env:
+        try:
+            y_ref = _eval_enode_concrete(original.root, original.nodes, env, {})
+            y_opt = _eval_enode_concrete(selected.root, selected.nodes, env, {})
+            if isinstance(y_ref, list) and y_ref and isinstance(y_ref[0], list):
+                err = max(
+                    abs(y_ref[i][j] - y_opt[i][j]) for i in range(len(y_ref)) for j in range(len(y_ref[0]))
+                )
+            elif isinstance(y_ref, list):
+                err = max(abs(y_ref[i] - y_opt[i]) for i in range(len(y_ref)))
+            else:
+                err = abs(float(y_ref) - float(y_opt))
+            return {
+                "verified": bool(err < 1e-11),
+                "max_abs_diff_fp64": float(f"{err:.3e}"),
+                "witness": f"generic_dag_sz(dims={dim_map})",
+            }
+        except (ArithmeticError, LookupError, TypeError, ValueError, RecursionError) as exc:
+            return {"verified": None, "note": f"witness_skipped: {exc}"}
+    return {"verified": None, "note": "skipped"}

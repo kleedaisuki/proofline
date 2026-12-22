@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from proofline._native.codegen import fx_reduction_launch
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
-from proofline.compiler.lowering.types import _next_pow2
 from proofline.hardware.arch_specs import get_arch_capability
 from proofline.hardware.devices import GPU
 
@@ -30,8 +30,7 @@ def _emit_rowwise_reduction_kernel(
     fast_sfu = bool(prec["fast_math_sfu"])
     eff_dtype = str(prec["dtype"])
 
-    block_n = min(4096, max(16, _next_pow2(hidden_dim)))
-    num_warps = 4 if block_n <= 1024 else 8
+    block_n, num_warps = fx_reduction_launch(hidden_dim)
 
     ext_tensors: list[tuple[Any, str, str]] = []
     ext_node_to_param: dict[Any, tuple[str, str]] = {}

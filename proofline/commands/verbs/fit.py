@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 
-from proofline.commands.fitting import FitRequest, ServingPlan, fit
+from proofline.host.serving import FitRequest, ServingPlan, fit
 from proofline.commands.options import CommandParser
 
 

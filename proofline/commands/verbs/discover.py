@@ -8,7 +8,7 @@ import os
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import _parse_single_gpu_spec
+from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.commands.options import CommandParser
 from proofline.commands.verbs.arguments import (
     _materialize_fx_cli_inputs,
@@ -335,7 +335,7 @@ def _cmd_discover(argv: list[str]) -> None:
             with open(a.out, "w", encoding="utf-8") as fh:
                 fh.write(str(rep["code"]))
     else:
-        from proofline.commands.models import _instantiate_model
+        from proofline.host.models import _instantiate_model
 
         _lbl, mod = _instantiate_model(a.target, meta_init=False)
         ex_in: Any = _materialize_fx_cli_inputs(str(a.input))

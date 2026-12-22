@@ -8,7 +8,7 @@ import json
 import sys
 from dataclasses import replace
 
-from proofline.commands.application import (
+from proofline.host.analysis import (
     CheckRequest,
     Comparison,
     _suppress_faketensor_logs,

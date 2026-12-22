@@ -79,49 +79,6 @@ def _is_pure_deterministic_op(n: OpNode) -> bool:
     return nm in _PURE_EVAL_HOIST_OPS
 
 
-def _detect_eval_invariant_nodes(
-    nodes: list[OpNode],
-    *,
-    exclude_trainable_params: bool = False,
-) -> set[int]:
-    """Identify pure, deterministic parameter/constant-only subgraphs hoistable once under `eval, no_grad`.
-
-    When `exclude_trainable_params=True` (used for `eval_mode=True, include_backward=True` such as
-    frozen-BN finetuning), any node touching a trainable parameter (`requires_grad_param=True`) or
-    depending transitively on one is strictly excluded from eval hoisting.
-    """
-    inv: set[int] = set()
-    by_id = {n.id: n for n in nodes}
-    const_gen_names = {"ones", "zeros", "full", "arange", "triu", "tril", "linspace", "eye"}
-    for n in nodes:
-        if not _is_pure_deterministic_op(n):
-            continue
-        if exclude_trainable_params and (n.requires_grad_param or n.attrs.get("has_trainable_param", False)):
-            continue
-        if n.attrs.get("eval_param_only", False) and not n.attrs.get("has_external_input", False):
-            inv.add(n.id)
-            continue
-        if not n.parents and not n.attrs.get("has_external_input", True) and n.name.lower() in const_gen_names:
-            inv.add(n.id)
-            continue
-        if n.parents and not n.attrs.get("has_external_input", False) and all(p in inv for p in n.parents):
-            inv.add(n.id)
-    changed = True
-    while changed:
-        changed = False
-        for nid in list(inv):
-            nd = by_id[nid]
-            if (
-                not _is_pure_deterministic_op(nd)
-                or (exclude_trainable_params and (nd.requires_grad_param or nd.attrs.get("has_trainable_param", False)))
-                or nd.attrs.get("has_external_input", False)
-                or any(p not in inv for p in nd.parents)
-            ):
-                inv.discard(nid)
-                changed = True
-    return inv
-
-
 def _conv_effective_radius(n: OpNode) -> tuple[int, int]:
     kh = int(n.attrs.get("kh", 1))
     kw = int(n.attrs.get("kw", 1))
@@ -216,30 +173,3 @@ def _node_role(n: OpNode) -> tuple[str, int]:
 def _is_fft_op(n: OpNode) -> bool:
     nm = n.name.lower()
     return n.kind == "fft" or any(tok in nm for tok in _FFT_TOKENS)
-
-
-def _compatible_cublas_siblings(a: OpNode, b: OpNode) -> bool:
-    """Return True iff `a` and `b` are compatible horizontal cuBLAS sibling projections on the exact same input view."""
-    sig_a = a.attrs.get("input_root_sig")
-    sig_b = b.attrs.get("input_root_sig")
-    if sig_a is None or sig_b is None or sig_a != sig_b:
-        return False
-    # Both must be linear or 1x1 conv projections with matching reduction/batch dimensions
-    is_lin_a = bool(a.attrs.get("is_linear"))
-    is_lin_b = bool(b.attrs.get("is_linear"))
-    is_1x1_a = bool(a.attrs.get("is_pointwise_1x1"))
-    is_1x1_b = bool(b.attrs.get("is_pointwise_1x1"))
-    if is_lin_a and is_lin_b:
-        return (
-            a.attrs.get("batch") == b.attrs.get("batch")
-            and a.attrs.get("m") == b.attrs.get("m")
-            and a.attrs.get("k") == b.attrs.get("k")
-        )
-    if is_1x1_a and is_1x1_b:
-        return (
-            a.attrs.get("batch") == b.attrs.get("batch")
-            and a.attrs.get("c_in") == b.attrs.get("c_in")
-            and a.attrs.get("h_out") == b.attrs.get("h_out")
-            and a.attrs.get("w_out") == b.attrs.get("w_out")
-        )
-    return False

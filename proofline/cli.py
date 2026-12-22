@@ -7,14 +7,14 @@ import sys
 from typing import TYPE_CHECKING
 
 # These names have long been used directly by callers and by custom operator tools.
-from proofline.commands.models import _CLI_DTYPE_MAP as _CLI_DTYPE_MAP
-from proofline.commands.models import _instantiate_model as _instantiate_model
+from proofline.host.models import _CLI_DTYPE_MAP as _CLI_DTYPE_MAP
+from proofline.host.models import _instantiate_model as _instantiate_model
 from proofline.commands.models import (
     _parse_parallel_strategy as _parse_parallel_strategy,
 )
-from proofline.commands.models import _split_spec_and_call as _split_spec_and_call
-from proofline.commands.models import load_target as load_target
-from proofline.commands.models import parse_input_spec as parse_input_spec
+from proofline.host.models import _split_spec_and_call as _split_spec_and_call
+from proofline.host.models import load_target as load_target
+from proofline.host.models import parse_input_spec as parse_input_spec
 from proofline.commands.summaries import _fmt_strategy as _fmt_strategy
 from proofline.commands.summaries import (
     _print_distributed_summary as _print_distributed_summary,
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 
 def _resolve_llm_config(spec: str, *, allow_hub: bool = False) -> LLMConfig:
-    from proofline.commands.targets import resolve_target
+    from proofline.host.targets import resolve_target
     from proofline.serving.models import resolve_llm_config
 
     return resolve_llm_config(resolve_target(spec, None).spec, allow_hub=allow_hub)

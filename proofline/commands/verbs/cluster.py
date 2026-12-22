@@ -8,9 +8,9 @@ import math
 import os
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import _parse_single_gpu_spec
+from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.commands.options import CommandParser
-from proofline.commands.targets import Target, resolve_target
+from proofline.host.targets import Target, resolve_target
 from proofline.commands.verbs.arguments import (
     _parse_cli_float_bounds,
     _parse_cli_ge1_float,

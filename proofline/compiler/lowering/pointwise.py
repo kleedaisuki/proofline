@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from proofline._native.codegen import fx_pointwise_launch
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
-from proofline.compiler.lowering.types import _next_pow2, _prod, _safe_ident
+from proofline.compiler.lowering.types import _prod, _safe_ident
 from proofline.hardware.arch_specs import get_arch_capability
 from proofline.hardware.devices import GPU
 
@@ -22,8 +23,7 @@ def _emit_pointwise_dag_kernel(
     shape = tuple(int(d) for d in group["shape"])
     last_dim = int(shape[-1]) if shape else 1
     n_elem = _prod(shape) if shape else 1
-    block_size = min(1024, max(64, _next_pow2(min(n_elem, 1024))))
-    num_warps = 4 if block_size <= 512 else 8
+    block_size, num_warps = fx_pointwise_launch(n_elem)
     fast_sfu = bool(prec["fast_math_sfu"])
     eff_dtype = str(prec["dtype"])
     cap = get_arch_capability(dev)

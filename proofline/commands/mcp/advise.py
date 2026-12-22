@@ -56,7 +56,7 @@ def description() -> dict[str, Any]:
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.advisor import advise_gguf_graph, advise_torch_graph
 
     target, input_spec, gpu_spec, dtype, include_backward = _parse_advise_args(args)

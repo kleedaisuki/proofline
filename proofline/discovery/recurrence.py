@@ -5,7 +5,8 @@ from __future__ import annotations
 import ast
 import math
 import random
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from proofline._native.hardware import score
 from proofline._utils import strict_int as _strict_int
@@ -20,6 +21,17 @@ from proofline.discovery.stability import (
     check_algebraic_stability,
 )
 from proofline.hardware.devices import GPU, dtype_bytes
+
+if TYPE_CHECKING:
+    from proofline._native import scans
+
+
+def _scan_search() -> scans.Search:
+    from proofline._native import scans
+
+    return scans.Search(
+        dict(ALGEBRA["recurrence"]), SCAN_COSTS["sequential"], SCAN_COSTS["blelloch"], SCAN_COSTS["chunked"]
+    )
 
 
 def _render_chunkwise_ssd_triton(seq_len: int, hidden_dim: int, state_dim: int, chunk_size: int) -> str:
@@ -150,7 +162,6 @@ def analyze_semiring_and_recurrence(
     f_eff = float(dev.peak_flops(dk))
     bw = float(dev.BW)
     inputs: tuple[float, ...] = (bsz, t_len, d_hid, n_st, b_elem)
-    step_us_graph: float = dev.tau_graph * 1e6
 
     def _time(model: ScanCost, frame: tuple[float, ...]) -> float:
         work: float = model.work.evaluate(frame)
@@ -278,112 +289,50 @@ def analyze_semiring_and_recurrence(
     rhs = _comp(_comp(p3, p2), p1)
     assoc_err = max(abs(lhs[0] - rhs[0]), abs(lhs[1] - rhs[1]))
 
-    # Compare 3 exact equivalent algorithms:
-    # 1. Sequential per-token state recurrence: depth = T
-    #    Per step: state update h_t = a_t * h_{t-1} + b_t * x_t (D * N elements) + readout c_t^T h_t
-    sequential: ScanCost = SCAN_COSTS["sequential"]
-    seq_exec_step_us: float = _time(sequential, inputs)
-    seq_lp = plan_launch_strategy(
-        seq_exec_step_us,
-        dev,
-        num_kernels_in_chain=t_len,
-        static_shapes=True,
-        can_fuse_megakernel=True,
-        smem_union_kb=sequential.scratch.evaluate(inputs) / 1024.0,
+    # The native use case prices all three algorithm families against the
+    # same hardware and launch policy. The host only renders their names.
+    from proofline.compiler.forge.launches import _launch_inputs
+    from proofline.config import current_config
+
+    search: scans.Search = current_config().memoize(_scan_search)
+    decision: scans.Selection = search.plan(
+        bsz, t_len, d_hid, n_st, b_elem, f_eff, bw, dev.sm_sram_bytes, *_launch_inputs(dev)
     )
-    reg_map = {r["regime"]: float(r["total_wall_us"]) for r in seq_lp["regimes"]}
-    seq_eager_us = reg_map["eager_triton_python"]
-    seq_graph_us = reg_map["cuda_graph_capture"]
-    seq_mega_us = float(seq_lp["recommended_wall_us"])
-
-    # 2. Blelloch Parallel Prefix Scan: depth = 2 * ceil(log2(T)), work = 2 * W_seq
-    log_t = max(1, int(math.ceil(math.log2(t_len))))
-    blelloch_depth = 2 * log_t
-    blelloch_wall_us: float = _time(
-        SCAN_COSTS["blelloch"],
-        (*inputs, blelloch_depth, policy["scan_min_sync_us"], step_us_graph, policy["scan_sync_factor"]),
+    chunk_cands: list[dict[str, Any]] = [
+        {
+            "chunk_size": row.size,
+            "num_chunks": row.blocks,
+            "smem_feasible": row.feasible,
+            "smem_need_kb": round(row.scratch / 1024.0, 2),
+            "flops": row.work,
+            "hbm_bytes": row.traffic,
+            "arithmetic_intensity": round(row.work / max(row.traffic, 1.0), 2),
+            "wall_us": row.wall_us,
+        }
+        for row in decision.chunks
+    ]
+    best_chunk: dict[str, Any] = chunk_cands[decision.preferred_chunk]
+    labels: tuple[str, ...] = (
+        "sequential_eager",
+        "sequential_cuda_graph",
+        "sequential_persistent_megakernel",
+        "blelloch_parallel_prefix_scan",
+        f"chunkwise_ssd_dual_C{best_chunk['chunk_size']}",
     )
-
-    # Evaluate the configured SSD sweep in four native passes over a shared frame.
-    chunked: ScanCost = SCAN_COSTS["chunked"]
-    sizes: list[int] = [c for c in policy["chunks"] if c <= t_len]
-    if not sizes:
-        # The generated implementation pads the last chunk, including a single
-        # padded block when a custom domain starts above the sequence length.
-        sizes.append(min(policy["chunks"]))
-    frames: list[tuple[float, ...]] = [
-        (
-            *inputs,
-            size,
-            (t_len + size - 1) // size,
-            policy["state_tile_cap"],
-            policy["chunk_launches"],
-            step_us_graph,
-            policy["chunk_overhead_us"],
-        )
-        for size in sizes
+    options: list[dict[str, Any]] = [
+        {
+            "algorithm": labels[entry.scheme],
+            "depth": entry.depth,
+            "wall_us": entry.wall_us,
+            "uses_tensor_cores": entry.scheme == 4,
+            **({"feasible": False} if not entry.feasible else {}),
+        }
+        for entry in decision.alternatives
     ]
-    chunk_cands: list[dict[str, Any]] = []
-    for c_sz, fl_tot, hbm_io, smem_need_b, launch_us in zip(
-        sizes,
-        chunked.work.evaluate_many(frames),
-        chunked.traffic.evaluate_many(frames),
-        chunked.scratch.evaluate_many(frames),
-        chunked.overhead_us.evaluate_many(frames),
-        strict=True,
-    ):
-        if min(fl_tot, hbm_io, smem_need_b, launch_us) < 0:
-            raise ValueError(f"{kind}: negative cost for chunk size {c_sz}")
-        wall_us: float = score(fl_tot, hbm_io, 0, f_eff, bw, 0) * 1e6 + launch_us
-        chunk_cands.append(
-            {
-                "chunk_size": c_sz,
-                "num_chunks": (t_len + c_sz - 1) // c_sz,
-                "smem_feasible": smem_need_b <= dev.sm_sram_bytes,
-                "smem_need_kb": round(smem_need_b / 1024.0, 2),
-                "flops": fl_tot,
-                "hbm_bytes": hbm_io,
-                "arithmetic_intensity": round(fl_tot / max(hbm_io, 1.0), 2),
-                "wall_us": round(wall_us, 4),
-            }
-        )
-
-    feasible_chunks = [c for c in chunk_cands if c["smem_feasible"]] or chunk_cands
-    best_chunk = min(feasible_chunks, key=lambda c: c["wall_us"])
-
-    options = [
-        {
-            "algorithm": "sequential_eager",
-            "depth": t_len,
-            "wall_us": round(seq_eager_us, 4),
-            "uses_tensor_cores": False,
-        },
-        {
-            "algorithm": "sequential_cuda_graph",
-            "depth": t_len,
-            "wall_us": round(seq_graph_us, 4),
-            "uses_tensor_cores": False,
-        },
-        {
-            "algorithm": "sequential_persistent_megakernel",
-            "depth": t_len,
-            "wall_us": round(seq_mega_us, 4),
-            "uses_tensor_cores": False,
-        },
-        {
-            "algorithm": "blelloch_parallel_prefix_scan",
-            "depth": blelloch_depth,
-            "wall_us": round(blelloch_wall_us, 4),
-            "uses_tensor_cores": False,
-        },
-        {
-            "algorithm": f"chunkwise_ssd_dual_C{best_chunk['chunk_size']}",
-            "depth": int(best_chunk["num_chunks"]),
-            "wall_us": float(best_chunk["wall_us"]),
-            "uses_tensor_cores": True,
-        },
-    ]
-    winner = min(options, key=lambda o: o["wall_us"])
+    winner: dict[str, Any] = options[decision.winner]
+    seq_eager_us: float = options[0]["wall_us"]
+    seq_graph_us: float = options[1]["wall_us"]
+    blelloch_depth: int = options[3]["depth"]
     stab = check_algebraic_stability("chunkwise_ssd_dual", dk, matrix_size=t_len)
 
     scaffold_code: str | None = None

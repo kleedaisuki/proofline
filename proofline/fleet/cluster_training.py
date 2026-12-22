@@ -1,12 +1,12 @@
-"""Python chooses legal layouts and checkpoint paths. Native execution prices each batch."""
+"""Translate configured workloads into native cluster studies and present ranked decisions."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
-from itertools import product
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
+from proofline._native import cluster_training as native
 from proofline._native import fleet as kernel
 from proofline._utils import sanitize_json as _sanitize_json
 from proofline._utils import strict_bool as _strict_bool
@@ -61,56 +61,14 @@ class Snapshot(NamedTuple):
     asynchronous: bool
 
 
-def _snapshot(
-    ranks: int, topo: ClusterTopologySpec, storage: ClusterStorageSpec, rel: ClusterReliabilitySpec
-) -> Snapshot:
-    fs: float = min(ranks * storage.parallel_fs_bw_gbs_per_gpu, storage.parallel_fs_cluster_cap_gbs)
-    if rel.checkpoint_mode == "sync_object_store":
-        return Snapshot(
-            min(ranks * storage.object_store_bw_gbs_per_gpu, storage.object_store_cluster_cap_gbs),
-            storage.object_store_ttfb_ms / 1e3,
-            False,
-        )
-    if rel.checkpoint_mode == "sync_parallel_fs":
-        return Snapshot(fs, storage.parallel_fs_open_us / 1e6, False)
-    if rel.checkpoint_mode == "async_local_nvme":
-        nodes: int = (ranks - 1) // topo.ranks_per_node + 1
-        fs = min(fs, nodes * storage.local_nvme_bw_gbs_per_node)
-    return Snapshot(fs, rel.async_snapshot_pause_s, True)
-
-
 @dataclass(frozen=True, slots=True)
 class Plan:
-    model: kernel.Model
-    device: kernel.Device
+    study: native.Study
     topology: ClusterTopologySpec
     storage: ClusterStorageSpec
     reliability: ClusterReliabilitySpec
-    policy: profiles.Training
     run: Run
     usable: float
-
-    def solve(self, layouts: Sequence[Layout]) -> list[kernel.Step]:
-        return kernel.train(
-            self.model,
-            self.device,
-            profiles.network(self.topology),
-            self.run,
-            self.policy,
-            self.reliability,
-            _snapshot(self.run.ranks, self.topology, self.storage, self.reliability),
-            layouts,
-        )
-
-    def report(self, step: kernel.Step, gpu: GPU) -> dict[str, Any]:
-        return _step_metrics(
-            step,
-            gpu,
-            self.run.ranks,
-            self.run.sequence * self.run.batch,
-            self.usable,
-            self.reliability,
-        )
 
 
 def _plan(
@@ -149,55 +107,46 @@ def _plan(
         a.stored,
         a.weight_reads,
     )
-    return Plan(
+    study: native.Study = native.Study(
         native_model(cfg, quant),
         native_device(gpu, quant, reserve),
+        profiles.network(topology),
+        run,
+        policy,
+        reliability,
+        storage,
+        gpu.hourly_usd,
+    )
+    return Plan(
+        study,
         topology,
         storage,
         reliability,
-        policy,
         run,
         gpu.usable_vram_bytes(reserve_gib=reserve),
     )
 
 
-def _economics(rate: float, ranks: int, gpu: GPU) -> tuple[float, float, float]:
-    days: float = 1e12 / max(rate, 1e-9) / 86400
-    hourly: float = ranks * gpu.hourly_usd
-    return days, hourly, days * 24 * hourly
+_BREAKDOWN: tuple[str, ...] = (
+    "compute",
+    "hbm_and_opt",
+    "tp_comm_exposed",
+    "ep_comm_exposed",
+    "cp_comm_exposed",
+    "pp_bubble_and_p2p",
+    "dp_fsdp_exposed",
+    "straggler_tail",
+    "fault_and_checkpoint_ettr_equiv",
+)
 
 
-def _step_metrics(
-    s: kernel.Step,
-    gpu: GPU,
-    world_size: int,
-    global_tokens_step: int,
-    usable_vram_b: float,
-    rel: ClusterReliabilitySpec,
-) -> dict[str, Any]:
+def _step_metrics(plan: Plan, estimate: native.Estimate) -> dict[str, Any]:
+    s: kernel.Step = estimate.step
     r: kernel.Reliability = s.reliability
-    tok_s_goodput: float = s.goodput
-    days_per_1t, fleet_hourly_usd, usd_per_1t = _economics(tok_s_goodput, world_size, gpu)
-    straggler_tax_ms: float = s.elapsed_ms - s.ideal_ms
-    # Dominant cluster bottleneck breakdown (all in ms/step equivalent, including amortized ETTR tax)
-    ettr_equiv_tax_ms = s.elapsed_ms * (1.0 / max(r.ettr, 1e-6) - 1.0)
-    breakdown_ms = {
-        "compute": round((s.compute_us * s.micro_batches) / 1e3, 3),
-        "hbm_and_opt": round((s.hbm_us * s.micro_batches + s.optimizer_us) / 1e3, 3),
-        "tp_comm_exposed": round((s.tp_us * s.micro_batches) / 1e3, 3),
-        "ep_comm_exposed": round((s.ep_us * s.micro_batches) / 1e3, 3),
-        "cp_comm_exposed": round((s.cp_us * s.micro_batches) / 1e3, 3),
-        "pp_bubble_and_p2p": round((s.bubble_us + s.pp_us * s.micro_batches) / 1e3, 3),
-        "dp_fsdp_exposed": round(s.dp_us / 1e3, 3),
-        "straggler_tail": round(straggler_tax_ms, 3),
-        "fault_and_checkpoint_ettr_equiv": round(ettr_equiv_tax_ms, 3),
-    }
-    dominant = max(breakdown_ms, key=breakdown_ms.__getitem__)
-
     return {
-        "fits_vram": s.vram <= usable_vram_b,
+        "fits_vram": estimate.fits,
         "vram_per_gpu_GiB": round(s.vram / _GIB, 3),
-        "usable_vram_per_gpu_GiB": round(usable_vram_b / _GIB, 3),
+        "usable_vram_per_gpu_GiB": round(plan.usable / _GIB, 3),
         "vram_breakdown_GiB": {
             "weights": round(s.weights / _GIB, 3),
             "grads": round(s.gradients / _GIB, 3),
@@ -206,7 +155,7 @@ def _step_metrics(
         },
         "num_microbatches": s.micro_batches,
         "micro_batch_seqs": s.micro_batch,
-        "global_tokens_per_step": global_tokens_step,
+        "global_tokens_per_step": plan.run.sequence * plan.run.batch,
         "sm_avail_ratio": round(s.sm_fraction, 4),
         "pipeline_bubble_pct": round(s.bubble_fraction * 100.0, 2),
         "ep_tiers_crossed": tiers(s.ep),
@@ -225,16 +174,16 @@ def _step_metrics(
         "ettr_pct": round(r.ettr * 100.0, 2),
         "effective_goodput_mfu_pct": round(s.mfu * r.ettr, 2),
         "tokens_per_sec_step": round(s.tokens_per_second, 1),
-        "tokens_per_sec_cluster_goodput": round(tok_s_goodput, 1),
-        "days_per_1t_tokens": round(days_per_1t, 3),
-        "fleet_hourly_usd": round(fleet_hourly_usd, 2),
-        "usd_per_1t_tokens": round(usd_per_1t, 2),
+        "tokens_per_sec_cluster_goodput": round(s.goodput, 1),
+        "days_per_1t_tokens": round(estimate.days, 3),
+        "fleet_hourly_usd": round(estimate.hourly, 2),
+        "usd_per_1t_tokens": round(estimate.cost, 2),
         "reliability": {
             "num_nodes": r.nodes,
             "mtbf_hours": round(r.mtbf_hours, 3),
             "expected_interrupts_per_day": round(24.0 / max(r.mtbf_hours, 1e-6), 3),
             "unique_checkpoint_GiB": round(r.snapshot_bytes / _GIB, 2),
-            "checkpoint_mode": rel.checkpoint_mode,
+            "checkpoint_mode": plan.reliability.checkpoint_mode,
             "checkpoint_stall_s": round(r.stall_seconds, 2),
             "checkpoint_bg_drain_s": round(r.drain_seconds, 2),
             "async_drain_overrun": r.drain_seconds > r.active_min * 60.0,
@@ -243,105 +192,37 @@ def _step_metrics(
             "ckpt_overhead_pct": round(r.overhead * 100.0, 3),
             "fault_recovery_overhead_pct": round(r.recovery * 100.0, 3),
         },
-        "step_breakdown_ms": breakdown_ms,
-        "dominant_bottleneck": dominant,
+        "step_breakdown_ms": dict(zip(_BREAKDOWN, estimate.breakdown, strict=True)),
+        "dominant_bottleneck": _BREAKDOWN[estimate.dominant],
     }
 
 
 def _roi_levers(
-    plan: Plan, layout: Layout, base: Mapping[str, Any], gpu: GPU
+    plan: Plan, impacts: Sequence[native.Impact], policy: profiles.Roi | None
 ) -> list[dict[str, Any]]:
-    """Price isolated changes against the same immutable model and layout."""
-    policy: profiles.Roi = profiles.roi()
-    topology: ClusterTopologySpec = plan.topology
-    rel: ClusterReliabilitySpec = plan.reliability
-    run: Run = plan.run
-    baseline_rate: float = base["tokens_per_sec_cluster_goodput"]
-    baseline_cost: float = base["usd_per_1t_tokens"]
-    levers: list[dict[str, Any]] = []
-
-    def price(
-        key: str, description: str, scenario: Plan = plan, candidate: Layout = layout
-    ) -> None:
-        step: kernel.Step = scenario.solve([candidate])[0]
-        rate: float = round(step.goodput, 1)
-        _, _, cost = _economics(step.goodput, run.ranks, gpu)
-        levers.append(
-            {
-                "lever_id": key,
-                "action": description,
-                "goodput_gain_pct": round((rate / max(baseline_rate, 1e-9) - 1.0) * 100.0, 2),
-                "new_goodput_mfu_pct": round(step.mfu * step.reliability.ettr, 2),
-                "saved_usd_per_1t_tokens": round(baseline_cost - round(cost, 2), 2),
-                "fits_vram": step.vram <= scenario.usable,
-            }
-        )
-
-    price(
-        "kernel_compute_plus_10pct",
-        f"Optimize GEMM/Attention kernels ({policy.compute_scale - 1:+.0%} sustained compute)",
-        replace(plan, run=run._replace(efficiency=policy.compute_scale)),
-    )
-    if layout.pipeline_schedule != "dualpipe" and layout.pp >= 2:
-        price(
-            "enable_dualpipe",
-            "Adopt DualPipe bidirectional pipeline overlap",
-            candidate=layout._replace(pipeline_schedule="dualpipe"),
-        )
-    if layout.ep > 1 and not layout.deepep_overlap:
-        price(
-            "enable_deepep_overlap",
-            "Adopt DeepEP async dispatch/combine overlap",
-            candidate=layout._replace(deepep_overlap=True),
-        )
-    if layout.ep > 1 and run.skew > policy.target_skew:
-        price(
-            "reduce_moe_skew",
-            f"Improve MoE router load balance (skew {run.skew:.2f} -> {policy.target_skew:.2f})",
-            replace(plan, run=run._replace(skew=policy.target_skew)),
-        )
-    if (
-        topology.spine_oversubscription > policy.upgrade_above
-        or topology.ecmp_collision_derate < policy.upgrade_below
-    ):
-        nonblocking: ClusterTopologySpec = replace(
-            topology,
-            name=f"{topology.name}_nonblocking",
-            spine_oversubscription=1,
-            ecmp_collision_derate=policy.target_derate,
-            pfc_congestion_penalty=policy.target_penalty,
-        )
-        price(
-            "upgrade_spine_nonblocking",
-            "Upgrade Clos spine to 1:1 non-blocking adaptive routing",
-            replace(plan, topology=nonblocking),
-        )
-    if rel.rank_jitter_cv > policy.jitter_threshold:
-        stable: ClusterReliabilitySpec = replace(
-            rel,
-            rank_jitter_cv=rel.rank_jitter_cv * policy.jitter_scale,
-            heavy_tail_prob_per_gpu_step=rel.heavy_tail_prob_per_gpu_step * policy.jitter_scale,
-        )
-        price(
-            "cut_straggler_jitter_50pct",
-            f"Mitigate stragglers (lock clocks/GC/telemetry, {policy.jitter_scale - 1:+.0%} jitter)",
-            replace(plan, reliability=stable),
-        )
-    if rel.checkpoint_mode.startswith("sync_"):
-        price(
-            "switch_async_nvme_ckpt",
-            "Switch blocking sync checkpoints to async local-NVMe staging",
-            replace(plan, reliability=replace(rel, checkpoint_mode="async_local_nvme")),
-        )
-    if rel.restart_recovery_min > policy.recovery_threshold_min:
-        price(
-            "fast_spare_recovery_3min",
-            f"Hot-spare elastic recovery ({rel.restart_recovery_min:.0f}m -> {policy.target_recovery_min:g}m restart)",
-            replace(
-                plan, reliability=replace(rel, restart_recovery_min=policy.target_recovery_min)
-            ),
-        )
-    return sorted(levers, key=lambda row: row["goodput_gain_pct"], reverse=True)
+    if policy is None:
+        return []
+    descriptions: dict[str, str] = {
+        "kernel_compute_plus_10pct": f"Optimize GEMM/Attention kernels ({policy.compute_scale - 1:+.0%} sustained compute)",
+        "enable_dualpipe": "Adopt DualPipe bidirectional pipeline overlap",
+        "enable_deepep_overlap": "Adopt DeepEP async dispatch/combine overlap",
+        "reduce_moe_skew": f"Improve MoE router load balance (skew {plan.run.skew:.2f} -> {policy.target_skew:.2f})",
+        "upgrade_spine_nonblocking": "Upgrade Clos spine to 1:1 non-blocking adaptive routing",
+        "cut_straggler_jitter_50pct": f"Mitigate stragglers (lock clocks/GC/telemetry, {policy.jitter_scale - 1:+.0%} jitter)",
+        "switch_async_nvme_ckpt": "Switch blocking sync checkpoints to async local-NVMe staging",
+        "fast_spare_recovery_3min": f"Hot-spare elastic recovery ({plan.reliability.restart_recovery_min:.0f}m -> {policy.target_recovery_min:g}m restart)",
+    }
+    return [
+        {
+            "lever_id": impact.lever,
+            "action": descriptions[impact.lever],
+            "goodput_gain_pct": impact.gain,
+            "new_goodput_mfu_pct": round(impact.mfu, 2),
+            "saved_usd_per_1t_tokens": round(impact.saved, 2),
+            "fits_vram": impact.fits,
+        }
+        for impact in impacts
+    ]
 
 
 def _strategy(layout: Layout, run: Run, activation: str) -> dict[str, Any]:
@@ -355,15 +236,15 @@ def _strategy(layout: Layout, run: Run, activation: str) -> dict[str, Any]:
 
 def _training_report(
     plan: Plan,
-    layout: Layout,
-    step: kernel.Step,
+    estimate: native.Estimate,
+    impacts: Sequence[native.Impact],
     cfg: LLMConfig,
     gpu: GPU,
     quant: LLMQuantSpec,
     activation: str,
-    include_roi: bool,
+    roi: profiles.Roi | None,
 ) -> dict[str, Any]:
-    metrics: dict[str, Any] = plan.report(step, gpu)
+    metrics: dict[str, Any] = _step_metrics(plan, estimate)
     return _sanitize_json(
         {
             "kind": "cluster_training",
@@ -371,11 +252,11 @@ def _training_report(
             "device": gpu.name,
             "quant_label": quant.label,
             "world_size": plan.run.ranks,
-            "strategy": _strategy(layout, plan.run, activation),
+            "strategy": _strategy(Layout(*estimate.layout), plan.run, activation),
             "topology": plan.topology.to_dict(),
             "storage": plan.storage.to_dict(),
             **metrics,
-            "roi_levers": _roi_levers(plan, layout, metrics, gpu) if include_roi else [],
+            "roi_levers": _roi_levers(plan, impacts, roi),
             "provenance": "DERIVED_AND_ESTIMATED",
         }
     )
@@ -462,30 +343,12 @@ def analyze_cluster_training(
             f"pipeline_schedule must be one of {_PIPELINE_SCHEDULES}, got {pipeline_schedule!r}"
         )
 
-    model_parallel = tp_v * pp_v * cp_v
-    if dp is None:
-        if ws % model_parallel != 0:
-            raise ValueError(f"world_size={ws} must be divisible by tp*pp*cp={model_parallel}")
-        dp_v = ws // model_parallel
-    else:
-        dp_v = _strict_int(dp, "dp", min_val=1)
-        if dp_v * model_parallel != ws:
-            raise ValueError(f"dp*tp*pp*cp ({dp_v * model_parallel}) must equal world_size ({ws})")
-
-    if ep_v > 1:
-        if not cfg.is_moe:
-            raise ValueError("ep > 1 requires an MoE LLMConfig")
-        if (dp_v * tp_v * cp_v) % ep_v != 0:
-            raise ValueError(f"ep={ep_v} must divide dp*tp*cp={dp_v * tp_v * cp_v}")
-        if cfg.n_routed_experts % ep_v != 0:
-            raise ValueError(f"ep={ep_v} must divide n_routed_experts={cfg.n_routed_experts}")
-
+    dp_v: int = 0 if dp is None else _strict_int(dp, "dp", min_val=1)
     g = _resolve_gpu(gpu)
     topo = infer_cluster_topology(g, topology)
     stor = infer_cluster_storage(storage)
     rel = reliability or default_reliability()
     qspec = _coerce_quant_spec(quant)
-    eff_sp = sequence_parallel and (tp_v > 1)
 
     plan: Plan = _plan(
         cfg,
@@ -504,42 +367,23 @@ def analyze_cluster_training(
         reserve=vres_v,
     )
     layout: Layout = Layout(
-        dp_v, tp_v, pp_v, cp_v, ep_v, zero_v, pipeline_schedule, deepep_overlap, eff_sp
+        dp_v,
+        tp_v,
+        pp_v,
+        cp_v,
+        ep_v,
+        zero_v,
+        pipeline_schedule,
+        deepep_overlap,
+        sequence_parallel,
     )
+    roi: profiles.Roi | None = profiles.roi() if include_roi_levers else None
+    estimate: native.Estimate
+    impacts: list[native.Impact]
+    estimate, impacts = plan.study.analyze(layout, roi)
     return _training_report(
-        plan,
-        layout,
-        plan.solve([layout])[0],
-        cfg,
-        g,
-        qspec,
-        activation_checkpointing,
-        include_roi_levers,
+        plan, estimate, impacts, cfg, g, qspec, activation_checkpointing, roi
     )
-
-
-def _placements(cfg: LLMConfig, ranks: int, batch: int, policy: profiles.Search) -> list[Layout]:
-    """Cross configurable axes only where they describe distinct placements."""
-    candidates: list[Layout] = []
-    for tp, pp, cp in product(policy.tp, policy.pp, policy.cp):
-        width: int = tp * pp * cp
-        if cfg.n_q_heads % tp or pp > cfg.n_layers or ranks % width:
-            continue
-        dp: int = ranks // width
-        if dp > batch:
-            continue
-        for ep in policy.ep if cfg.is_moe else (1,):
-            if cfg.n_routed_experts % ep or (dp * tp * cp) % ep:
-                continue
-            choices = product(
-                policy.schedules if pp > 1 else ("1f1b",),
-                policy.zero if dp > 1 else (0,),
-                policy.overlap if ep > 1 else (False,),
-                policy.sequence_parallel if tp > 1 else (False,),
-            )
-            for sched, zero, asynchronous, sp in choices:
-                candidates.append(Layout(dp, tp, pp, cp, ep, zero, sched, asynchronous, sp))
-    return candidates
 
 
 def recommend_cluster_training(
@@ -577,7 +421,6 @@ def recommend_cluster_training(
     batch: int = _strict_int(global_batch_seqs, "global_batch_seqs", min_val=1)
     search: profiles.Search = profiles.search()
     spec: LLMQuantSpec = _coerce_quant_spec(quant)
-    layouts: list[Layout] = _placements(cfg, ws, batch, search)
 
     plan: Plan = _plan(
         cfg,
@@ -595,21 +438,18 @@ def recommend_cluster_training(
         checkpointing=search.activation,
         reserve=search.reserve_gib,
     )
-    steps: list[kernel.Step] = plan.solve(layouts)
-    usable: float = plan.usable
-    # Legacy tie-breaking uses reported (decimal-rounded) throughput and GiB.
-    fitting: list[int] = [i for i, s in enumerate(steps) if s.vram <= usable]
-    fitting.sort(key=lambda i: (-round(steps[i].goodput, 1), round(steps[i].vram / _GIB, 3)))
+    roi: profiles.Roi = profiles.roi()
+    ranking: native.Ranking = plan.study.recommend(search, k_top, roi)
     best: dict[str, Any] | None = None
     ranked: list[dict[str, Any]] = []
-    for index in fitting[:k_top]:
-        layout: Layout = layouts[index]
-
-        metrics: dict[str, Any] = plan.report(steps[index], g)
-        strategy: dict[str, Any] = _strategy(layout, plan.run, search.activation)
+    for estimate in ranking.top:
+        metrics: dict[str, Any] = _step_metrics(plan, estimate)
+        strategy: dict[str, Any] = _strategy(
+            Layout(*estimate.layout), plan.run, search.activation
+        )
         if best is None:
             best = _training_report(
-                plan, layout, steps[index], cfg, g, spec, search.activation, True
+                plan, estimate, ranking.impacts, cfg, g, spec, search.activation, roi
             )
         ranked.append(
             {
@@ -635,8 +475,8 @@ def recommend_cluster_training(
             "device": g.name,
             "topology": topo.name,
             "world_size": ws,
-            "num_candidates_evaluated": len(layouts),
-            "num_fitting": len(fitting),
+            "num_candidates_evaluated": ranking.evaluated,
+            "num_fitting": ranking.fitting,
             "best": best,
             "top_candidates": ranked,
         }
@@ -656,14 +496,21 @@ def prove_cluster_training_z3(
         min_goodput_mfu_pct = settings("cluster")["min_goodput_mfu"]
     if min_ettr is None:
         min_ettr = settings("cluster")["min_ettr"]
-    _strict_float(min_goodput_mfu_pct, "min_goodput_mfu_pct", min_val=0.0, max_val=100.0)
+    _strict_float(
+        min_goodput_mfu_pct, "min_goodput_mfu_pct", min_val=0.0, max_val=100.0
+    )
     _strict_float(min_ettr, "min_ettr", min_val=0.0, max_val=1.0)
     if max_usd_per_1t_tokens is not None:
         _strict_float(max_usd_per_1t_tokens, "max_usd_per_1t_tokens", exclusive_min=0.0)
     try:
         import z3
     except ImportError:
-        return {"z3_available": False, "status": "UNAVAILABLE", "feasible": None, "unsat_core": []}
+        return {
+            "z3_available": False,
+            "status": "UNAVAILABLE",
+            "feasible": None,
+            "unsat_core": [],
+        }
 
     s = z3.Solver()
     s.set(unsat_core=True)
@@ -682,19 +529,25 @@ def prove_cluster_training_z3(
     if require_tp_in_scale_up:
         s.assert_and_track(tp_deg <= su_size, z3.Bool("tp_within_scale_up_domain"))
     s.assert_and_track(
-        goodput_mfu >= z3.RealVal(str(min_goodput_mfu_pct)), z3.Bool("target_goodput_mfu_pct")
+        goodput_mfu >= z3.RealVal(str(min_goodput_mfu_pct)),
+        z3.Bool("target_goodput_mfu_pct"),
     )
-    s.assert_and_track(ettr_val >= z3.RealVal(str(min_ettr)), z3.Bool("target_min_ettr"))
+    s.assert_and_track(
+        ettr_val >= z3.RealVal(str(min_ettr)), z3.Bool("target_min_ettr")
+    )
     if max_usd_per_1t_tokens is not None:
         s.assert_and_track(
-            usd_1t <= z3.RealVal(str(max_usd_per_1t_tokens)), z3.Bool("target_max_usd_per_1t")
+            usd_1t <= z3.RealVal(str(max_usd_per_1t_tokens)),
+            z3.Bool("target_max_usd_per_1t"),
         )
 
     chk = s.check()
     core = sorted(str(c) for c in s.unsat_core()) if chk == z3.unsat else []
     return {
         "z3_available": True,
-        "status": "SAT" if chk == z3.sat else ("UNSAT" if chk == z3.unsat else "UNKNOWN"),
+        "status": "SAT"
+        if chk == z3.sat
+        else ("UNSAT" if chk == z3.unsat else "UNKNOWN"),
         "feasible": chk == z3.sat,
         "unsat_core": core,
         "checked_targets": {

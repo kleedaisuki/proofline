@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -186,3 +187,29 @@ def test_bad_axes_are_local_to_their_catalog(key: str, value: Any) -> None:
     with use_config({"catalogs": {"schedules": {"gemm": {key: value}}}}):
         with pytest.raises(ConfigError, match=rf"catalogs.schedules.gemm.*{key}"):
             solve_gemm_schedule(16, 16, 16)
+
+
+def test_static_witness_uses_full_precision_with_custom_ranking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The native witness and Z3 see the same full domain as the configured caller."""
+    options: dict[str, Any] = {
+        "tiles": [[16, 16], [32, 32]],
+        "block_k": [16],
+        "warps": [4],
+        "async_stages": [1, 2],
+        "modes": ["data_parallel", "split_k_two_stage"],
+        "split_k": [2],
+        "ranking": ["workspace", "wave"],
+    }
+    with use_config({"catalogs": {"schedules": {"gemm": options}}}):
+        oracle: dict[str, Any] = prove_schedule_z3(64, 128, 512, device="h100")
+        monkeypatch.setitem(sys.modules, "z3", None)
+        native: dict[str, Any] = prove_schedule_z3(64, 128, 512, device="h100")
+        assert native["solver"] == "static_fallback"
+        assert native["n_domain_candidates"] == oracle["n_domain_candidates"] == 8
+        assert native["witness_est_us_exact"] == oracle["witness_est_us_exact"]
+        latency: float = native["witness_est_us_exact"]
+        lower: float = math.nextafter(latency, 0.0)
+        assert prove_schedule_z3(64, 128, 512, device="h100", target_us=lower)["status"] == "UNSAT"
+        assert prove_schedule_z3(64, 128, 512, device="h100", target_us=latency)["status"] == "SAT"

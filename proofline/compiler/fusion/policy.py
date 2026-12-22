@@ -7,6 +7,7 @@ from dataclasses import dataclass, fields, replace
 from functools import lru_cache
 from typing import Any, Mapping
 
+from proofline._native.attention_forward import tile_space
 from proofline._native.fusion import TileSpace
 from proofline.config import Catalog
 
@@ -37,17 +38,7 @@ class AttentionPolicy:
     high_registers: int
 
     def space(self, *, backward: bool) -> TileSpace:
-        candidates: list[tuple[int, int, int]] = []
-        r: int
-        c: int
-        for r in self.rows:
-            for c in self.columns:
-                extent: int = max(r, c) if backward else r
-                threads: tuple[int, ...] = (
-                    (max(self.threads),) if extent >= self.wide_tile_threshold else self.threads
-                )
-                candidates.extend((r, c, t) for t in threads)
-        return TileSpace(candidates)
+        return tile_space(self.rows, self.columns, self.threads, self.wide_tile_threshold, backward)
 
 
 @dataclass(frozen=True, slots=True)

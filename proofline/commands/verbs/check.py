@@ -7,7 +7,7 @@ import contextlib
 import json
 import sys
 
-from proofline.commands.application import (
+from proofline.host.analysis import (
     CheckRequest,
     CheckResult,
     _suppress_faketensor_logs,

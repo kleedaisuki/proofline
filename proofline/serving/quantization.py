@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Any
 
 from proofline._compat import publish_records
-from proofline.config import Catalog, settings
+from proofline._native.encoding import Encoding
+from proofline.config import Catalog, current_config, settings
 from proofline.hardware.devices import GPU
 from proofline.hardware.formats import NumericFormat, format_spec
 
@@ -81,13 +83,10 @@ class LLMQuantSpec:
         ).name
 
     def for_device(self, gpu: GPU) -> LLMQuantSpec:
-        if (
-            self.kv_dtype is None
-            and not gpu.supports_bf16
-            and self.effective_kv_dtype == "bf16"
-        ):
-            return replace(self, kv_dtype="fp16")
-        return self
+        cache: str = native_encoding(self).effective_cache(gpu.supports_bf16)
+        return (
+            self if cache == self.effective_kv_dtype else replace(self, kv_dtype=cache)
+        )
 
     @property
     def label(self) -> str:
@@ -99,17 +98,10 @@ class LLMQuantSpec:
         return f"{tag}/KV-{self.effective_kv_dtype.upper()}"
 
     def software_dequant(self, gpu: GPU) -> bool:
-        capability: str = self.policy.native_capability
-        return bool(capability) and not getattr(gpu, capability)
+        return native_encoding(self).software(gpu.resource_profile())
 
     def weight_bytes_per_elem(self) -> float:
-        fmt: NumericFormat = _format(self.fmt)
-        size: float = fmt.storage_bytes
-        if self.sparse_24 and fmt.sparse:
-            size = 0.5 * size + self.policy.sparse_metadata_bytes
-        if self.group_size > 0:
-            size += self.policy.group_metadata_bytes / self.group_size
-        return size
+        return native_encoding(self).weight_bytes(_format(self.fmt).storage_bytes)
 
     def head_bytes_per_elem(self) -> float:
         if self.lm_head_dtype is None:
@@ -123,10 +115,38 @@ class LLMQuantSpec:
         return _format(self.effective_kv_dtype).storage_bytes
 
     def tensor_core_flops(self, gpu: GPU) -> float:
-        key: str = self.key
-        if self.software_dequant(gpu) or self.policy.weight_only:
-            key = "bf16" if gpu.supports_bf16 else "fp16"
-        return float(gpu.peak_flops(key, sparse_24=self.sparse_24))
+        return native_encoding(self).tensor_rate(gpu.resource_profile())
+
+
+def _encodings() -> Callable[[LLMQuantSpec], Encoding]:
+    @lru_cache(maxsize=256)
+    def prepare(spec: LLMQuantSpec) -> Encoding:
+        fmt: NumericFormat = _format(spec.fmt)
+        policy: QuantizationPolicy = spec.policy
+        return Encoding(
+            format=fmt.name,
+            cache_format=spec.effective_kv_dtype,
+            capability=policy.native_capability,
+            weight_only=policy.weight_only,
+            activation_bytes=fmt.activation_bytes,
+            group_metadata_bytes=policy.group_metadata_bytes,
+            sparse_metadata_bytes=policy.sparse_metadata_bytes,
+            unpack_cost=policy.unpack_cost,
+            sparse_capable=fmt.sparse,
+            group_size=max(0, spec.group_size),
+            sparse=spec.sparse_24,
+            explicit_cache=spec.kv_dtype is not None,
+            head_format=_format(spec.lm_head_dtype).name
+            if spec.lm_head_dtype is not None
+            else "",
+        )
+
+    return prepare
+
+
+def native_encoding(spec: LLMQuantSpec) -> Encoding:
+    """Resolve named storage and unpack conventions once per configuration."""
+    return current_config().memoize(_encodings)(spec)
 
 
 def _coerce_quant_spec(quant: LLMQuantSpec | str | None) -> LLMQuantSpec:

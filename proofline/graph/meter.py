@@ -15,14 +15,16 @@ bounds. Dynamic decisions and inferred operations appear in trace_assumptions.
 from __future__ import annotations
 
 import numbers
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import torch
 
+from proofline._native import analysis, stages
 from proofline.graph.aten import _classify_op as _classify_op
 from proofline.graph.aten import (
     _iter_tensors,
-    _short_op_name,
+    _short_op_name,  # noqa: F401 - trace adapters
 )
 from proofline.graph.aten import _op_flops as _op_flops
 from proofline.graph.aten import _prod as _prod
@@ -46,30 +48,11 @@ from proofline.graph.custom_ops import (
 from proofline.graph.custom_ops import meta_trace_guards as meta_trace_guards
 from proofline.graph.ir import ComputeDAG
 from proofline.graph.meta_inputs import TensorInputs
-from proofline.graph.trace import (
-    CompleteTrace,
-    PartialTrace,
-    TraceResult,
-    describe_trace,
-)
+from proofline.graph.stage_checks import StageCapture, check_dag, prepare
+from proofline.graph.stage_checks import parse_dtype as _parse_dtype  # noqa: F401
+from proofline.graph.stages import stage_policy, stage_target
+from proofline.graph.trace import TraceResult
 from proofline.hardware.devices import _dtype_key
-
-
-def _parse_dtype(dtype: Any) -> torch.dtype:
-    """Trace the configured execution format, keeping storage cost separate."""
-    from proofline.hardware.formats import NumericFormat, format_spec
-
-    if dtype is None:
-        return torch.float32
-    spec: NumericFormat | None = format_spec(dtype)
-    if spec is not None:
-        return {
-            "fp16": torch.float16, "bf16": torch.bfloat16,
-            "fp32": torch.float32, "fp64": torch.float64,
-        }[spec.trace_dtype]
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    raise ValueError(f"Unsupported dtype={dtype!r}")
 
 
 def _record_dynamic_op(op_tag: str) -> None:
@@ -245,23 +228,6 @@ def _merge_byte_intervals(ivs: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
-def _interval_overlap_bytes(a_ivs: list[tuple[int, int]], b_ivs: list[tuple[int, int]]) -> int:
-    if not a_ivs or not b_ivs:
-        return 0
-    i = j = 0
-    tot = 0
-    while i < len(a_ivs) and j < len(b_ivs):
-        s = max(a_ivs[i][0], b_ivs[j][0])
-        e = min(a_ivs[i][1], b_ivs[j][1])
-        if e > s:
-            tot += e - s
-        if a_ivs[i][1] < b_ivs[j][1]:
-            i += 1
-        else:
-            j += 1
-    return tot
-
-
 def CostMeter(*args: Any, **kwargs: Any):
     """Unified FakeTensor/Meta tracer alias backed by `autodiff_bounds._DAGTraceMeter`."""
     from proofline.graph.autodiff_bounds import _DAGTraceMeter
@@ -307,101 +273,25 @@ def report_from_dag(
     Storage formats may be changed when they share the trace's execution dtype.
     Incomplete traces return explicitly marked prefix diagnostics, as in analyze().
     """
-    from proofline.graph.stages import estimate_stages, native
-    from proofline.graph.storage import StorageLayout, storage_layout
-    from proofline.hardware.formats import NumericFormat, format_spec
-
-    if isinstance(dag, CompleteTrace):
-        dag = dag.graph
-    elif isinstance(dag, PartialTrace):
-        dag = dag.prefix
-    ss: Mapping[str, Any] | None = dag.notes.get("stage_summary")
-    if not ss or "stages" not in ss:
-        raise ValueError(f"{dag.name}: missing stage_summary; use a DAG from dag_from_torch_module")
-    if ss.get("n_nodes", len(dag.nodes)) != len(dag.nodes):
-        raise ValueError(f"{dag.name}: stale stage_summary; the node count changed after tracing")
-    requested: Any = dtype if dtype is not None else dag.notes.get("dtype_key", dag.dtype)
-    spec: NumericFormat | None = format_spec(requested)
-    if dtype is None and spec is None:
-        # A trace may carry a PyTorch dtype outside the numeric format catalog (e.g. complex).
-        requested = getattr(torch, str(requested), requested)
-    target_dtype: torch.dtype = _parse_dtype(requested)
-    if str(target_dtype).removeprefix("torch.") != str(dag.dtype).removeprefix("torch."):
-        raise ValueError(f"{dag.name}: {requested} requires {target_dtype}; retrace the {dag.dtype} DAG")
-    trace_name: str = str(target_dtype).removeprefix("torch.")
-    layout: StorageLayout = storage_layout(requested, trace_name, target_dtype.itemsize)
-    per: dict[str, Any] = ss["rec"]
-    n_kernels: int = int(ss["n_kernels"])
-    n_view_ops: int = int(ss["n_view_ops"])
-    n_stages: int = max(1, len(ss["stages"])) if n_kernels > 0 else 0
-    estimate: native.Estimate = estimate_stages(dag, gpu, layout)
-    top: list[tuple[str, Any]] = sorted(per.items(), key=lambda kv: -kv[1]["count"])[:12]
-    caveats: list[str] = list(dag.notes.get("warnings", []))
-    if any(_short_op_name(key) == "masked_fill" for key in per):
-        caveats.append(
-            "Out-of-place masked_fill may copy its input in some eager backends. "
-            "The static estimate does not charge a backend-specific copy. "
-            "Check device_to_device_copies with proofline gap --from-trace TRACE.json."
-        )
-    out: dict[str, Any] = {
-        "runtime_caveats": caveats,
-        **describe_trace(dag),
-        "dtype": layout.dtype,
-        "dtype_key": layout.key,
-        "trace_dtype": trace_name,
-        "weight_bytes_per_elem": layout.weight_bytes,
-        "act_bytes_per_elem": layout.activation_bytes,
-        "n_ops": int(ss["n_ops"]),
-        "n_kernels": n_kernels,
-        "n_view_ops": n_view_ops,
-        "n_stages": n_stages,
-        "W_GFLOP": estimate.work / 1e9,
-        "Q_MB": estimate.fused_bytes / 1e6,
-        "Q_fused_MB": estimate.fused_bytes / 1e6,
-        "Q_unfused_MB": estimate.unfused_bytes / 1e6,
-        "Q_min_io_MB": estimate.minimum_io / 1e6,
-        "arithmetic_intensity": estimate.intensity,
-        "binding": estimate.binding,
-        "T_compute_us": estimate.compute * 1e6,
-        "T_memory_us": estimate.memory * 1e6,
-        "T_serial_us": estimate.serial * 1e6,
-        "T_stage_fwd_us": estimate.forward * 1e6,
-        "T_stage_l2_recurrent_us": estimate.cached_forward * 1e6,
-        "max_param_reuse_steps": int(ss["max_param_reuse"]),
-        "l2_recurrent_resident": estimate.resident,
-        "repeated_param_MB": estimate.repeated_bytes / 1e6,
-        "host_sync_ops": dict(ss["host_sync_ops"]),
-        "T_stage_train_us": estimate.train * 1e6,
-        "T_abs_floor_fwd_us": estimate.floor * 1e6,
-        "T_no_fusion_us": estimate.unfused * 1e6,
-        "T_fused_us": estimate.forward * 1e6,
-        "T_eager_us": estimate.eager * 1e6,
-        "fusion_gain_x": estimate.eager / max(estimate.forward, 1e-18),
-        "top_ops": [(_short_op_name(k), v["count"]) for k, v in top],
-        "custom_ops_used": dict(dag.notes.get("custom_ops_used", {})),
-        "auto_inferred_ops": dict(dag.notes.get("auto_inferred_ops", {})),
-        "dynamic_ops_used": dict(dag.notes.get("dynamic_ops_used", {})),
-        "rec": {name: dict(row) for name, row in per.items()},
-        "stages": estimate.scaled_costs or list(ss["stages"]),
-    }
+    _, out = check_dag(dag, gpu, dtype)
     if not quiet:
         print(
             "ok=%s dtype=%s kernels=%d (views=%d) stages=%d W=%.3f GFLOP Q_fused=%.2f MB (unfused=%.2f MB) AI=%.1f FLOP/B"
             % (
                 out["ok"],
                 out["dtype"],
-                n_kernels,
-                n_view_ops,
-                n_stages,
+                out["n_kernels"],
+                out["n_view_ops"],
+                out["n_stages"],
                 out["W_GFLOP"],
                 out["Q_fused_MB"],
                 out["Q_unfused_MB"],
-                estimate.intensity,
+                out["arithmetic_intensity"],
             )
         )
         if out["error"]:
             print("  trace error:", out["error"])
-        for caveat in caveats:
+        for caveat in out["runtime_caveats"]:
             print("  Note:", caveat)
         print(
             "  T_stage_fwd %.1f us | T_stage_train %.1f us | T_abs_floor %.1f us | T_eager %.1f us | binding=%s"
@@ -410,10 +300,26 @@ def report_from_dag(
                 out["T_stage_train_us"],
                 out["T_abs_floor_fwd_us"],
                 out["T_eager_us"],
-                estimate.binding,
+                out["binding"],
             )
         )
     return out
+
+
+def reports_from_dag(
+    dag: ComputeDAG | TraceResult, devices: Sequence[Any], dtype: Any = None
+) -> list[dict[str, Any]]:
+    """Replay the same stage trace on a batch of devices, retaining order and duplicates.
+
+    The result has the shape of one report_from_dag() per device. A partial input
+    retains its prefix diagnostics on each target; no Python forward is executed.
+    """
+    captured: StageCapture = prepare(dag, dtype)
+    machines: list[stages.Machine] = [stage_target(device, captured.layout) for device in devices]
+    results: list[analysis.TraceCheck] = analysis.check_targets(
+        captured.trace, machines, stage_policy(), captured.trace_error
+    )
+    return [captured.report(result) for result in results]
 
 
 # ---------------------------------------------------------------- ranking
@@ -432,28 +338,38 @@ def compare_models(
         names = names or [f"m{i}" for i in range(len(models))]
         models = dict(zip(names, models))
 
-    key_map = {
-        "eager": "T_eager_us",
-        "fused": "T_stage_fwd_us",
-        "stage_fwd": "T_stage_fwd_us",
-        "stage_train": "T_stage_train_us",
-        "abs_floor": "T_abs_floor_fwd_us",
-    }
-    sort_key = key_map.get(use, "T_stage_fwd_us")
-    rows: list[dict[str, Any]] = []
-    for name, m in models.items():
-        r = analyze(m, input_shape, gpu, quiet=True, dtype=dtype, custom_ops=custom_ops, custom_modules=custom_modules)
-        r_row = dict(r)
-        r_row["name"] = name
-        r_row["sort_val"] = float(r[sort_key])
-        rows.append(r_row)
+    metric: analysis.RankingMetric = {
+        "eager": analysis.RankingMetric.EAGER,
+        "stage_train": analysis.RankingMetric.TRAIN,
+        "abs_floor": analysis.RankingMetric.ABSOLUTE,
+    }.get(use, analysis.RankingMetric.FORWARD)
+    from proofline.graph.autodiff_bounds import dag_from_torch_module
 
-    rows.sort(key=lambda x: (not bool(x.get("ok", True)), x["sort_val"]))
-    ok_vals = [r["sort_val"] for r in rows if r.get("ok", True)]
-    best = max(ok_vals[0], 1e-12) if ok_vals else (max(rows[0]["sort_val"], 1e-12) if rows else 1.0)
-    for r in rows:
-        r["vs_best"] = (r["sort_val"] / best) if r.get("ok", True) else None
-    return rows
+    labels: list[str] = list(models)
+    captures: list[StageCapture] = []
+    for model in models.values():
+        dag: ComputeDAG = dag_from_torch_module(
+            model,
+            input_shape,
+            dtype=dtype,
+            gpu=gpu,
+            input_requires_grad=False,
+            custom_ops=custom_ops,
+            custom_modules=custom_modules,
+        )
+        captures.append(prepare(dag, dtype))
+    ranked: list[analysis.RankedCheck] = analysis.check_models(
+        [capture.request(gpu) for capture in captures], stage_policy(), metric
+    )
+    return [
+        {
+            **captures[row.index].report(row.result),
+            "name": labels[row.index],
+            "sort_val": row.seconds * 1e6,
+            "vs_best": row.relative_to_best,
+        }
+        for row in ranked
+    ]
 
 
 def _format_input_spec(spec: Any) -> str:

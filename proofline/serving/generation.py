@@ -7,14 +7,16 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, TypeVar
 
-from proofline._native import inference
+from proofline._native import deployment, encoding, inference
+from proofline._native.model_shape import ModelShape
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.config import Catalog, current_config, settings
 from proofline.hardware.devices import GPU, parse_device_spec
-from proofline.serving.models import LLMConfig
+from proofline.serving.models import LLMConfig, native_shape
 from proofline.serving.quantization import (
     LLMQuantSpec,
     _coerce_quant_spec,
+    native_encoding,
     quantization_formats,
 )
 
@@ -163,64 +165,46 @@ def _routing(mode: str) -> inference.Routing:
     return inference.Routing.BALANCED
 
 
-def architecture(cfg: LLMConfig) -> inference.Architecture:
-    # The matrix count can be overridden in the active model-format catalog.
-    # Include it in the cache key so the same frozen LLMConfig can be reused.
-    return _architecture(cfg, cfg.mlp_matrix_count)
+@dataclass(frozen=True, slots=True)
+class _Geometry:
+    """One native architecture and the invariant projection shared by all reports."""
+
+    model: inference.Architecture
+    mechanism: str
+    groups: float
+    global_layers: int
+    sliding_layers: int
+    window: int
+    layers: int
+    moe_layers: int
+    sparse_budget: int
+    kv_elements: float
 
 
 @lru_cache(maxsize=256)
-def _architecture(cfg: LLMConfig, matrices: int) -> inference.Architecture:
-    layers: int = max(1, int(cfg.n_layers))
-    period: int = max(1, int(cfg.full_attention_interval))
-    global_count: int
-    sliding: int
-    global_count, sliding = cfg.sliding_layer_split(layers // period)
-    decode_width: int = (
-        2 * cfg.kv_lora_rank + cfg.rope_width
-        if cfg.is_mla
-        else cfg.head_dim + cfg.value_head_dim
+def _geometry(cfg: LLMConfig, matrices: int) -> _Geometry:
+    # Bind the shape once. A precision sweep can reference the same head and
+    # attention metadata many times across both deployment and generation.
+    shape: ModelShape = native_shape(cfg, matrices)
+    model: inference.Architecture = shape.architecture()
+    mixer: inference.Mixer = model.mixer
+    return _Geometry(
+        model,
+        "MLA" if shape.is_mla() else ("Sliding+GQA" if mixer.window else "GQA/MHA"),
+        shape.gqa_group_size(),
+        mixer.global_layers,
+        mixer.sliding_layers,
+        mixer.window,
+        mixer.layers,
+        model.moe_layers,
+        mixer.sparse_budget,
+        mixer.kv_elements,
     )
-    state_width: int = cfg.ssm_inner_size // cfg.ssm_heads if cfg.ssm_heads else 0
-    mixer: inference.Mixer = inference.Mixer(
-        layers=layers,
-        global_layers=global_count,
-        sliding_layers=sliding,
-        window=max(0, cfg.sliding_window),
-        sparse_budget=max(0, cfg.sparse_attn_kv_budget),
-        width=cfg.d_model,
-        query_heads=cfg.n_q_heads,
-        kv_heads=cfg.kv_heads,
-        key_width=cfg.head_dim,
-        value_width=cfg.value_head_dim,
-        decode_width=decode_width,
-        kv_elements=cfg.kv_elements_per_token_per_layer(),
-        attention_params=cfg.full_attn_param_count(),
-        attention_period=period,
-        state_width=cfg.ssm_inner_size,
-        state_elements=cfg.ssm_heads * state_width * cfg.ssm_state_size,
-    )
-    expert_width: int = cfg.d_expert if cfg.d_expert is not None else cfg.d_ff
-    experts: int = max(0, cfg.n_routed_experts)
-    feed_forward: inference.FeedForward = inference.FeedForward(
-        matrices=matrices,
-        dense_width=cfg.d_ff,
-        expert_width=expert_width,
-        shared_width=expert_width if cfg.first_k_dense_replace > 0 else cfg.d_ff,
-        moe_layers=cfg.effective_moe_layers(),
-        experts=experts,
-        selected=min(experts, max(0, cfg.top_k)),
-        shared=cfg.n_shared_experts,
-    )
-    embedding: inference.Embedding = inference.Embedding(
-        cfg.vocab_size,
-        cfg.vision_params,
-        cfg.vision_flops_per_image,
-        cfg.ngram_lookup_rows_per_tok if cfg.ngram_params > 0 else 0,
-        cfg.tie_word_embeddings,
-        cfg.prefill_full_logits,
-    )
-    return inference.Architecture(mixer, feed_forward, embedding)
+
+
+def architecture(cfg: LLMConfig) -> inference.Architecture:
+    # The matrix count can be overridden in the active model-format catalog.
+    return _geometry(cfg, cfg.mlp_matrix_count).model
 
 
 def _layer_param_breakdown(
@@ -239,6 +223,7 @@ def _layer_param_breakdown(
 
 @dataclass(frozen=True, slots=True)
 class _Target:
+    offer: deployment.Offer
     machine: inference.Machine
     precision: inference.Precision
     fmt: str
@@ -259,39 +244,24 @@ def _compile_targets() -> Callable[[GPU, LLMQuantSpec], _Target]:
     @lru_cache(maxsize=256)
     def lower(device: GPU, spec: LLMQuantSpec) -> _Target:
         spec = spec.for_device(device)
-        machine: inference.Machine = inference.Machine(
-            spec.tensor_core_flops(device),
-            device.peak_flops("fp32"),
-            device.BW,
-            device.tau_graph,
+        offer: deployment.Offer = native_encoding(spec).offer(
+            device.resource_profile(), 1, device.hourly_usd, 0.0
         )
-        weight: float = spec.weight_bytes_per_elem()
-        act: float = spec.act_bytes_per_elem()
-        kv: float = spec.kv_bytes_per_elem()
-        head: float = spec.head_bytes_per_elem()
-        software: bool = spec.software_dequant(device)
-        cost: float = spec.policy.unpack_cost
-        precision: inference.Precision = inference.Precision(
-            weight,
-            act,
-            kv,
-            head,
-            cost if software else 0,
-            spec.lm_head_dtype is None,
-        )
+        precision: inference.Precision = offer.precision
         return _Target(
-            machine,
+            offer,
+            offer.machine,
             precision,
             spec.key,
             spec.label,
             spec.effective_kv_dtype,
             spec.lm_head_dtype or spec.key,
-            weight,
-            act,
-            kv,
-            head,
-            software,
-            cost,
+            precision.weight_bytes,
+            precision.activation_bytes,
+            precision.kv_bytes,
+            precision.head_bytes,
+            spec.software_dequant(device),
+            spec.policy.unpack_cost,
         )
 
     return lower
@@ -342,6 +312,34 @@ def analyze_llm_generation(
     prefix_cache_hit_rate: float = 0.0,
 ) -> dict[str, Any]:
     """Estimate prefill and each causal decode step for one replica; use analyze_serving_slo for a fleet."""
+    return _generate(
+        cfg,
+        gpu,
+        (_coerce_quant_spec(quant),),
+        prompt_len,
+        gen_len,
+        batch_size,
+        moe_mode=moe_mode,
+        num_images=num_images,
+        prefix_cache_hit_rate=prefix_cache_hit_rate,
+    )[0]
+
+
+def _generate(
+    cfg: LLMConfig,
+    gpu: GPU | str | None,
+    choices: Sequence[LLMQuantSpec | str],
+    prompt_len: int | None,
+    gen_len: int | None,
+    batch_size: int | None,
+    *,
+    moe_mode: str | None = None,
+    num_images: int = 0,
+    prefix_cache_hit_rate: float = 0.0,
+    compare: bool = False,
+) -> list[dict[str, Any]]:
+    if not choices:
+        return []
     device: GPU = (
         parse_device_spec(gpu)[0] if isinstance(gpu, str) else gpu or default_device()
     )
@@ -349,31 +347,78 @@ def analyze_llm_generation(
     prompt_len = convention["prompt_len"] if prompt_len is None else prompt_len
     gen_len = convention["gen_len"] if gen_len is None else gen_len
     batch_size = convention["batch_size"] if batch_size is None else batch_size
-    target: _Target = lower_target(device, _coerce_quant_spec(quant))
+    geometry: _Geometry = _geometry(cfg, cfg.mlp_matrix_count)
+    model: inference.Architecture = geometry.model
     policy: ServingPolicy = serving_policy()
     batch: int = max(1, int(batch_size))
     images: int = max(0, int(num_images))
     prompt: int = max(1, int(prompt_len) + images * max(0, cfg.vision_tokens_per_image))
     generated: int = max(0, int(gen_len))
     hit_rate: float = min(policy.prefix_hit_cap, max(0.0, float(prefix_cache_hit_rate)))
-    plan: inference.Plan = make_plan(
-        cfg,
-        target,
+    targets: list[_Target] = [
+        lower_target(device, _coerce_quant_spec(spec)) for spec in choices
+    ]
+    baseline: int = next(
+        (i for i, target in enumerate(targets) if target.fmt == "bf16"), 0
+    )
+    request: inference.Request = inference.Request(
         prompt,
         generated,
-        images=images,
-        hit_rate=hit_rate,
-        moe_mode=moe_mode,
+        round(prompt * hit_rate),
+        images,
+        _routing(convention["moe_mode"] if moe_mode is None else moe_mode),
     )
-    result: inference.Estimate = plan.evaluate(batch)
-    mixer: inference.Mixer = plan.architecture.mixer
-    attention_layers: int = mixer.global_layers + mixer.sliding_layers
-    kv_unit: float = mixer.kv_elements * target.kv_bytes
-    retained: int = mixer.global_layers + (
-        mixer.sliding_layers if prompt + generated < mixer.window else 0
+    results: list[encoding.Generation] = encoding.compare(
+        model,
+        policy.coefficients(gated=model.ff.matrices == 3),
+        request,
+        batch,
+        [target.offer for target in targets],
+        baseline,
+    )
+    rows: list[dict[str, Any]] = []
+    for target, result in zip(targets, results, strict=True):
+        row: dict[str, Any] = _generation_report(
+            cfg,
+            device,
+            target,
+            policy,
+            geometry,
+            result,
+            batch,
+            prompt,
+            generated,
+            hit_rate,
+        )
+        if compare:
+            row.update(
+                decode_speedup_vs_bf16=result.decode_speedup,
+                e2e_speedup_vs_bf16=result.end_to_end_speedup,
+            )
+        rows.append(row)
+    return rows
+
+
+def _generation_report(
+    cfg: LLMConfig,
+    device: GPU,
+    target: _Target,
+    policy: ServingPolicy,
+    geometry: _Geometry,
+    outcome: encoding.Generation,
+    batch: int,
+    prompt: int,
+    generated: int,
+    hit_rate: float,
+) -> dict[str, Any]:
+    result: inference.Estimate = outcome.estimate
+    attention_layers: int = geometry.global_layers + geometry.sliding_layers
+    kv_unit: float = geometry.kv_elements * target.kv_bytes
+    retained: int = geometry.global_layers + (
+        geometry.sliding_layers if prompt + generated < geometry.window else 0
     )
     weight_size: float = target.weight_bytes
-    ridge: float = plan.device.tensor_rate / device.BW
+    ridge: float = target.machine.tensor_rate / device.BW
     vram: float = result.weights_bytes + result.kv_retained + result.state_bytes
     return {
         "model": cfg.name,
@@ -395,18 +440,16 @@ def analyze_llm_generation(
         "prompt_len": prompt,
         "gen_len": generated,
         **prefill_metrics(generated, batch * prompt, result.prefill_time),
-        "gqa_group_size": cfg.gqa_group_size,
-        "attention_mechanism": "MLA"
-        if cfg.is_mla
-        else ("Sliding+GQA" if mixer.window else "GQA/MHA"),
+        "gqa_group_size": geometry.groups,
+        "attention_mechanism": geometry.mechanism,
         "kv_bytes_per_token_total": attention_layers * kv_unit,
         "kv_bytes_per_token_retained": retained * kv_unit,
         "n_full_attn_layers": attention_layers,
-        "n_global_attn_layers": mixer.global_layers,
-        "n_sliding_attn_layers": mixer.sliding_layers,
-        "n_ssm_layers": mixer.layers - attention_layers,
-        "n_moe_layers": plan.architecture.moe_layers,
-        "sparse_attn_kv_budget": mixer.sparse_budget,
+        "n_global_attn_layers": geometry.global_layers,
+        "n_sliding_attn_layers": geometry.sliding_layers,
+        "n_ssm_layers": geometry.layers - attention_layers,
+        "n_moe_layers": geometry.moe_layers,
+        "sparse_attn_kv_budget": geometry.sparse_budget,
         "prefix_cache_hit_rate": hit_rate,
         "active_params_B": result.active_params / 1e9,
         "backbone_params_B": result.stored_params / 1e9,
@@ -445,8 +488,8 @@ def analyze_llm_generation(
         "vram_kv_cache_GB": (result.kv_retained + result.state_bytes) / 1e9,
         "vram_total_min_GB": vram / 1e9,
         "vram_total_min_GiB": vram / 1024**3,
-        "usable_vram_GiB": device.usable_vram_bytes() / 1024**3,
-        "fits_vram": vram <= device.usable_vram_bytes(),
+        "usable_vram_GiB": target.offer.usable_bytes / 1024**3,
+        "fits_vram": outcome.fits_vram,
     }
 
 
@@ -460,27 +503,7 @@ def llm_quantization_sweep(
     formats: Sequence[LLMQuantSpec | str] | None = None,
 ) -> list[dict[str, Any]]:
     """Compare the active precision sweep with BF16 or the first selected format."""
-    rows: list[dict[str, Any]] = [
-        analyze_llm_generation(
-            cfg,
-            gpu,
-            prompt_len=prompt_len,
-            gen_len=gen_len,
-            batch_size=batch_size,
-            quant=spec,
-        )
-        for spec in (quantization_formats() if formats is None else formats)
-    ]
-    if not rows:
-        return rows
-    reference: dict[str, Any] = next(
-        (r for r in rows if r["weight_fmt"] == "bf16"), rows[0]
+    choices: Sequence[LLMQuantSpec | str] = (
+        quantization_formats() if formats is None else formats
     )
-    e2e: float = max(reference["T_e2e_total_ms"], 1e-12)
-    decode: float = max(reference["T_decode_total_ms"], 1e-12)
-    for row in rows:
-        row["decode_speedup_vs_bf16"] = (
-            decode / max(row["T_decode_total_ms"], 1e-12) if row["gen_len"] else 1.0
-        )
-        row["e2e_speedup_vs_bf16"] = e2e / max(row["T_e2e_total_ms"], 1e-12)
-    return rows
+    return _generate(cfg, gpu, choices, prompt_len, gen_len, batch_size, compare=True)

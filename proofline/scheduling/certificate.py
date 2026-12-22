@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
 from proofline.hardware.devices import GPU, _dtype_key, dtype_bytes
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
-from proofline.scheduling.gemm_domain import Search, enumerate_gemm
+from proofline.scheduling.gemm_domain import prepare_gemm_planner, triton_config
 from proofline.scheduling.policies import GemmPolicy, resolve_policy
+
+if TYPE_CHECKING:
+    from proofline._native.gemm_search import GemmDomain, GemmPlanner
 
 
 def prove_schedule_z3(
@@ -44,14 +47,13 @@ def prove_schedule_z3(
     k_i: int = defaults.count("k", k)
     b_i: int = defaults.count("batch", batch)
     max_regs_i: int = defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread")
-    if target_us is not None:
-        if (
-            isinstance(target_us, bool)
-            or not isinstance(target_us, (int, float))
-            or not math.isfinite(float(target_us))
-            or float(target_us) < 0.0
-        ):
-            raise ValueError(f"target_us must be finite and >= 0 or None, got {target_us!r}")
+    if target_us is not None and (
+        isinstance(target_us, bool)
+        or not isinstance(target_us, (int, float))
+        or not math.isfinite(float(target_us))
+        or float(target_us) < 0.0
+    ):
+        raise ValueError(f"target_us must be finite and >= 0 or None, got {target_us!r}")
     if (
         isinstance(min_occupancy_pct, bool)
         or not isinstance(min_occupancy_pct, (int, float))
@@ -75,34 +77,33 @@ def prove_schedule_z3(
     abs_floor_us: float = max(roof_comp_us, roof_mem_us, tau_g_us)
 
     # Never collapse presentation-equivalent rows before testing a latency threshold.
-    domain: Search = enumerate_gemm(
-        m_i,
-        n_i,
-        k_i,
-        b_i,
-        dk,
-        dev,
-        max_regs_per_thread=max_regs_i,
-        exhaustive_for_proof=True,
-        raw_dtype=dtype,
-        policy=options,
+    planner: GemmPlanner = prepare_gemm_planner(dev, dtype, options)
+    domain: GemmDomain = planner.feasibility(
+        m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), abs_floor_us, target_us
     )
-    cands: list[dict[str, Any]] = domain.rows
-    total_attempted: int = domain.attempted
-    rej_hist: dict[str, int] = domain.histogram
+
+    def witness(index: int) -> dict[str, Any]:
+        row, latency = domain.candidate(index)
+        return {
+            "witness_schedule": triton_config(row, options),
+            "witness_schedule_kind": row["schedule_kind"],
+            "witness_est_us": round(latency, 3),
+            "witness_est_us_exact": latency,
+        }
+
     assumptions: list[str] = [
         "finite_enumerated_gemm_domain",
         "cold_dram_operands_for_compulsory_io_wall",
         "explicit_idealized_roofline_and_microarch_priors",
     ]
 
-    if not cands:
+    if not domain:
         return {
             "solver": "domain_check",
             "status": "EMPTY_SEARCH_SPACE",
             "n_domain_candidates": 0,
-            "n_domain_attempted": total_attempted,
-            "rejection_histogram": rej_hist,
+            "n_domain_attempted": domain.attempted,
+            "rejection_histogram": domain.histogram,
             "abs_roofline_floor_us": round(abs_floor_us, 3),
             "target_us": target_us,
             "witness_schedule": None,
@@ -116,29 +117,15 @@ def prove_schedule_z3(
     try:
         import z3
     except ImportError:
-        # Apply the same resource constraints to unsupported-occupancy backends.
-        passing: list[dict[str, Any]] = [
-            c
-            for c in cands
-            if c["_raw_occ_pct"] >= float(min_occupancy_pct)
-            and c["_raw_smem_kb"] <= cap.max_smem_per_cta_kb
-            and c["est_regs_per_thread"] <= min(cap.max_regs_per_thread_hw, max_regs_i)
-            and c["_raw_est_us"] >= abs_floor_us
-            and (target_us is None or c["_raw_est_us"] <= float(target_us))
-        ]
-        passing.sort(key=lambda c: (c["_raw_est_us"], -c["_raw_occ_pct"]))
-        if passing:
+        if domain.witness is not None:
             return {
                 "solver": "static_fallback",
                 "status": "SAT",
                 "optimality_proven_in_domain": True,
-                "n_domain_candidates": len(cands),
+                "n_domain_candidates": len(domain),
                 "abs_roofline_floor_us": round(abs_floor_us, 3),
                 "target_us": target_us,
-                "witness_schedule": passing[0]["triton_config"],
-                "witness_schedule_kind": passing[0]["schedule_kind"],
-                "witness_est_us": passing[0]["est_effective_us"],
-                "witness_est_us_exact": passing[0]["_raw_est_us"],
+                **witness(domain.witness),
                 "unsat_core": [],
                 "assumptions": assumptions,
                 "evidence": "MODEL_DERIVED",
@@ -156,7 +143,7 @@ def prove_schedule_z3(
         return {
             "solver": "static_fallback",
             "status": "UNSAT",
-            "n_domain_candidates": len(cands),
+            "n_domain_candidates": len(domain),
             "abs_roofline_floor_us": round(abs_floor_us, 3),
             "target_us": target_us,
             "witness_schedule": None,
@@ -195,12 +182,12 @@ def prove_schedule_z3(
     disj: list[Any] = [
         z3.And(
             idx == i,
-            t_lat == _q(c["_raw_est_us"]),
-            smem_v == _q(c["_raw_smem_kb"]),
-            regs_v == z3.IntVal(int(c["est_regs_per_thread"])),
-            occ_v == _q(c["_raw_occ_pct"]),
+            t_lat == _q(latency),
+            smem_v == _q(shared),
+            regs_v == z3.IntVal(registers),
+            occ_v == _q(occupancy),
         )
-        for i, c in enumerate(cands)
+        for i, (latency, shared, registers, occupancy) in enumerate(domain.points())
     ]
     constraints["enumerated_tile_schedule_domain"] = z3.Or(*disj)
     for label, expression in constraints.items():
@@ -212,7 +199,7 @@ def prove_schedule_z3(
             "solver": "z3",
             "status": "UNKNOWN",
             "reason": s.reason_unknown(),
-            "n_domain_candidates": len(cands),
+            "n_domain_candidates": len(domain),
             "abs_roofline_floor_us": round(abs_floor_us, 3),
             "target_us": target_us,
             "witness_schedule": None,
@@ -231,18 +218,14 @@ def prove_schedule_z3(
         opt_proven: bool = bool(opt_res == z3.sat)
         mdl: Any = opt.model() if opt_proven else s.model()
         chosen_i: int = int(mdl.eval(idx).as_long())
-        chosen: dict[str, Any] = cands[chosen_i]
         return {
             "solver": "z3",
             "status": "SAT",
             "optimality_proven_in_domain": opt_proven,
-            "n_domain_candidates": len(cands),
+            "n_domain_candidates": len(domain),
             "abs_roofline_floor_us": round(abs_floor_us, 3),
             "target_us": target_us,
-            "witness_schedule": chosen["triton_config"],
-            "witness_schedule_kind": chosen["schedule_kind"],
-            "witness_est_us": chosen["est_effective_us"],
-            "witness_est_us_exact": chosen["_raw_est_us"],
+            **witness(chosen_i),
             "unsat_core": [],
             "assumptions": assumptions,
             "evidence": "MODEL_DERIVED",
@@ -252,7 +235,7 @@ def prove_schedule_z3(
     return {
         "solver": "z3",
         "status": "UNSAT",
-        "n_domain_candidates": len(cands),
+        "n_domain_candidates": len(domain),
         "abs_roofline_floor_us": round(abs_floor_us, 3),
         "target_us": target_us,
         "witness_schedule": None,

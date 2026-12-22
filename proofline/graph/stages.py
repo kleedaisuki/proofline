@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from proofline._native import analysis
 from proofline._native import stages as native
 from proofline.config import settings
 from proofline.graph.ir import ComputeDAG
@@ -41,18 +42,16 @@ def stage_machine(
         bandwidth=bandwidth,
         step_seconds=step_seconds,
         dispatch_seconds=getattr(gpu, "t", 0.0) if dispatch is None else dispatch,
-        cache_capacity=float(getattr(gpu, "l2_bytes", getattr(gpu, "sram_bytes", 0.0)) or 0.0),
+        cache_capacity=float(
+            getattr(gpu, "l2_bytes", getattr(gpu, "sram_bytes", 0.0)) or 0.0
+        ),
         cache_bandwidth=float(getattr(gpu, "l2_bw_gbs", 0.0) or 0.0) * 1e9,
     )
 
 
-def estimate_stages(
-    dag: ComputeDAG,
-    gpu: Any,
-    layout: StorageLayout,
-) -> native.Estimate:
+def stage_trace(dag: ComputeDAG, layout: StorageLayout) -> native.Trace:
     summary: Mapping[str, Any] = dag.notes["stage_summary"]
-    trace: native.Trace = native.Trace(
+    return native.Trace(
         summary["stages"],
         minimum_io=summary["Q_min_io_bytes"],
         unfused_bytes=sum(op["bytes"] for op in summary["rec"].values()),
@@ -67,5 +66,21 @@ def estimate_stages(
         weight_scale=layout.weight_scale,
         activation_scale=layout.activation_scale,
     )
-    throughput: float = gpu.peak_flops(layout.key) if hasattr(gpu, "peak_flops") else gpu.F
-    return native.evaluate(trace, stage_machine(gpu, throughput, gpu.BW), stage_policy())
+
+
+def stage_target(gpu: Any, layout: StorageLayout) -> native.Machine:
+    if type(gpu) is GPU:
+        return analysis.stage_target(gpu.resource_profile(), layout.key)
+    throughput: float = (
+        gpu.peak_flops(layout.key) if hasattr(gpu, "peak_flops") else gpu.F
+    )
+    return stage_machine(gpu, throughput, gpu.BW)
+
+
+def estimate_stages(
+    dag: ComputeDAG, gpu: Any, layout: StorageLayout
+) -> native.Estimate:
+    """Compatibility entry point for callers that request numerical estimates only."""
+    return analysis.check(
+        stage_trace(dag, layout), stage_target(gpu, layout), stage_policy()
+    ).estimate

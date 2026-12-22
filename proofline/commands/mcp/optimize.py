@@ -12,6 +12,7 @@ from proofline.commands.mcp.arguments import (
 )
 from proofline.commands.mcp.planning import GraphPlan, graph_plan, properties
 from proofline.commands.mcp.schema import _BWD_GATE, _b, _i, _s
+from proofline.compiler.plans.policy import VALID_DEPTHS
 from proofline.config import effective_settings
 
 
@@ -39,7 +40,7 @@ def description() -> dict[str, Any]:
             "type": "object",
             "properties": {
                 **properties(policy),
-                "depth": _s(enum=["graph", "kernel", "warp", "instruction"], default=policy["depth"]),
+                "depth": _s(enum=list(VALID_DEPTHS), default=policy["depth"]),
                 "top_k": _i(1, 20, default=policy["top_k"]),
                 "emit_triton": _b(default=False),
                 "use_z3": _b(default=False),
@@ -62,7 +63,7 @@ def description() -> dict[str, Any]:
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.compiler.optimizer import VALID_DEPTHS, optimize_module
+    from proofline.compiler.optimizer import optimize_module
 
     policy: dict[str, Any] = effective_settings("optimize")
 

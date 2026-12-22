@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Sequence, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from proofline.discovery.accuracy_model import (
+    RecipeError,
     _evaluate_latencies,
-    _evaluate_recipe_error_analytical,
+    evaluate_recipe_errors,
 )
 from proofline.discovery.precision_cpu import (
     _compute_empirical_metrics_torch,
@@ -214,15 +216,15 @@ def _calibrate(
         for shape in (layer.calls[:1] if uniform else layer.calls)
     ]
     options: list[Option] = []
-    for index, recipe in enumerate(recipes):
-        analytic: dict[str, Any] = _evaluate_recipe_error_analytical(
-            recipe,
-            policy,
-            reduction_len=layer.reduction_len,
-            input_bound=layer.bound,
-            outlier_ratio=layer.outlier_ratio,
-        )
-        if analytic["overflow_risk"]:
+    estimates: list[RecipeError] = evaluate_recipe_errors(
+        recipes,
+        policy,
+        reduction_len=layer.reduction_len,
+        input_bound=layer.bound,
+        outlier_ratio=layer.outlier_ratio,
+    )
+    for index, (recipe, analytic) in enumerate(zip(recipes, estimates, strict=True)):
+        if analytic.overflow_risk:
             continue
         actual: Tensor = evaluate_layer(layer.module, layer.x, recipe)
         measured: dict[str, Any] = _compute_empirical_metrics_torch(layer.y, actual)
@@ -246,9 +248,12 @@ def _calibrate(
         )
     if not options:
         raise ValueError(f"All precision recipes overflowed on layer {layer.name!r}")
-    # Ordering matters: auto-tightening always walks toward index zero.
-    options.sort(key=lambda option: (option["weighted_err"], option["t_total_us"]))
-    baseline: Option = next((o for o in options if o["recipe_id"] == "fp32"), options[0])
+    baseline: Option = min(
+        options,
+        key=lambda option: (
+            option["recipe_id"] != "fp32", option["weighted_err"], option["t_total_us"]
+        ),
+    )
     summary: dict[str, Any] = {
         "layer": layer.name,
         "kind": layer.kind,

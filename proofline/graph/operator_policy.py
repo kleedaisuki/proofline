@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from proofline._native.recipes import AttentionAccounting
 from proofline.config import Catalog, current_config, settings
 from proofline.config.documents import EMPTY, builtin_rows
 from proofline.engine.expression import Expression, compile_expression
@@ -78,6 +79,21 @@ class AttentionWork:
         return {"tensor": self.tensor, "alu": self.scalar - self.sfu, "sfu": self.sfu}
 
 
+def _attention_accounting() -> AttentionAccounting:
+    return AttentionAccounting(
+        WORK_MODELS["attention_dot"].expression,
+        WORK_MODELS["attention_softmax"].expression,
+        WORK_MODELS["attention_softcap"].expression,
+        WORK_MODELS["attention_dropout"].expression,
+        WORK_MODELS["attention_sfu"].expression,
+    )
+
+
+def attention_accounting() -> AttentionAccounting:
+    """Resolve the same work contract for individual calls and compiled graph passes."""
+    return current_config().memoize(_attention_accounting)
+
+
 def attention_work(
     pairs: float,
     qk: int,
@@ -88,15 +104,8 @@ def attention_work(
     dropout: bool = False,
 ) -> AttentionWork:
     """Apply one work allocation to SDPA, FlashAttention and inferred Q/K/V calls."""
-    tensor: float = work("attention_dot", pairs=pairs, qk=qk, value=value)
-    softmax: float = work("attention_softmax", pairs=pairs, masked=int(masked))
-    cap: float = work("attention_softcap", pairs=pairs) if softcap else 0.0
-    drop: float = work("attention_dropout", pairs=pairs) if dropout else 0.0
-    scalar: float = softmax + cap + drop
-    sfu: float = work("attention_sfu", softmax=softmax, softcap=cap)
-    if sfu > scalar or not math.isfinite(scalar + tensor):
-        raise ValueError(f"invalid attention work: {tensor=}, {scalar=}, {sfu=}")
-    return AttentionWork(tensor, scalar, sfu)
+    account: AttentionAccounting = attention_accounting()
+    return AttentionWork(*account.evaluate(pairs, qk, value, masked, softcap, dropout))
 
 
 @dataclass(frozen=True)

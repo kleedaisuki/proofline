@@ -27,9 +27,9 @@ Addresses two coupled real-world questions under an explicit idealized roofline/
 from __future__ import annotations
 
 import dataclasses
-import math
 from typing import TYPE_CHECKING, Any
 
+from proofline._native import saturation as native
 from proofline._native import training
 from proofline.config import settings
 from proofline.fleet.batch import infer_leading_batch
@@ -39,8 +39,11 @@ from proofline.fleet.concurrent_certificates import (
 )
 from proofline.fleet.packing import (
     ConcurrentWorkloadSpec,
+    _job,
+    _resources,
     analyze_concurrent_workloads,
     default_device,
+    format_packing,
     sweep_optimal_job_packing,
 )
 from proofline.fleet.packing import host_bw_gbs as _host_bw_gbs
@@ -98,9 +101,19 @@ def _opt_bytes_and_traffic_per_param(
     mixed_precision_master_fp32: bool,
 ) -> tuple[float, float, float]:
     """Return `(opt_state_vram_B_per_param, compulsory_step_hbm_B_per_param, alu_flops_per_param)`."""
+    return _optimizer(optimizer).costs(elem_bytes, mixed_precision_master_fp32)
+
+
+def _optimizer(optimizer: str) -> Optimizer:
     name: str = optimizer.lower().strip()
-    rule: Optimizer = optimizers[name] if name in optimizers else optimizers["default"]
-    return rule.costs(elem_bytes, mixed_precision_master_fp32)
+    return optimizers[name] if name in optimizers else optimizers["default"]
+
+
+def _update_policy(policy: Saturation, sharing: Concurrency) -> native.UpdatePolicy:
+    return native.UpdatePolicy(
+        policy.eager_update_launches, policy.fused_update_launches,
+        sharing.clip_flops, sharing.unfused_update_factor,
+    )
 
 
 def workload_from_module(
@@ -153,107 +166,66 @@ def workload_from_module(
 
     b_sz: int = infer_leading_batch(example_input)
 
-    # 3-unit FLOP split across forward (+ backward if training)
-    w_tc = 0.0
-    w_alu = 0.0
-    w_sfu = 0.0
-    occ_sum = 0.0
-    occ_cnt = 0
-    n_sm = max(1, int(device.sm_count))
-
+    train: bool = phase != "forward"
+    operators: list[native.Operator] = []
     for node in dag.nodes:
-        ntc, nalu, nsfu = _raw_unit_flops(node)
-        mult = 1.0
-        if phase != "forward" and node.W_fwd > 0:
-            bwd_w = (node.W_bwd_dx if node.requires_grad_in else 0.0) + node.W_bwd_dw
-            mult = 1.0 + (bwd_w / max(node.W_fwd, 1e-12))
-        if is_fp32_compute:
-            # Pure IEEE FP32 GEMM/Conv executes on FP32 SIMT/ALU pipelines (`F_fp32`), not BF16 Tensor Cores
-            w_alu += (ntc + nalu) * mult
-            w_sfu += nsfu * mult
-        else:
-            w_tc += ntc * mult
-            w_alu += nalu * mult
-            w_sfu += nsfu * mult
-
-        if node.kind == "gemm" and all(k in node.attrs for k in ("m", "n")):
-            ctas = math.ceil(int(node.attrs["m"]) / policy.gemm_tile) * math.ceil(int(node.attrs["n"]) / policy.gemm_tile) * int(node.attrs.get("batch", 1))
-            occ_sum += min(1.0, float(ctas) / float(n_sm))
-            occ_cnt += 1
-
-    mean_occ = (occ_sum / occ_cnt) if occ_cnt > 0 else 1.0
-
-    p_trainable = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
-    p_total = sum(int(p.numel()) for p in model.parameters())
-    buf_bytes = sum(int(b.numel()) * int(b.element_size()) for b in model.buffers())
-    n_param_tensors = sum(1 for p in model.parameters() if p.requires_grad)
-
-    q_fwd_total = float(m_rep["Q_fused_MB"]) * 1e6
-    q_l2_hit = float(m_rep["repeated_param_MB"]) * 1e6 if bool(m_rep["l2_recurrent_resident"]) else 0.0
-    q_fwd_cold = max(0.0, q_fwd_total - q_l2_hit)
-    l2_ws = float(p_total) * b_elem + max(0.0, q_fwd_cold * policy.activation_fraction)
-
-    if phase == "forward":
-        q_hbm_cold = q_fwd_cold
-        q_l2_reused = q_l2_hit
-        q_shared_w = float(p_total) * b_elem
-        peak_vram = float(p_total) * b_elem + float(buf_bytes) + _dag_saved_act_bytes(dag, "forward")
-        shared_static_vram = float(p_total) * b_elem + float(buf_bytes)
-        q_pcie = 0.0 if getattr(device, "unified_memory", False) else float(dag.input_bytes)
-        t_solo_s = float(m_rep["T_stage_l2_recurrent_us"]) * 1e-6
-        t_eager_s = float(m_rep["T_eager_us"]) * 1e-6
-        n_kern = int(m_rep["n_kernels"])
-    else:
-        updates: Saturation = saturation()
-        optimizer = updates.default_optimizer if optimizer is None else optimizer
-        g_acc = max(1, int(grad_accum_steps))
-        b_grad = max(2.0, b_elem)
-        opt_vram_per_p, opt_rw_per_p, opt_flops_per_p = _opt_bytes_and_traffic_per_param(
-            optimizer, b_elem, mixed_precision_master_fp32
-        )
-        # Grad clip + Optimizer amortized by 1 / g_acc
-        opt_hbm = float(p_trainable) * (opt_rw_per_p + 2.0 * b_grad) / float(g_acc)
-        if not fused_optimizer:
-            opt_hbm *= policy.unfused_update_factor
-        w_alu += float(p_trainable) * (opt_flops_per_p + policy.clip_flops) / float(g_acc)
-
-        q_bwd_store = sum(float(n.Q_bwd_store) for n in dag.nodes)
-        q_hbm_cold = q_fwd_cold + max(0.0, q_bwd_store - q_l2_hit) + opt_hbm
-        q_l2_reused = 2.0 * q_l2_hit
-        q_shared_w = 0.0  # Independent training seeds update separate weights/gradients
-        static_vram = float(p_total) * b_elem + float(buf_bytes) + float(p_trainable) * (b_grad + opt_vram_per_p)
-        act_vram = _dag_saved_act_bytes(dag, "train")
-        peak_vram = static_vram + act_vram
-        shared_static_vram = 0.0
-        q_pcie = 0.0 if getattr(device, "unified_memory", False) else float(dag.input_bytes)
-        # A fused run adds one clipping launch to its update launches.
-        n_updates: int = (updates.fused_update_launches + 1 if fused_optimizer
-                          else updates.eager_update_launches * max(1, n_param_tensors))
-        step_s: float = device.tau_graph if fused_optimizer else device.eager_tau
-        opt_t_s: float = opt_hbm / device.BW + step_s * n_updates / g_acc
-        t_solo_s = float(ev["T_stage_floor_us"]) * 1e-6 + opt_t_s
-        n_kern = int(m_rep["n_kernels"]) * 3 + n_updates
-        t_eager_s = _dag_train_eager_s(dag, ev, device) + opt_t_s
-
+        gemm: tuple[int, int, int] | None = None
+        if node.kind == "gemm" and "m" in node.attrs and "n" in node.attrs:
+            gemm = (int(node.attrs["m"]), int(node.attrs["n"]), int(node.attrs.get("batch", 1)))
+        operators.append(native.Operator(
+            *_raw_unit_flops(node), node.W_fwd,
+            (node.W_bwd_dx if node.requires_grad_in else 0.0) + node.W_bwd_dw, gemm,
+        ))
+    work: native.Work = native.aggregate(
+        operators, train, is_fp32_compute, policy.gemm_tile, int(device.sm_count)
+    )
+    load: native.Load = native.Load(
+        sum(int(p.numel()) for p in model.parameters()),
+        sum(int(p.numel()) for p in model.parameters() if p.requires_grad),
+        sum(int(b.numel()) * int(b.element_size()) for b in model.buffers()),
+        b_elem, sum(1 for p in model.parameters() if p.requires_grad),
+    )
+    profile: native.ModuleProfile = native.ModuleProfile(
+        work,
+        float(m_rep["Q_fused_MB"]) * 1e6,
+        float(m_rep["repeated_param_MB"]) * 1e6 if m_rep["l2_recurrent_resident"] else 0.0,
+        sum(float(n.Q_bwd_store) for n in dag.nodes) if train else 0.0,
+        _dag_saved_act_bytes(dag, phase),
+        0.0 if device.unified_memory else float(dag.input_bytes),
+        float(ev["T_stage_floor_us"] if train else m_rep["T_stage_l2_recurrent_us"]) * 1e-6,
+        _dag_train_eager_s(dag, ev, device) if train else float(m_rep["T_eager_us"]) * 1e-6,
+        int(m_rep["n_kernels"]),
+    )
+    updates: Saturation = saturation()
+    optimizer = updates.default_optimizer if optimizer is None else optimizer
+    update: native.Update = (
+        _optimizer(optimizer).per_parameter(b_elem, mixed_precision_master_fp32)
+        if train else native.Update(0, 0, 0)
+    )
+    projection: native.ModuleJob = native.project(
+        _resources(device, 0.0), profile, load, policy.activation_fraction, train,
+        update, _update_policy(updates, policy), max(1, int(grad_accum_steps)), fused_optimizer,
+    )
+    demand: training.Job = projection.demand
     return ConcurrentWorkloadSpec(
         name=name or model.__class__.__name__,
         dtype=dt_str,
         phase=phase,
         batch_size=b_sz,
-        W_tc_flops=w_tc,
-        W_alu_flops=w_alu,
-        W_sfu_flops=w_sfu,
-        Q_hbm_cold_bytes=q_hbm_cold,
-        Q_l2_reused_bytes=q_l2_reused,
-        Q_shared_weight_bytes=q_shared_w,
-        Q_pcie_bytes=q_pcie,
-        l2_working_set_bytes=l2_ws,
-        peak_vram_bytes=peak_vram,
-        shared_static_vram_bytes=shared_static_vram,
-        T_crit_solo_s=t_solo_s,
-        T_eager_solo_s=t_eager_s,
-        n_kernels=max(1, n_kern),
-        mean_sm_occupancy=mean_occ,
+        W_tc_flops=demand.tensor,
+        W_alu_flops=demand.alu,
+        W_sfu_flops=demand.sfu,
+        Q_hbm_cold_bytes=demand.cold,
+        Q_l2_reused_bytes=demand.reused,
+        Q_shared_weight_bytes=demand.shared,
+        Q_pcie_bytes=demand.host,
+        l2_working_set_bytes=demand.working_set,
+        peak_vram_bytes=demand.peak,
+        shared_static_vram_bytes=demand.shared_static,
+        T_crit_solo_s=demand.critical,
+        T_eager_solo_s=projection.eager,
+        n_kernels=int(demand.kernels),
+        mean_sm_occupancy=work.mean_occupancy,
     )
 
 
@@ -419,7 +391,6 @@ def analyze_training_saturation(
     tdt = _parse_dtype(dtype)
     dt_str = str(tdt).replace("torch.", "")
     b_elem = float(dtype_bytes(dt_str))
-    gib = float(1024**3)
 
     policy: Saturation = saturation()
     optimizer = policy.default_optimizer if optimizer is None else optimizer
@@ -441,72 +412,15 @@ def analyze_training_saturation(
     n_param_tensors = max(1, sum(1 for p in model.parameters() if p.requires_grad))
     buf_bytes = sum(int(b.numel()) * int(b.element_size()) for b in model.buffers())
 
-    b_grad = max(2.0, b_elem)
-    opt_vram_per_p, opt_rw_per_p, opt_flops_per_p = _opt_bytes_and_traffic_per_param(
-        optimizer, b_elem, mixed_precision_master_fp32
-    )
-    v_static_bytes = float(p_total) * b_elem + float(buf_bytes) + float(p_trainable) * (b_grad + opt_vram_per_p)
-
     require_complete_report(m_cur)
-    n_stages: int = max(1, int(m_cur["n_stages"]))
-    remat_keep_frac: float = max(policy.remat_min_keep, min(policy.remat_max_keep, 1.0 / math.sqrt(max(2, n_stages))))
-    usable_vram_bytes: float = device.usable_vram_bytes(reserve_gib=vram_reserve_gib)
-
-    f_eff = float(device.peak_flops(tdt))
-    f_alu = float(device.peak_flops("fp32"))
-    bw = float(device.BW)
-    bw_pcie = max(1e9, _host_bw_gbs(device) * 1e9)
-    tau_g = float(device.tau_graph)
-    tau_e = float(device.eager_tau)
-    tau_sync_s: float = policy.sync_us * 1e-6  # Typical PCIe/driver stream-synchronize scalar readback bubble
-    g_acc = max(1, int(grad_accum_steps))
-
-    # Current 6-stage breakdown (per micro-batch step, with optimizer/clip amortized by 1 / g_acc)
-    t_fwd_fused_s = float(m_cur["T_stage_l2_recurrent_us"]) * 1e-6
-    t_bwd_fused_s = max(0.0, float(ev_cur_store["T_stage_floor_us"]) * 1e-6 - float(ev_cur_store["T_fwd_stage_us"]) * 1e-6)
-
-    clip_hbm_bytes = (3.0 * float(p_trainable) * b_grad) if grad_clip else 0.0
-    t_clip_fused_s = ((clip_hbm_bytes / bw) + (2.0 * tau_g if grad_clip else 0.0)) / float(g_acc)
-    t_clip_unopt_s = (
-        ((clip_hbm_bytes * policy.clip_traffic_ratio / bw) + float(n_param_tensors) * tau_e + (0.0 if sync_free_grad_clip else tau_sync_s))
-        / float(g_acc)
-        if grad_clip
-        else 0.0
+    g_acc: int = max(1, int(grad_accum_steps))
+    is_unified: bool = device.unified_memory
+    t_fwd_fused_s: float = float(m_cur["T_stage_l2_recurrent_us"]) * 1e-6
+    t_bwd_fused_s: float = max(
+        0.0, float(ev_cur_store["T_stage_floor_us"]) * 1e-6 -
+        float(ev_cur_store["T_fwd_stage_us"]) * 1e-6
     )
 
-    opt_compulsory_bytes = float(p_trainable) * opt_rw_per_p
-    t_opt_fused_s = (
-        max(opt_compulsory_bytes / bw, float(p_trainable) * opt_flops_per_p / f_alu, policy.fused_update_launches * tau_g) / float(g_acc)
-    )
-    t_opt_unopt_s = (
-        (max(policy.optimizer_traffic_ratio * opt_compulsory_bytes / bw, float(p_trainable) * opt_flops_per_p / f_alu) + policy.eager_update_launches * float(n_param_tensors) * tau_e)
-        / float(g_acc)
-    )
-
-    is_unified = bool(getattr(device, "unified_memory", False))
-    q_h2d_cur = 0.0 if is_unified else float(dag_cur.input_bytes)
-    t_h2d_pinned_s = 0.0 if is_unified else (q_h2d_cur / bw_pcie)
-    t_h2d_unpinned_s = 0.0 if is_unified else (q_h2d_cur / (policy.pageable_bandwidth_fraction * bw_pcie) + policy.pageable_overhead_us * 1e-6)
-    t_cpu_data_s = float(b_cur) * max(0.0, float(cpu_data_ms_per_sample)) * 1e-3
-
-    # Eager / unoptimized user config step time vs fully fused/compiled step time at `b_cur`
-    t_fwd_bwd_eager_s = _dag_train_eager_s(dag_cur, ev_cur_store, device)
-    t_clip_cur_s = t_clip_fused_s if sync_free_grad_clip else t_clip_unopt_s
-    t_opt_cur_s = t_opt_fused_s if fused_optimizer else t_opt_unopt_s
-    t_sync_log_s = tau_sync_s if per_step_item_sync else 0.0
-    if (host_pinned_h2d or is_unified) and not per_step_item_sync:
-        t_step_current_s = max(t_fwd_bwd_eager_s + t_clip_cur_s + t_opt_cur_s, t_h2d_pinned_s, t_cpu_data_s)
-    else:
-        t_step_current_s = t_fwd_bwd_eager_s + t_clip_cur_s + t_opt_cur_s + t_sync_log_s + max(t_h2d_unpinned_s, t_cpu_data_s)
-
-    t_gpu_ideal_bcur_s = t_fwd_fused_s + t_bwd_fused_s + t_clip_fused_s + t_opt_fused_s
-    t_step_compiled_bcur_s = max(t_gpu_ideal_bcur_s, t_h2d_pinned_s, t_cpu_data_s)
-
-    w_train_bcur = float(ev_cur_store["W_tot_GFLOP"]) * 1e9
-    achieved_mfu_cur_pct = 100.0 * (w_train_bcur / max(t_step_current_s, 1e-12)) / max(f_eff, 1e-12)
-    ceiling_mfu_bcur_pct = 100.0 * (w_train_bcur / max(t_gpu_ideal_bcur_s, 1e-12)) / max(f_eff, 1e-12)
-
-    # Parametric micro-batch scaling model calibrated from exact `b=1` and `b=2` DAG traces
     def _probe(dag: Any, estimate: dict[str, Any]) -> training.Probe:
         return training.Probe(
             float(estimate["W_tot_GFLOP"]) * 1e9,
@@ -514,33 +428,7 @@ def analyze_training_saturation(
             _dag_saved_act_bytes(dag, "train"),
         )
 
-    fit: training.BatchFit = training.fit_batches(
-        _probe(dag_b1, ev_b1_s), _probe(dag_b2, ev_b2_s),
-        compute_rate=f_eff, bandwidth=bw, serial=float(ev_b1_s["S_crit_tot"]) * tau_g,
-        clip=t_clip_fused_s, optimizer=t_opt_fused_s,
-        free_bytes=usable_vram_bytes - v_static_bytes, keep_fraction=remat_keep_frac,
-        remat_work_ratio=policy.remat_work_ratio, remat_extra_traffic=policy.remat_extra_traffic,
-        candidates=policy.candidate_batches,
-        reference_batch=max(policy.candidate_batches[-1], b_cur * policy.reference_ratio),
-        target_fraction=policy.target_fraction, current_batch=b_cur, probe_ratio=policy.probe_ratio,
-    )
-    act_per_sample_store: float = fit.activation_slope
-    act_const_store: float = fit.activation_intercept
-    b_max_store: int = int(fit.store_limit)
-    b_max_remat: int = int(fit.remat_limit)
-    b_sat: int = int(fit.saturation)
-    tps_best_store: float = fit.store_rate
-    tps_best_remat: float = fit.remat_rate
-    recommend_remat: bool = b_cur > b_max_store or (
-        b_max_store < b_sat and tps_best_remat > tps_best_store * (1.0 + policy.remat_min_gain)
-    )
-
-    # Minimum grad_accum_steps so fused optimizer + grad clip takes <= 5% of step time
-    raw_opt_1step_s = (t_clip_fused_s + t_opt_fused_s) * float(g_acc)
-    min_g_acc = max(1, math.ceil(raw_opt_1step_s / max(0.05 * (t_fwd_fused_s + t_bwd_fused_s), 1e-12)))
-    min_dataloader_sps = float(b_cur) / max(t_gpu_ideal_bcur_s, 1e-12)
-
-    # Multi-seed / multi-job packing check for scientifically locked `batch_size`
+    # Independent seeds use the full input-gradient trace, unlike the scaling probes.
     wl_cur = workload_from_module(
         model,
         example_input,
@@ -552,15 +440,73 @@ def analyze_training_saturation(
         grad_accum_steps=g_acc,
         mixed_precision_master_fp32=mixed_precision_master_fp32,
     )
-    pack_plan = sweep_optimal_job_packing(wl_cur, device, max_jobs=policy.packing_max_jobs, vram_reserve_gib=vram_reserve_gib)
+    sharing: Concurrency = concurrency()
+    request: native.Request = native.Request(
+        capacity=_resources(device, vram_reserve_gib),
+        compute_rate=device.peak_flops(tdt),
+        unified=is_unified,
+        load=native.Load(p_total, p_trainable, buf_bytes, b_elem, n_param_tensors),
+        update=_optimizer(optimizer).per_parameter(b_elem, mixed_precision_master_fp32),
+        update_policy=_update_policy(policy, sharing),
+        step=native.StepProfile(
+            b_cur, float(ev_cur_store["W_tot_GFLOP"]) * 1e9, dag_cur.input_bytes,
+            m_cur["n_stages"], t_fwd_fused_s, t_bwd_fused_s,
+            _dag_train_eager_s(dag_cur, ev_cur_store, device),
+        ),
+        loop=native.Loop(
+            g_acc, grad_clip, sync_free_grad_clip, fused_optimizer, host_pinned_h2d,
+            per_step_item_sync, lock_batch_size, float(cpu_data_ms_per_sample) * 1e-3,
+        ),
+        one=_probe(dag_b1, ev_b1_s),
+        two=_probe(dag_b2, ev_b2_s),
+        critical_steps=ev_b1_s["S_crit_tot"],
+        scaling=native.Scaling(
+            policy.candidate_batches, policy.target_fraction, policy.reference_ratio,
+            policy.probe_ratio, policy.remat_min_keep, policy.remat_max_keep,
+            policy.remat_work_ratio, policy.remat_extra_traffic, policy.remat_min_gain,
+        ),
+        overheads=native.Overheads(
+            policy.sync_us * 1e-6, policy.clip_traffic_ratio, policy.optimizer_traffic_ratio,
+            policy.pageable_bandwidth_fraction, policy.pageable_overhead_us * 1e-6,
+            policy.compile_threshold_us * 1e-6, policy.optimizer_threshold_us * 1e-6,
+            policy.packing_threshold_pct,
+        ),
+        seed=_job(wl_cur),
+        packing=native.PackingPolicy(policy.packing_max_jobs, sharing.packing_min_gain),
+    )
+    return _render_saturation(
+        native.analyze(request), wl_cur, device, p_trainable, optimizer,
+        policy.eager_update_launches * n_param_tensors, t_fwd_fused_s, t_bwd_fused_s,
+    )
 
-    # Build ranked saturation prescriptions
+
+def _render_saturation(
+    plan: native.Plan,
+    wl_cur: ConcurrentWorkloadSpec,
+    device: GPU,
+    p_trainable: int,
+    optimizer: str,
+    update_launches: int,
+    t_fwd_fused_s: float,
+    t_bwd_fused_s: float,
+) -> dict[str, Any]:
+    """Project native decisions onto the existing report and CLI vocabulary."""
+    b_cur: int = wl_cur.batch_size
+    gib: float = float(1024**3)
+    pack_plan: dict[str, Any] = format_packing(plan.packing, wl_cur, device)
+    fit: training.BatchFit = plan.fit
+    actions: native.Actions = plan.actions
+    timing: native.Timing = plan.timing
+    b_max_store: int = int(fit.store_limit)
+    b_max_remat: int = int(fit.remat_limit)
+    b_sat: int = int(fit.saturation)
+    ceiling_mfu_bcur_pct: float = timing.compiled_mfu_pct
     prescriptions: list[dict[str, Any]] = []
-    compile_save_us = max(0.0, (t_fwd_bwd_eager_s - (t_fwd_fused_s + t_bwd_fused_s)) * 1e6)
-    if compile_save_us > policy.compile_threshold_us:
+    if actions.compile is not None:
+        compile_save_us: float = actions.compile * 1e6
         graph_note = (
             ""
-            if is_unified
+            if device.unified_memory
             else " (and `CUDAGraph` with `capture_error_mode='thread_local'` if static shapes; keep `DataLoader(pin_memory=False)` during capture to avoid multi-thread capture errors)"
         )
         prescriptions.append(
@@ -570,17 +516,17 @@ def analyze_training_saturation(
                 "detail": f"Wrap forward+backward in `torch.compile`{graph_note} to cut eager launch & unfused activation spills by {compile_save_us:.1f} us/step.",
             }
         )
-    if not fused_optimizer and (t_opt_unopt_s - t_opt_fused_s) * 1e6 > policy.optimizer_threshold_us:
-        opt_save_us = (t_opt_unopt_s - t_opt_fused_s) * 1e6
+    if actions.fuse_optimizer is not None:
+        opt_save_us: float = actions.fuse_optimizer * 1e6
         prescriptions.append(
             {
                 "action": "fused_optimizer_step",
                 "saved_us_per_step": round(opt_save_us, 2),
-                "detail": f"Use a fused implementation of `{optimizer}` to collapse {policy.eager_update_launches * n_param_tensors} per-parameter kernels into a single-pass multi-tensor update (-{opt_save_us:.1f} us/step).",
+                "detail": f"Use a fused implementation of `{optimizer}` to collapse {update_launches} per-parameter kernels into a single-pass multi-tensor update (-{opt_save_us:.1f} us/step).",
             }
         )
-    if (grad_clip and not sync_free_grad_clip) or per_step_item_sync:
-        sync_save_us = ((t_clip_unopt_s - t_clip_fused_s) + t_sync_log_s) * 1e6
+    if actions.remove_sync is not None:
+        sync_save_us: float = actions.remove_sync * 1e6
         prescriptions.append(
             {
                 "action": "eliminate_per_step_host_sync",
@@ -588,8 +534,8 @@ def analyze_training_saturation(
                 "detail": "Avoid `.item()` loss printing every step (log every 50-100 steps on detached GPU tensor) and use tensor-clamped `foreach=True` grad clipping.",
             }
         )
-    if not lock_batch_size and b_cur < b_sat and b_max_store > b_cur:
-        target_b = min(b_max_store, b_sat)
+    if actions.target_batch is not None:
+        target_b: int = int(actions.target_batch)
         prescriptions.append(
             {
                 "action": "increase_micro_batch_to_saturate",
@@ -597,15 +543,15 @@ def analyze_training_saturation(
                 "detail": f"Current batch B={b_cur} is below saturation B_sat={b_sat} (ceiling MFU={ceiling_mfu_bcur_pct:.1f}%); scale micro-batch to B={target_b} (safe <= B_max={b_max_store}).",
             }
         )
-    if recommend_remat and not lock_batch_size:
+    if actions.checkpoint:
         prescriptions.append(
             {
                 "action": "enable_activation_checkpointing_for_larger_batch",
                 "saved_us_per_step": 0.0,
-                "detail": f"Store-all caps batch at B_max={b_max_store} < B_sat={b_sat}; activation checkpointing raises B_max to {b_max_remat} for higher net samples/s ({tps_best_remat:.1f} vs {tps_best_store:.1f}).",
+                "detail": f"Store-all caps batch at B_max={b_max_store} < B_sat={b_sat}; activation checkpointing raises B_max to {b_max_remat} for higher net samples/s ({fit.remat_rate:.1f} vs {fit.store_rate:.1f}).",
             }
         )
-    if pack_plan["optimal_packed_vmap_P"] > 1 and (lock_batch_size or ceiling_mfu_bcur_pct < policy.packing_threshold_pct):
+    if actions.pack_seeds:
         prescriptions.append(
             {
                 "action": "pack_concurrent_seeds_or_ablations",
@@ -618,35 +564,34 @@ def analyze_training_saturation(
             }
         )
 
-    v_cur_total_gib = (v_static_bytes + act_const_store + b_cur * act_per_sample_store) / gib
     return {
-        "model": model.__class__.__name__,
+        "model": wl_cur.name,
         "device": device.name,
-        "dtype": dt_str,
+        "dtype": wl_cur.dtype,
         "trainable_params": p_trainable,
         "batch_size_current": b_cur,
         "B_saturation": b_sat,
         "B_max_vram_store": b_max_store,
         "B_max_vram_remat": b_max_remat,
-        "recommend_activation_checkpointing": recommend_remat,
-        "min_grad_accum_for_5pct_opt_overhead": min_g_acc,
-        "min_dataloader_samples_per_sec": round(min_dataloader_sps, 1),
-        "vram_static_weights_grads_opt_GiB": round(v_static_bytes / gib, 3),
-        "vram_saved_act_per_sample_MB": round(act_per_sample_store / 1e6, 3),
-        "vram_current_total_GiB": round(v_cur_total_gib, 3),
-        "fits_vram_without_wddm_spill": (v_cur_total_gib * gib) <= usable_vram_bytes,
-        "T_step_current_eager_us": round(t_step_current_s * 1e6, 2),
-        "T_step_compiled_fused_us": round(t_step_compiled_bcur_s * 1e6, 2),
-        "samples_per_sec_current_ceiling": round(float(b_cur) / max(t_step_current_s, 1e-12), 2),
-        "samples_per_sec_compiled_fused_ceiling": round(float(b_cur) / max(t_step_compiled_bcur_s, 1e-12), 2),
-        "mfu_current_ceiling_pct": round(achieved_mfu_cur_pct, 2),
+        "recommend_activation_checkpointing": plan.recommend_remat,
+        "min_grad_accum_for_5pct_opt_overhead": int(timing.min_accumulation),
+        "min_dataloader_samples_per_sec": round(timing.min_loader_rate, 1),
+        "vram_static_weights_grads_opt_GiB": round(plan.static_bytes / gib, 3),
+        "vram_saved_act_per_sample_MB": round(fit.activation_slope / 1e6, 3),
+        "vram_current_total_GiB": round(plan.total_bytes / gib, 3),
+        "fits_vram_without_wddm_spill": plan.fits,
+        "T_step_current_eager_us": round(timing.current * 1e6, 2),
+        "T_step_compiled_fused_us": round(timing.compiled * 1e6, 2),
+        "samples_per_sec_current_ceiling": round(float(b_cur) / max(timing.current, 1e-12), 2),
+        "samples_per_sec_compiled_fused_ceiling": round(float(b_cur) / max(timing.compiled, 1e-12), 2),
+        "mfu_current_ceiling_pct": round(timing.current_mfu_pct, 2),
         "mfu_compiled_fused_ceiling_pct": round(ceiling_mfu_bcur_pct, 2),
         "step_breakdown_fused_us": {
             "1_fwd_us": round(t_fwd_fused_s * 1e6, 3),
             "2_bwd_us": round(t_bwd_fused_s * 1e6, 3),
-            "3_grad_clip_amortized_us": round(t_clip_fused_s * 1e6, 3),
-            "4_optimizer_amortized_us": round(t_opt_fused_s * 1e6, 3),
-            "5_pinned_h2d_us": round(t_h2d_pinned_s * 1e6, 3),
+            "3_grad_clip_amortized_us": round(timing.clip * 1e6, 3),
+            "4_optimizer_amortized_us": round(timing.optimizer * 1e6, 3),
+            "5_pinned_h2d_us": round(timing.pinned * 1e6, 3),
         },
         "multi_job_packing": pack_plan,
         "prescriptions": prescriptions,

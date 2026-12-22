@@ -172,3 +172,114 @@ def test_module_partition_uses_configured_overlaps_and_optimizer() -> None:
         assert explicit["phase"] == "forward"
         assert explicit["opt_work_flops_per_gpu"] == 0.0
         assert explicit["usable_vram_per_gpu_GiB"] == 79.0
+
+
+def test_recommended_llm_layout_replays_for_ragged_batches() -> None:
+    config = qwen3_8_flash_next_config()
+    gpu: GPU = GPU_PRESETS["h100"]
+    # Eleven samples span an uneven number of replicas. Compare a full
+    # search with an explicit one-layout request, including the same CP/EP
+    # communication and counterfactual protocol costs.
+    for phase in ("prefill", "decode", "both"):
+        request: dict[str, Any] = {"prompt_len": 257, "gen_len": 11, "phase": phase}
+        selected: dict[str, Any] = recommend_optimal_parallelism(
+            llm_config=config,
+            gpu=gpu,
+            world_size=8,
+            global_batch_size=11,
+            objective="pareto",
+            **request,
+        )
+        best: dict[str, Any] = selected["best"]
+        direct: dict[str, Any] = analyze_distributed_llm(
+            config,
+            gpu,
+            ParallelStrategy(**best["strategy"]),
+            batch_size=11,
+            **request,
+        )
+        assert {k: best[k] for k in direct} == direct
+        assert best in selected["pareto_frontier"]
+
+
+def test_search_captures_host_shapes_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from torch import nn
+
+    from proofline.fleet import distributed
+
+    batches: list[int] = []
+    original = distributed._module_profile
+
+    def trace(
+        model: nn.Module, sample: tuple[int, ...], *args: Any
+    ) -> distributed._ModuleProfile:
+        batches.append(sample[0])
+        return original(model, sample, *args)
+
+    monkeypatch.setattr(distributed, "_module_profile", trace)
+    report = recommend_optimal_parallelism(
+        model=nn.Linear(32, 16, device="meta"),
+        example_input=(8, 32),
+        gpu="h100",
+        world_size=4,
+        global_batch_size=16,
+    )
+    assert batches[0] == 1
+    assert sorted(batches) == [1, 4, 8, 16]
+    assert report["num_candidates"] > len(batches)
+
+
+def test_mixed_dense_prefix_uses_active_traffic_and_stored_capacity() -> None:
+    from proofline.serving.models import resolve_llm_config
+
+    # 6b2409a: a dense prefix affects the stored and active residuals differently.
+    report: dict[str, Any] = analyze_distributed_llm(
+        resolve_llm_config("deepseek-v3"),
+        GPU_PRESETS["h100"],
+        ParallelStrategy(
+            dp=2, tp=2, pp=2, cp=2, ep=2, num_microbatches=3, async_tp_overlap=True
+        ),
+        phase="prefill",
+        batch_size=7,
+        prompt_len=307,
+    )
+    assert report["vram_weights_per_gpu_GiB"] == pytest.approx(152.34555052639917)
+    assert report["TTFT_ms"] == pytest.approx(242.0759908886501)
+
+
+def test_parallel_cli_prints_selected_scope(capsys: pytest.CaptureFixture[str]) -> None:
+    from proofline.cli import main
+
+    main(["plan", "--mode", "parallel", "llama3-8b", "--gpu", "2xh100"])
+    text: str = capsys.readouterr().out
+    assert "Best:" in text and "E2E=" in text and " tok/s" in text
+
+    main(
+        [
+            "plan",
+            "--mode",
+            "parallel",
+            "deepseek-v3",
+            "--gpu",
+            "1xh100",
+            "--world-size",
+            "1",
+        ]
+    )
+    text = capsys.readouterr().out
+    assert "fitting=0/" in text and "lightest layout" in text
+
+    module: list[str] = [
+        "--model",
+        "torch.nn:Linear(in_features=32,out_features=16)",
+        "--input",
+        "8,32",
+        "--gpu",
+        "h100",
+    ]
+    main([*module, "--dist", "dp=2"])
+    text = capsys.readouterr().out
+    assert "T_step=" in text and "comm_exposed=" in text and "samples/s" in text
+    main([*module, "--recommend-parallel", "2"])
+    text = capsys.readouterr().out
+    assert "Best:" in text and "T_step=" in text and "samples/s" in text

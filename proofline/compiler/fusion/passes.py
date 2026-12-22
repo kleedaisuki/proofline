@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any
 
-import torch.nn as nn
+from torch import nn
 
+from proofline._native.spatial import SpatialModel
 from proofline.compiler.fusion.contracts import KernelContract
 from proofline.graph.autodiff_bounds import (
     ComputeDAG,
@@ -33,6 +35,7 @@ class BackwardProblem:
     output_node_ids: set[int]
     diff_output_node_ids: Sequence[int] | None
     input_grad_policy: str
+    spatial: SpatialModel | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,22 +71,15 @@ class Liveness:
 
 @dataclass(frozen=True, slots=True)
 class Primals:
-    add_bwd_buffer_primal: Callable[[str, tuple[Any, ...], str, float], None]
     get_ext_tid: Callable[[dict[str, Any]], str]
-    producer_recompute_profile: Callable[[int], tuple[str, str, bool, bool, float, float]]
     bwd_buf_input_labels: dict[str, list[str]]
     bwd_buf_read_bytes: dict[str, float]
-    cand_map: dict[str, dict[str, Any]]
-    cand_order: list[str]
     fwd_extra_writes: dict[int, list[tuple[str, float]]]
 
 
 @dataclass(frozen=True, slots=True)
 class Retention:
-    collect_replay_closure: Callable[[int, set[str], set[str]], dict[str, Any]]
-    entry_by_tid: dict[str, dict[str, Any]]
     memory_budget_exceeded: bool
-    orig_direct_consumers: dict[str, set[str]]
     planned_entries: list[dict[str, Any]]
 
 
@@ -158,6 +154,7 @@ class Partition:
     active_nodes: list[OpNode]
     eval_inv_ids: set[int]
     raw_groups: list[tuple[str, list[OpNode], dict[str, Any] | None]]
+    spatial: SpatialModel | None = None
 
 
 @dataclass(frozen=True, slots=True)

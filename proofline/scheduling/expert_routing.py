@@ -3,11 +3,29 @@
 from __future__ import annotations
 
 import decimal
-from typing import Sequence
+from collections.abc import Callable, Sequence
+from functools import lru_cache
 
 from proofline.scheduling.non_gemm_common import (
     _safe_float,
 )
+
+
+@lru_cache(maxsize=32)
+def _zipf_weights(
+    alpha: decimal.Decimal, precision: int, start: int, stop: int
+) -> tuple[tuple[decimal.Decimal, ...], decimal.Decimal]:
+    """Normalized weights for a suffix of the ordered expert population.
+
+    The caller installs an isolated half-even context. Precision is part of
+    identity so a Hamilton tie retry cannot reuse less precise weights.
+    """
+    logs: list[decimal.Decimal] = [
+        -alpha * decimal.Decimal(i + 1).ln() for i in range(start, stop)
+    ]
+    peak: decimal.Decimal = max(logs)
+    weights: tuple[decimal.Decimal, ...] = tuple((value - peak).exp() for value in logs)
+    return weights, sum(weights, decimal.Decimal(0))
 
 
 def _validate_routing_conservation(
@@ -181,10 +199,18 @@ def _build_routing_counts(
                 open_idxs = [i for i in range(num_experts) if not capped[i]]
                 if not open_idxs:
                     break
-                d_lws: list[decimal.Decimal] = [-d_alpha * decimal.Decimal(i + 1).ln() for i in open_idxs]
-                d_max_lw: decimal.Decimal = max(d_lws)
-                d_ws: list[decimal.Decimal] = [(lw - d_max_lw).exp() for lw in d_lws]
-                d_sum: decimal.Decimal = sum(d_ws, decimal.Decimal(0))
+                # Monotone Zipf targets always cap a prefix. Keep large
+                # arbitrary-precision populations transient during experiments.
+                start: int = open_idxs[0]
+                weights_for: Callable[
+                    [decimal.Decimal, int, int, int],
+                    tuple[tuple[decimal.Decimal, ...], decimal.Decimal],
+                ] = (
+                    _zipf_weights
+                    if prec_digits * len(open_idxs) <= 120 * 4096
+                    else _zipf_weights.__wrapped__
+                )
+                d_ws, d_sum = weights_for(d_alpha, prec_digits, start, num_experts)
                 d_rem: decimal.Decimal = decimal.Decimal(remaining)
                 d_targets: list[tuple[int, decimal.Decimal]] = [
                     (i, (d_rem * dw) / d_sum) for i, dw in zip(open_idxs, d_ws)

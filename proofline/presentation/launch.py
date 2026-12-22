@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from proofline.hardware.devices import GPU, parse_device_spec
 from proofline.presentation.workload import prefill_only
 
 if TYPE_CHECKING:
+    from proofline._native import deployment, launch_plan
     from proofline.engine.expression import Expression
 
 
@@ -132,89 +132,157 @@ def emit_launch_configs(
     device, parsed_n = parse_device_spec(gpu)
     n_gpu: int = max(1, int(num_gpus) if int(num_gpus) > 1 else parsed_n)
 
-    ref: str = str(model_ref or getattr(cfg, "name", "model")).strip()
-    ctx_len: int = int(prompt_len) + int(gen_len)
-    q_low: str = str(quant).lower().strip()
+    from proofline._native import launch_plan
+    from proofline.serving.deployment import Offer, Study, prepare_study
+    from proofline.serving.economics import report
+    from proofline.serving.launch import plan_launch
 
+    sizing: launch_plan.LaunchSizing
     slo: dict[str, Any]
     if slo_report:
         slo = slo_report
+        sizing = _legacy_sizing(
+            cfg, device, n_gpu, quant, prompt_len, gen_len, slo_report, offload_report
+        )
     else:
-        from proofline.serving.economics import analyze_serving_slo
-
-        slo = analyze_serving_slo(
+        study: Study = prepare_study(
             cfg,
-            device,
-            num_gpus=n_gpu,
             prompt_len=prompt_len,
             gen_len=gen_len,
-            quant=q_low,
+            ttft_slo_ms=None,
+            tpot_slo_ms=None,
+            prefix_cache_hit_rate=None,
         )
-    policy: Mapping[str, Any] = settings("launch")
-    tp: int = int(getattr(dist_strategy, "tp", 0) or slo.get("tp_degree", 1))
-    pp: int = int(getattr(dist_strategy, "pp", 1) or 1)
-    ep: int = int(getattr(dist_strategy, "ep", 1) or 1)
-    dp: int = int(
-        getattr(dist_strategy, "dp", 0) or slo.get("dp_replicas", max(1, n_gpu // max(1, tp)))
+        offer: Offer = study.offer(device, quant, num_gpus=n_gpu)
+        result: deployment.Recommendation = study.request.fit(offer.request, [], [])
+        slo = report(study, offer, result.primary)
+        sizing = (
+            launch_plan.launch_sizing(result)
+            if offload_report is None
+            else _legacy_sizing(
+                cfg,
+                device,
+                n_gpu,
+                quant,
+                prompt_len,
+                gen_len,
+                slo,
+                offload_report,
+                weights=result.primary.weights_bytes,
+            )
+        )
+
+    plan, offload = plan_launch(
+        cfg,
+        device,
+        n_gpu,
+        quant,
+        prompt_len,
+        gen_len,
+        sizing,
+        host_ram_gb=host_ram_gb,
+        host_bw_gbs=host_bw_gbs,
+        dist_strategy=dist_strategy,
     )
-    kv_batch: int = int(slo.get("max_kv_batch_per_replica", 1) or 1)
-    fallback: int = max(1, min(policy["max_fallback_seqs"], kv_batch))
-    batch: int = int((slo.get("colocated_best") or {}).get("batch_per_replica") or fallback)
-    moe: bool = bool(getattr(cfg, "is_moe", False))
-    fits: bool = bool(slo.get("fits_vram", False))
-    off: dict[str, Any] | None = offload_report
-    if off is None and moe and n_gpu == 1 and not slo.get("fits_vram", True):
-        from proofline.serving.routing import analyze_moe_offload_placement
+    return render_launch(
+        cfg,
+        device,
+        n_gpu,
+        quant,
+        gen_len,
+        plan,
+        slo,
+        offload if offload_report is None else offload_report,
+        model_ref,
+    )
 
-        off = analyze_moe_offload_placement(
-            cfg,
-            device,
-            quant=q_low,
-            prompt_len=prompt_len,
-            gen_len=gen_len,
-            host_ram_gb=host_ram_gb,
-            host_bw_gbs=host_bw_gbs,
+
+def _legacy_sizing(
+    cfg: Any,
+    device: GPU,
+    devices: int,
+    quant: str,
+    prompt: int,
+    generated: int,
+    slo: Mapping[str, Any],
+    off: Mapping[str, Any] | None,
+    *,
+    weights: float | None = None,
+) -> launch_plan.LaunchSizing:
+    """Translate optional legacy report fields only at the old public entry point."""
+    from proofline._native import launch_plan
+
+    prior: launch_plan.OffloadAssessment | None = None
+    if off is not None:
+        prior = launch_plan.OffloadAssessment(
+            fits=bool(off.get("fits_tiered_vram_plus_host", False)),
+            host_layers=max(0, int(off.get("host_offloaded_expert_layers", 0))),
         )
+    fits: bool = bool(slo.get("fits_vram", False))
+    moe: bool = bool(getattr(cfg, "is_moe", False))
+    # Pinned reports already describe complete residency, including external
+    # quantizations unknown to the model catalog. Keep these reports replayable.
+    if weights is None and not fits and not (moe and prior and prior.supports_pinning):
+        from proofline.serving.generation import lower_target, make_plan
+        from proofline.serving.quantization import _coerce_quant_spec
+
+        weights = (
+            make_plan(
+                cfg,
+                lower_target(device, _coerce_quant_spec(quant)),
+                max(1, prompt),
+                max(0, generated),
+            )
+            .evaluate(1)
+            .weights_bytes
+        )
+    return launch_plan.LaunchSizing(
+        degree=int(slo.get("tp_degree", 1)),
+        replicas=int(slo.get("dp_replicas", 0)),
+        max_batch=int(slo.get("max_kv_batch_per_replica", 1) or 1),
+        batch=int((slo.get("colocated_best") or {}).get("batch_per_replica") or 0),
+        fits_vram=fits,
+        evaluate_expert_offload=off is None
+        and moe
+        and devices == 1
+        and not slo.get("fits_vram", True),
+        weights_bytes=weights or 0.0,
+        prior=prior,
+    )
+
+
+def render_launch(
+    cfg: Any,
+    device: GPU,
+    n_gpu: int,
+    quant: str,
+    gen_len: int,
+    plan: launch_plan.LaunchPlan,
+    slo: Mapping[str, Any],
+    off: Mapping[str, Any] | None,
+    model_ref: str | None,
+) -> dict[str, Any]:
+    ref: str = str(model_ref or getattr(cfg, "name", "model")).strip()
+    q_low: str = str(quant).lower().strip()
+    moe: bool = bool(getattr(cfg, "is_moe", False))
     gguf_name: str = (
         ref if ref.lower().endswith(".gguf") else f"{ref.replace('/', '_')}-{q_low.upper()}.gguf"
     )
-    pinned_fits: bool = bool(
-        moe
-        and not fits
-        and off is not None
-        and off.get("fits_tiered_vram_plus_host", False)
-        and int(off.get("host_offloaded_expert_layers", 0)) > 0
-    )
-    ngl: int = int(getattr(cfg, "n_layers", 0))
-    if not (fits or pinned_fits):
-        from proofline.serving.generation import analyze_llm_generation
-
-        probe: dict[str, Any] = analyze_llm_generation(
-            cfg, device, prompt_len=prompt_len, gen_len=gen_len, batch_size=1, quant=q_low
-        )
-        weight_gib: float = max(
-            policy["minimum_weights_gib"], float(probe["vram_weights_GB"]) * 1e9 / 1024**3
-        )
-        usable_gib: float = (
-            device.usable_vram_bytes(reserve_gib=policy["vram_reserve_gib"]) / 1024**3
-        )
-        ngl = max(0, min(ngl, math.floor(ngl * usable_gib / weight_gib)))
-
     fields: dict[str, str | int] = {
-        "tp": tp,
-        "pp": pp,
-        "dp": dp,
-        "ep": ep,
+        "tp": plan.tp,
+        "pp": plan.pp,
+        "dp": plan.dp,
+        "ep": plan.ep,
         "gpus": n_gpu,
-        "context": ctx_len,
-        "batch": batch,
-        "parallel": min(batch, policy["max_parallel"]),
-        "gpu_layers": ngl,
-        "expert_parallel": max(ep, tp),
+        "context": plan.context,
+        "batch": plan.batch,
+        "parallel": plan.parallel,
+        "gpu_layers": plan.gpu_layers,
+        "expert_parallel": plan.expert_parallel,
         "moe": int(moe),
         "supports_fp8": int(device.supports_fp8),
-        "fits": int(fits),
-        "pinned": int(pinned_fits),
+        "fits": int(plan.fits),
+        "pinned": int(plan.pinned),
         "model": ref,
         "quant": q_low,
         "gguf": gguf_name,
@@ -226,13 +294,21 @@ def emit_launch_configs(
 
     notes: list[str] = []
     input_only: bool = gen_len == 0 or prefill_only(slo)
-    if not input_only and slo.get("recommended_mode") == "pd_disaggregated" and slo.get("pd_disaggregated_best"):
+    if (
+        not input_only
+        and slo.get("recommended_mode") == "pd_disaggregated"
+        and slo.get("pd_disaggregated_best")
+    ):
         pd = slo["pd_disaggregated_best"]
         notes.append(
             f"PD disaggregation recommended: dedicate {pd['prefill_gpus']} GPU(s) to Prefill and {pd['decode_gpus']} GPU(s) to Decode ({pd['output_tok_per_s']:.0f} out tok/s, ${pd['usd_per_1m_output_tokens']:.3f}/1M out tok)."
         )
-    if off is not None and not slo.get("fits_vram", False) and pinned_fits:
-        rate: str = "" if input_only or prefill_only(off) else f" -> ceiling {off['ceiling_cpu_expert_hybrid_tok_per_s']:.1f} tok/s"
+    if off is not None and plan.pinned:
+        rate: str = (
+            ""
+            if input_only or prefill_only(off)
+            else f" -> ceiling {off['ceiling_cpu_expert_hybrid_tok_per_s']:.1f} tok/s"
+        )
         notes.append(
             f"MoE expert offload fits VRAM ({off['pinned_backbone_and_kv_GiB']:.1f} GiB pinned + {off['routed_expert_pool_GiB']:.1f} GiB experts on host RAM{rate})."
         )
@@ -241,10 +317,10 @@ def emit_launch_configs(
         "model": ref,
         "device": f"{n_gpu}x{device.name}" if n_gpu > 1 else device.name,
         "quant": q_low,
-        "tp": tp,
-        "pp": pp,
-        "dp": dp,
-        "ep": ep,
+        "tp": plan.tp,
+        "pp": plan.pp,
+        "dp": plan.dp,
+        "ep": plan.ep,
         **commands,
         "commands": commands,
         "notes": notes,

@@ -54,7 +54,7 @@ def description() -> dict[str, Any]:
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.fitting import FitRequest, fit
+    from proofline.host.serving import FitRequest, fit
 
     policy: dict[str, Any] = effective_settings("fit")
     compare: list[str] | None = None

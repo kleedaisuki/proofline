@@ -2,51 +2,54 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 from typing import Any
 
-from proofline.compiler.forge.policy import TUNING
+from proofline._native.codegen import FxGemmLaunch, fx_gemm_launch
+from proofline.compiler.forge.policy import TUNING, Tuning
 from proofline.compiler.lowering.expressions import (
     _emit_cuda_graph_runner,
     _triton_pointwise_expr,
 )
-from proofline.compiler.lowering.types import _next_pow2
+from proofline.config import current_config
 from proofline.hardware.arch_specs import get_arch_capability
 from proofline.hardware.devices import GPU
 
 
-def _choose_gemm_tile(m: int, n: int, k: int, dtype: str, dev: GPU, fp8_epilogue: bool) -> dict[str, int]:
-    policy = TUNING["default"]
-    default_m, default_n, default_k = policy.fx_tile
-    try:
-        from proofline.scheduling.schedule_solver import solve_gemm_schedule
+def _launch_cache() -> Callable[[int, int, int, str, GPU, bool], FxGemmLaunch]:
+    # Repeated projections share an immutable native launch, scoped to this
+    # configuration's ISA, search domain and code generation defaults.
+    return lru_cache(maxsize=256)(_plan_gemm_tile)
 
-        sched = solve_gemm_schedule(
-            max(1, int(m)),
-            max(1, int(n)),
-            max(1, int(k)),
-            # Leading dimensions have already been flattened into M.
-            batch=1,
-            dtype=dtype,
-            device=dev,
-        )
-        bs = sched.get("best_schedule") or {}
-        bm = max(16, int(bs.get("BLOCK_M", default_m)))
-        bn = max(16, int(bs.get("BLOCK_N", default_n)))
-        bk = max(16, int(bs.get("BLOCK_K", default_k)))
-        nw = max(2, min(8, int(bs.get("num_warps", policy.fx_warps))))
-        ns = max(2, min(5, int(bs.get("num_stages", policy.fx_stages))))
-    except Exception:
-        bm = default_m if m >= default_m else min(32, default_m)
-        bn = default_n if n >= default_n else min(32, default_n)
-        bk = default_k
-        nw = policy.fx_warps
-        ns = policy.fx_stages
-    if fp8_epilogue:
-        # Lock BLOCK_N to exact 1x128 block width (or single covering pow2 tile when N < 128)
-        # so every pid_n owns a disjoint scale column with zero inter-CTA race.
-        bn = 128 if n >= 128 else max(16, _next_pow2(n))
-    return {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_M": policy.fx_group_m, "num_warps": nw, "num_stages": ns}
+
+def _choose_gemm_tile(
+    m: int, n: int, k: int, dtype: str, dev: GPU, fp8_epilogue: bool
+) -> FxGemmLaunch:
+    try:
+        hash(dev)
+    except TypeError:
+        return _plan_gemm_tile(m, n, k, dtype, dev, fp8_epilogue)
+    return current_config().memoize(_launch_cache)(m, n, k, dtype, dev, fp8_epilogue)
+
+
+def _plan_gemm_tile(
+    m: int, n: int, k: int, dtype: str, dev: GPU, fp8_epilogue: bool
+) -> FxGemmLaunch:
+    from proofline._native.gemm_search import GemmPlanner
+    from proofline.scheduling.defaults import INHERIT, ScheduleDefaults
+    from proofline.scheduling.gemm_domain import prepare_gemm_planner
+
+    policy: Tuning = TUNING["default"]
+    default: FxGemmLaunch = FxGemmLaunch(*policy.fx_tile, policy.fx_warps, policy.fx_stages)
+    max_regs: int = ScheduleDefaults().count("max_regs", INHERIT, "max_regs_per_thread")
+    try:
+        planner: GemmPlanner = prepare_gemm_planner(dev, dtype)
+        return fx_gemm_launch(planner, m, n, k, max_regs, default, fp8_epilogue)
+    except (ValueError, KeyError, OverflowError, TypeError):
+        # A custom precision may have no schedule model. Keep the
+        # configured fallback and the same FP8 scale ownership rule.
+        return fx_gemm_launch(None, m, n, k, max_regs, default, fp8_epilogue)
 
 
 def _emit_gemm_epilogue_kernel(
@@ -58,6 +61,7 @@ def _emit_gemm_epilogue_kernel(
     g = group["gemm"]
     ep_steps: Sequence[Mapping[str, Any]] = group["epilogue"]
     cap = get_arch_capability(dev)
+    group_m: int = TUNING["default"].fx_group_m
     fp32_accum = bool(prec["fp32_accum"])
     allow_tf32 = prec["allow_tf32"]
     fast_sfu = bool(prec["fast_math_sfu"])
@@ -65,7 +69,7 @@ def _emit_gemm_epilogue_kernel(
     eff_dtype = str(prec["dtype"])
     qmode = str(prec["quant_mode"])
 
-    tile = _choose_gemm_tile(g["m"], g["n"], g["k"], eff_dtype, dev, fp8_ep)
+    tile: FxGemmLaunch = _choose_gemm_tile(g["m"], g["n"], g["k"], eff_dtype, dev, fp8_ep)
     acc_tl = "tl.float32" if fp32_accum else "tl.float16"
     dot_prec = ""
     if allow_tf32 is True:
@@ -230,7 +234,7 @@ def _emit_gemm_epilogue_kernel(
         l_body.extend(
             [
                 "    c_fp8 = torch.empty((M, N), device=a.device, dtype=torch.float8_e4m3fn)",
-                f"    n_scale_cols = triton.cdiv(N, {tile['BLOCK_N']})",
+                f"    n_scale_cols = triton.cdiv(N, {tile.n})",
                 "    scales = torch.empty((M, n_scale_cols), device=a.device, dtype=torch.float32)",
             ]
         )
@@ -261,13 +265,13 @@ def _emit_gemm_epilogue_kernel(
 
     l_body.extend(
         [
-            f"    grid = (triton.cdiv(M, {tile['BLOCK_M']}) * triton.cdiv(N, {tile['BLOCK_N']}),)",
+            f"    grid = (triton.cdiv(M, {tile.m}) * triton.cdiv(N, {tile.n}),)",
             f"    {kfn}[grid](",
             f"        {', '.join(call_args)},",
             "        M, N, K,",
             f"        {', '.join(stride_call)},",
-            f"        BLOCK_M={tile['BLOCK_M']}, BLOCK_N={tile['BLOCK_N']}, BLOCK_K={tile['BLOCK_K']}, GROUP_M={tile['GROUP_M']},",
-            f"        num_warps={tile['num_warps']}, num_stages={tile['num_stages']},",
+            f"        BLOCK_M={tile.m}, BLOCK_N={tile.n}, BLOCK_K={tile.k}, GROUP_M={group_m},",
+            f"        num_warps={tile.warps}, num_stages={tile.stages},",
             "    )",
         ]
     )
@@ -276,7 +280,7 @@ def _emit_gemm_epilogue_kernel(
             [
                 "    if return_fp8:",
                 "        return c_fp8.reshape(*orig_batch, N), scales.reshape(*orig_batch, n_scale_cols)",
-                f"    scale_exp = scales.repeat_interleave({tile['BLOCK_N']}, dim=1)[:, :N]",
+                f"    scale_exp = scales.repeat_interleave({tile.n}, dim=1)[:, :N]",
                 "    return (c_fp8.to(torch.float32) * scale_exp).to(a.dtype).reshape(*orig_batch, N)",
             ]
         )

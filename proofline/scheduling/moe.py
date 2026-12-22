@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import math
-from typing import Any, NamedTuple, Sequence
+from collections.abc import Sequence
+from typing import Any
 
-from proofline._native import nongemm, occupancy
+from proofline._native import moe_search, nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
 from proofline.hardware.arch_specs import (
     ArchCapability,
@@ -22,28 +22,15 @@ from proofline.scheduling.expert_routing import (
     _build_routing_counts,
 )
 from proofline.scheduling.non_gemm_common import (
-    _admit,
     _assert_finite_json,
     _cached_plan,
     _require_bool,
     _require_str,
     _safe_float,
-    _safe_fsum,
     _safe_int_ratio,
-    _strip_private,
     _validate_device_numbers,
 )
 from proofline.scheduling.nongemm_policy import MoE, resolve_policy
-
-
-class _Strategy(NamedTuple):
-    name: str
-    seconds: float
-    waste: float
-    launches: int
-    tiles: int
-    efficiency: float
-    binding: str
 
 
 def solve_moe_grouped_gemm_schedule(
@@ -164,266 +151,94 @@ def _solve_moe_grouped_gemm_schedule_impl(
     )
     imbalance_ratio: float = _safe_float(max_m, "max_m") / max(mean_m, 1e-12)
 
-    # Explicit SwiGLU fused-epilogue contract:
-    # Stage 1 (up+gate with fused SiLU*gate epilogue): assumes paired/interleaved [up_i, gate_i] weight columns so
-    # each CTA N-tile computes matched up/gate halves without writing 2*F to HBM (activation ALU folded into epilogue).
-    # Stage 2 (down): reads inter [N, F] + W_down [E, F, H], writes Y [N, H].
     n_up: int = (2 * f_dim) if gated_b else f_dim
     n_down: int = h_dim
-    w_up_useful: float = _safe_float(2 * n_assign * h_dim * n_up, "w_up_useful")
-    w_dn_useful: float = _safe_float(2 * n_assign * f_dim * n_down, "w_dn_useful")
-    w_useful_flops: float = _safe_float(w_up_useful + w_dn_useful, "w_useful_flops")
-
-    w_up_bytes_per_exp: float = _safe_float(h_dim * n_up, "w_up_elems") * b_w
-    w_dn_bytes_per_exp: float = _safe_float(f_dim * n_down, "w_dn_elems") * b_w
-    weight_bytes_active: float = _safe_float(
-        float(e_active) * (w_up_bytes_per_exp + w_dn_bytes_per_exp), "weight_bytes_active"
-    )
-    act_up_bytes: float = _safe_float(n_assign * (h_dim + f_dim), "act_up_elems") * b_act
-    act_dn_bytes: float = _safe_float(n_assign * (f_dim + h_dim), "act_dn_elems") * b_act
-    q_comp_bytes: float = _safe_float(
-        weight_bytes_active + act_up_bytes + act_dn_bytes, "q_comp_bytes"
-    )
-
     machine: nongemm.Machine = nongemm.Machine(f_tc, _f_fp32, _f_sfu, bw, tau_g_s, n_sm)
     bm_opts, bn_opts, bk_opts = policy.block_m, policy.block_n, policy.block_k
     warp_opts: tuple[int, ...] = policy.warps
     stage_opts: tuple[int, ...] = (
         policy.async_stages if (cap.has_cp_async or cap.has_tma) else policy.sync_stages
     )
-    # Compress equal counts without reordering: exact dominant-resource tie
-    # handling depends on the first winning projection, not the histogram.
-    histogram: dict[int, int] = {}
-    expert_order: list[int] = [histogram.setdefault(m, len(histogram)) for m in active_counts]
     resources: tuple[str, ...] = (
         "weight_and_act_hbm_bandwidth",
         "tensor_core_compute",
         "launch_overhead",
     )
 
-    feasible: list[dict[str, Any]] = []
-    rej_hist: dict[str, int] = {}
-    attempted: int = 0
-
-    def project(
-        bm: int,
-        bn: int,
-        bk: int,
-        quantized_tokens: int,
-        padded_tokens: int,
-        padded_act_scale: float,
-        tile_m_waste_pct: float,
-        padded_waste_pct: float,
-    ) -> tuple[_Strategy, ...]:
-        tiles_n_up: int = _ceil_div(n_up, bn)
-        tiles_n_dn: int = _ceil_div(n_down, bn)
-        k_up_q: int = _ceil_div(h_dim, bk) * bk
-        k_dn_q: int = _ceil_div(f_dim, bk) * bk
-        tile_up: int = 2 * bm * bn * k_up_q
-        tile_down: int = 2 * bm * bn * k_dn_q
-
-        def projection(m_tiles: int, activation: float) -> nongemm.Projection:
-            up: int = m_tiles * tiles_n_up
-            down: int = m_tiles * tiles_n_dn
-            return nongemm.Projection(
-                _safe_float(up * tile_up, "up_flops"),
-                _safe_float(down * tile_down, "down_flops"),
-                _safe_float(_ceil_div(up, n_sm) * n_sm * tile_up, "up_slot_flops"),
-                _safe_float(_ceil_div(down, n_sm) * n_sm * tile_down, "down_slot_flops"),
-                activation,
-            )
-
-        def batch(tokens: int, scale: float) -> tuple[float, float, str]:
-            pair: nongemm.Projection = projection(tokens // bm, act_up_bytes * scale)
-            times, efficiency, winner = machine.grouped(
-                [pair], [0], e_active * w_up_bytes_per_exp, e_active * w_dn_bytes_per_exp
-            )
-            return _safe_fsum(times, "batch"), efficiency, resources[winner]
-
-        tiles_grp_up, tiles_grp_dn = (
-            quantized_tokens // bm * tiles_n_up,
-            quantized_tokens // bm * tiles_n_dn,
-        )
-        tiles_pad_up, tiles_pad_dn = (
-            padded_tokens // bm * tiles_n_up,
-            padded_tokens // bm * tiles_n_dn,
-        )
-        t_grp_s, eff_grp, bind_grp = batch(quantized_tokens, 1.0)
-        t_pad_s, eff_pad, bind_pad = batch(padded_tokens, padded_act_scale)
-        pairs: list[nongemm.Projection] = [
-            projection(
-                _ceil_div(m, bm),
-                _safe_float(m * (h_dim + f_dim), "expert_activation") * b_act,
-            )
-            for m in histogram
-        ]
-        durations, eff_loop, limiter = machine.grouped(
-            pairs, expert_order, w_up_bytes_per_exp, w_dn_bytes_per_exp
-        )
-        t_loop_s: float = _safe_fsum(durations, "t_loop_s")
-        bind_loop: str = resources[limiter]
-        n_loop_launches: int = e_active * 2
-
-        # Persistent projection issues no more tile slots than either padded
-        # or sequential scheduling. Permit only numerical summation roundoff.
-        def dominated(seconds: float, variant: str) -> float:
-            if seconds < t_grp_s - max(1e-18, 1e-12 * t_grp_s):
-                raise AssertionError(
-                    f"MoE dominance violation for ({bm},{bn},{bk}): {variant} {seconds} < grouped {t_grp_s}"
-                )
-            return max(t_grp_s, seconds)
-
-        return (
-            _Strategy(
-                "persistent_grouped_gemm",
-                t_grp_s,
-                tile_m_waste_pct,
-                2,
-                tiles_grp_up + tiles_grp_dn,
-                eff_grp,
-                bind_grp,
-            ),
-            _Strategy(
-                "padded_batched_gemm",
-                dominated(t_pad_s, "padded"),
-                padded_waste_pct,
-                2,
-                tiles_pad_up + tiles_pad_dn,
-                eff_pad,
-                bind_pad,
-            ),
-            _Strategy(
-                "per_expert_loop",
-                dominated(t_loop_s, "loop"),
-                tile_m_waste_pct,
-                n_loop_launches,
-                tiles_grp_up + tiles_grp_dn,
-                eff_loop,
-                bind_loop,
-            ),
-        )
-
-    for bm in bm_opts:
-        quantized_tokens: int = sum(_ceil_div(c, bm) * bm for c in active_counts)
-        tile_m_waste_pct: float = 100.0 * _safe_int_ratio(
-            quantized_tokens - n_assign, max(quantized_tokens, 1), "tile_m_waste_ratio"
-        )
-        padded_per_exp: int = _ceil_div(max_m, bm) * bm
-        padded_tokens: int = e_active * padded_per_exp
-        padded_waste_pct: float = 100.0 * _safe_int_ratio(
-            padded_tokens - n_assign, max(padded_tokens, 1), "padded_waste_ratio"
-        )
-        padded_act_scale: float = _safe_int_ratio(padded_tokens, n_assign, "padded_act_scale")
-
-        for bn in bn_opts:
-            for bk in bk_opts:
-                # Warp count and staging influence admission, while work depends
-                # only on the accepted tile geometry.
-                plans: tuple[_Strategy, ...] | None = None
-                for nw in warp_opts:
-                    threads: int = nw * cap.warp_size
-                    if threads > cap.max_threads_per_cta:
-                        continue
-                    est_regs: int = min(512, _ceil_div(bm * bn, threads) + policy.register_reserve)
-                    if est_regs > min(max_regs_i, cap.max_regs_per_thread_hw):
-                        rej_hist["register_cap_exceeded"] = rej_hist.get(
-                            "register_cap_exceeded", 0
-                        ) + 3 * len(stage_opts)
-                        attempted += 3 * len(stage_opts)
-                        continue
-                    for ns in stage_opts:
-                        smem_bytes: int = int(math.ceil(ns * (bm * bk * b_act + bk * bn * b_w)))
-                        smem_kb: float = smem_bytes / 1024.0
-                        if smem_kb > cap.max_smem_per_cta_kb:
-                            rej_hist["smem_cap_exceeded"] = rej_hist.get("smem_cap_exceeded", 0) + 3
-                            attempted += 3
-                            continue
-                        admitted, active_ctas_sm, occ_pct_val, occ_lim, cliff = _admit(
-                            limits, cap.occupancy_model_supported, est_regs, threads, smem_bytes
-                        )
-                        if not admitted:
-                            rej_hist["occupancy_infeasible"] = (
-                                rej_hist.get("occupancy_infeasible", 0) + 3
-                            )
-                            attempted += 3
-                            continue
-
-                        if plans is None:
-                            plans = project(
-                                bm,
-                                bn,
-                                bk,
-                                quantized_tokens,
-                                padded_tokens,
-                                padded_act_scale,
-                                tile_m_waste_pct,
-                                padded_waste_pct,
-                            )
-                        for strat_name, t_s, pad_waste, n_launches, tot_tiles, w_eff, bind in plans:
-                            attempted += 1
-                            feasible.append(
-                                {
-                                    "schedule_kind": strat_name,
-                                    "BLOCK_M": bm,
-                                    "BLOCK_N": bn,
-                                    "BLOCK_K": bk,
-                                    "num_warps": nw,
-                                    "num_stages": ns,
-                                    "kernel_launches": n_launches,
-                                    "total_tiles": tot_tiles,
-                                    "wave_efficiency": round(w_eff, 4),
-                                    "padding_waste_pct": round(pad_waste, 2),
-                                    "staged_smem_kb": round(smem_kb, 2),
-                                    "smem_limit_per_cta_kb": round(cap.max_smem_per_cta_kb, 1),
-                                    "est_regs_per_thread": est_regs,
-                                    "occupancy_pct": round(occ_pct_val, 2)
-                                    if occ_pct_val is not None
-                                    else None,
-                                    "active_ctas_per_sm": active_ctas_sm,
-                                    "requires_paired_up_gate_layout": bool(gated_b and bn < n_up),
-                                    "contiguous_up_gate_layout_compatible": bool(
-                                        (not gated_b) or bn >= n_up
-                                    ),
-                                    "est_effective_us": round(t_s * 1e6, 3),
-                                    "binding": bind,
-                                    "_raw_est_s": t_s,
-                                    "_raw_waste": pad_waste,
-                                }
-                            )
-
-    _moe_strat_rank: dict[str, int] = {
-        "persistent_grouped_gemm": 0,
-        "padded_batched_gemm": 1,
-        "per_expert_loop": 2,
-    }
-    feasible.sort(
-        key=lambda c: (
-            c["_raw_est_s"],
-            c["_raw_waste"],
-            _moe_strat_rank.get(c["schedule_kind"], 99),
-            c["kernel_launches"],
-        )
+    plan: moe_search.Plan = moe_search.search(
+        moe_search.Search(
+            machine,
+            limits,
+            bm_opts,
+            bn_opts,
+            bk_opts,
+            warp_opts,
+            stage_opts,
+            min(policy.register_reserve, 512),
+            min(max_regs_i, cap.max_regs_per_thread_hw),
+            b_act,
+            b_w,
+        ),
+        h_dim,
+        f_dim,
+        gated_b,
+        counts_t,
+        min(top_k_i, 3 * len(bm_opts) * len(bn_opts)),
     )
-    top_candidates: list[dict[str, Any]] = []
-    seen_sig: set[tuple[Any, ...]] = set()
-    for c in feasible:
-        sig: tuple[Any, ...] = (c["schedule_kind"], c["BLOCK_M"], c["BLOCK_N"])
-        if sig in seen_sig:
-            continue
-        seen_sig.add(sig)
-        top_candidates.append(c)
-        if len(top_candidates) >= top_k_i:
-            break
+    names: tuple[str, ...] = ("persistent_grouped_gemm", "padded_batched_gemm", "per_expert_loop")
 
-    strategy_comparison: dict[str, dict[str, Any] | None] = {}
-    for strat in ("persistent_grouped_gemm", "padded_batched_gemm", "per_expert_loop"):
-        b_st: dict[str, Any] | None = next(
-            (c for c in feasible if c["schedule_kind"] == strat), None
+    # Exact output counts are useful even when they exceed 64 bits. Only
+    # expand displayed shapes; candidates sharing M reuse the same row count.
+    blocks: dict[int, tuple[int, int]] = {}
+
+    def render(c: moe_search.Choice) -> dict[str, Any]:
+        if c.block_m not in blocks:
+            blocks[c.block_m] = (
+                sum(_ceil_div(v, c.block_m) for v in active_counts),
+                e_active * _ceil_div(max_m, c.block_m),
+            )
+        grouped, padded = blocks[c.block_m]
+        rows: int = padded if c.strategy == 1 else grouped
+        columns: int = _ceil_div(n_up, c.block_n) + _ceil_div(n_down, c.block_n)
+        paired: bool = gated_b and c.block_n < n_up
+        return {
+            "schedule_kind": names[c.strategy],
+            "BLOCK_M": c.block_m,
+            "BLOCK_N": c.block_n,
+            "BLOCK_K": c.block_k,
+            "num_warps": c.warps,
+            "num_stages": c.stages,
+            "kernel_launches": 2 * e_active if c.strategy == 2 else 2,
+            "total_tiles": rows * columns,
+            "wave_efficiency": round(c.efficiency, 4),
+            "padding_waste_pct": round(c.waste, 2),
+            "staged_smem_kb": round(c.smem_bytes / 1024.0, 2),
+            "smem_limit_per_cta_kb": round(cap.max_smem_per_cta_kb, 1),
+            "est_regs_per_thread": c.registers,
+            "occupancy_pct": round(c.occupancy_pct, 1) if cap.occupancy_model_supported else None,
+            "active_ctas_per_sm": c.resident if cap.occupancy_model_supported else None,
+            "requires_paired_up_gate_layout": paired,
+            "contiguous_up_gate_layout_compatible": not paired,
+            "est_effective_us": round(c.seconds * 1e6, 3),
+            "binding": resources[c.binding],
+        }
+
+    rej_hist: dict[str, int] = {
+        reason: count
+        for reason, count in (
+            ("register_cap_exceeded", plan.register_rejections),
+            ("smem_cap_exceeded", plan.shared_rejections),
+            ("occupancy_infeasible", plan.residency_rejections),
         )
-        strategy_comparison[strat] = _strip_private(b_st) if b_st else None
-
+        if count
+    }
+    top_candidates: list[dict[str, Any]] = [render(c) for c in plan.choices]
+    strategy_comparison: dict[str, dict[str, Any] | None] = {
+        name: render(c) if c is not None else None
+        for name, c in zip(names, plan.best_by_strategy, strict=True)
+    }
     best: dict[str, Any] | None = top_candidates[0] if top_candidates else None
-    t_lb_us: float = max(w_useful_flops / f_tc, q_comp_bytes / bw, 2.0 * tau_g_s) * 1e6
+    t_lb_us: float = plan.floor_seconds * 1e6
 
     # Remainder-preserving uniform baseline across the same `e_active` and `n_assign`!
     u_base, u_rem = divmod(n_assign, e_active)
@@ -487,19 +302,19 @@ def _solve_moe_grouped_gemm_schedule_impl(
             else None,
         },
         "work_summary": {
-            "W_useful_GFLOP": round(w_useful_flops / 1e9, 4),
-            "active_weights_MB": round(weight_bytes_active / 1e6, 3),
-            "Q_compulsory_MB": round(q_comp_bytes / 1e6, 3),
-            "weights_fit_l2": bool(weight_bytes_active <= policy.weight_cache_fraction * l2_b),
+            "W_useful_GFLOP": round(plan.useful_flops / 1e9, 4),
+            "active_weights_MB": round(plan.weight_bytes / 1e6, 3),
+            "Q_compulsory_MB": round(plan.compulsory_bytes / 1e6, 3),
+            "weights_fit_l2": bool(plan.weight_bytes <= policy.weight_cache_fraction * l2_b),
             "T_abs_floor_us": round(t_lb_us, 3),
             "model_lower_bound_us": round(t_lb_us, 3),
         },
         "pipeline_isa_note": isa_note,
-        "n_candidates_evaluated": attempted,
-        "n_feasible": len(feasible),
+        "n_candidates_evaluated": plan.attempted,
+        "n_feasible": plan.feasible,
         "rejection_histogram": rej_hist,
-        "best_schedule": _strip_private(best) if best else None,
-        "top_candidates": [_strip_private(c) for c in top_candidates],
+        "best_schedule": dict(best) if best else None,
+        "top_candidates": top_candidates,
         "strategy_comparison": strategy_comparison,
         "evidence": {
             "routing_histogram_flops_weight_bytes_padding_waste": "DERIVED",

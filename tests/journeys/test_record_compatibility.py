@@ -30,9 +30,18 @@ def test_snapshot_is_a_portable_value_not_a_lookup_in_the_reader() -> None:
 
 
 def test_legacy_record_globals_round_trip_in_both_directions() -> None:
+    from proofline.host.analysis import CheckRequest, CheckResult, Comparison
+    from proofline.host.models import TensorSpec
+    from proofline.host.serving import FitRequest, ServingPlan
+    from proofline.host.targets import Target
+
     # Protocol 2 GLOBAL is deliberately readable. These names, recorded on
     # 29fd769, must be the same ones a reader of a new checkpoint will need.
     classes: dict[str, tuple[type[Any], ...]] = {
+        "commands.application": (CheckRequest, CheckResult, Comparison),
+        "commands.models": (TensorSpec,),
+        "commands.fitting": (FitRequest, ServingPlan),
+        "commands.targets": (Target,),
         "devices": (pl.GPU, pl.Cost),
         "arch_specs": (pl.ArchCapability,),
         "llm_moe": (pl.LLMConfig, pl.LLMQuantSpec, pl.MoELayerConfig),

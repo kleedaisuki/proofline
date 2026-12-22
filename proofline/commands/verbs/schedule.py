@@ -6,7 +6,7 @@ import argparse
 import json
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import _parse_single_gpu_spec
+from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.commands.options import CommandParser
 from proofline.commands.verbs.arguments import _parse_cli_nonempty_str
 

@@ -128,7 +128,7 @@ def _parse_kv_dims(raw: str, flag_name: str = "dims") -> dict[str, int]:
 def _materialize_fx_cli_inputs(raw_in: str, *, flag: str = "--input") -> Tensor | tuple[Tensor, ...]:
     import torch
 
-    from proofline.commands.models import parse_input_spec
+    from proofline.host.models import parse_input_spec
 
     segs: list[str] = [seg.strip() for seg in raw_in.strip().split(";") if seg.strip()]
     if not segs:

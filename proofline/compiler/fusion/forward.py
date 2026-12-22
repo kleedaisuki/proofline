@@ -1,7 +1,7 @@
 """Fusion planning: forward."""
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline.compiler.fusion.adjoints import _node_primary_out_bytes
 from proofline.compiler.fusion.attention_forward import _solve_flash_attention_contracts
@@ -16,6 +16,9 @@ from proofline.compiler.fusion.spatial import (
     _find_on_the_fly_recompute,
     _solve_2d_sram_tile,
 )
+
+if TYPE_CHECKING:
+    from proofline.graph.ir import OpNode
 
 
 def emit_forward(
@@ -57,6 +60,16 @@ def emit_forward(
     fwd_meta_list: list[dict[str, Any]] = []
     extra_internal_cut_edges: list[dict[str, Any]] = []
 
+    def emit_contract(main: KernelContract, merge: KernelContract | None = None) -> None:
+        # Keep a split producer and its consumer in the same numerical study.
+        nodes: list[OpNode] = [problem.by_id[oid] for oid in main.op_ids if oid in problem.by_id]
+        _attach_contract_fp_bound(
+            main, dtype=problem.dtype, arch=str(problem.device.arch), knodes=nodes, merge=merge
+        )
+        contracts.append(main)
+        if merge is not None:
+            contracts.append(merge)
+
     for gi, (g_kind, knodes, meta) in enumerate(partition.raw_groups):
         base_k_idx = len(contracts)
         if g_kind == "flash_attention" and meta is not None:
@@ -71,7 +84,6 @@ def emit_forward(
             )
             for offset, fkc in enumerate(fa_kcs):
                 fkc.kernel_id = f"K{base_k_idx + offset + 1}"
-                contracts.append(fkc)
                 fwd_meta_list.append(
                     {
                         "g_kind": "flash_attention" if offset == 0 else "triton_fused",
@@ -80,6 +92,7 @@ def emit_forward(
                         "tile_info": None,
                     }
                 )
+            emit_contract(fa_kcs[0], fa_kcs[1] if split_edge is not None else None)
             first_idx = base_k_idx
             last_idx = base_k_idx + len(fa_kcs) - 1
             for nd in knodes:
@@ -288,7 +301,7 @@ def emit_forward(
                 cublas_notes.append(
                     f"Register budget exceeded: est {cublas_regs} regs/thread > max_regs_per_thread={problem.max_regs_per_thread} (spill risk=high)."
                 )
-            contracts.append(
+            emit_contract(
                 KernelContract(
                     kernel_id=kid,
                     title=lbl_short,
@@ -315,7 +328,11 @@ def emit_forward(
             fwd_meta_list.append({"g_kind": "cublas", "knodes": knodes, "meta": None, "tile_info": None})
             continue
 
-        tile_info = _solve_2d_sram_tile(knodes, problem.roles, problem.device, problem.b_elem, max_regs_per_thread=problem.max_regs_per_thread)
+        tile_info = _solve_2d_sram_tile(
+            knodes, problem.roles, problem.device, problem.b_elem,
+            max_regs_per_thread=problem.max_regs_per_thread,
+            model=partition.spatial,
+        )
         remat_ops = _find_on_the_fly_recompute(knodes, problem.roles, problem.device)
         w_fused_eff = float(tile_info.get("w_fused_eff", w_tot))
 
@@ -409,7 +426,7 @@ def emit_forward(
         triton_red_k = _extract_contract_reduction_len(knodes)
         if triton_red_k is not None:
             triton_tile_cfg["reduction_len"] = triton_red_k
-        contracts.append(
+        emit_contract(
             KernelContract(
                 kernel_id=kid,
                 title=title,
@@ -435,11 +452,6 @@ def emit_forward(
             )
         )
         fwd_meta_list.append({"g_kind": g_kind, "knodes": knodes, "meta": meta, "tile_info": tile_info})
-
-    # Attach TensorLean Section 4.4 inductive FP round-off bounds to every emitted KernelContract
-    for kc in contracts:
-        kc_nodes = [problem.by_id[oid] for oid in kc.op_ids if oid in problem.by_id]
-        _attach_contract_fp_bound(kc, dtype=problem.dtype, arch=str(problem.device.arch), knodes=kc_nodes)
 
     return ForwardPlan(
         cache_consumer_edges=cache_consumer_edges,

@@ -14,12 +14,15 @@ import torch.nn as nn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_map_only
 
+from proofline.host.models import Control
+
+Argument: TypeAlias = torch.Tensor | Control
 TensorInputs: TypeAlias = (
     tuple[int, ...]
     | torch.Tensor
-    | tuple[torch.Tensor, ...]
-    | dict[str, torch.Tensor]
-    | tuple[tuple[torch.Tensor, ...], dict[str, torch.Tensor]]
+    | tuple[Argument, ...]
+    | Mapping[str, Argument]
+    | tuple[tuple[Argument, ...], Mapping[str, Argument]]
 )
 
 

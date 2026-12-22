@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from typing import Any, Sequence
+from typing import Any
 
+from proofline._native.attention_backward import Reduction
 from proofline.compiler.fusion.contracts import KernelContract, _fmt_mb, _fmt_shape
 from proofline.compiler.fusion.policy import fits_l2
 
@@ -29,9 +31,6 @@ class GradientReductions:
     source: str
     native_baseline: bool
     dtype: str
-    alu: float
-    bandwidth: float
-    dispatch: float
     l2_bytes: float
     smem_limit_kb: float
     registers: int
@@ -50,8 +49,7 @@ class GradientReductions:
         title: str,
         operator: str,
         partials: Sequence[PartialGradient],
-        adds: float,
-        traffic: float,
+        reduction: Reduction,
         tile: dict[str, Any],
         notes: list[str],
         error_kind: str,
@@ -60,7 +58,11 @@ class GradientReductions:
         ctas: int | None = None,
         allocation: dict[str, Any] | None = None,
     ) -> None:
-        duration_us: float = max(adds / self.alu, traffic / self.bandwidth, self.dispatch) * 1e6
+        adds, traffic, duration_us = (
+            reduction.adds,
+            reduction.traffic,
+            reduction.duration_us,
+        )
         # Native SDPA has the same reduction obligation; the decomposed
         # reference already charges its gradients through the original ops.
         base_us: float = duration_us if self.native_baseline else 0.0
@@ -72,7 +74,10 @@ class GradientReductions:
             backend=f"triton_{operator}",
             op_ids=list(self.owner.op_ids),
             op_names=[f"flash_attention_{operator}"],
-            inputs=[f"{p.label}_part {_fmt_shape(p.shape)} fp32 ({_fmt_mb(p.size)})" for p in partials],
+            inputs=[
+                f"{p.label}_part {_fmt_shape(p.shape)} fp32 ({_fmt_mb(p.size)})"
+                for p in partials
+            ],
             outputs=[p.output for p in partials],
             tile_config={
                 **tile,
@@ -81,12 +86,18 @@ class GradientReductions:
                 "num_warps": self.warps,
                 **({"ctas": ctas} if ctas is not None else {}),
                 "emitted_cotangent_tids": [],
-                **({"packed_output_allocation": allocation} if allocation is not None else {}),
+                **(
+                    {"packed_output_allocation": allocation}
+                    if allocation is not None
+                    else {}
+                ),
             },
             smem_limit_kb=self.smem_limit_kb,
             est_regs_per_thread=self.registers,
             est_occupancy_pct=round(self.occupancy, 1),
-            register_spill_risk="high" if self.registers > self.register_limit else "low",
+            register_spill_risk="high"
+            if self.registers > self.register_limit
+            else "low",
             hbm_bytes_unfused=base_bytes,
             hbm_bytes_fused=traffic,
             W_GFLOP=round(adds / 1e9, 4),
@@ -135,7 +146,7 @@ class GradientReductions:
                     "tensor_id": f"{part.label}_part_{fwd}",
                     "fwd_tensor_id": f"{fwd}_{part.operand}",
                     "shape": part.shape,
-                    "bytes": int(round(part.size)),
+                    "bytes": round(part.size),
                     "bytes_MB": round(part.size / 1e6, 4),
                     "l2_resident": fits_l2(part.size, self.l2_bytes),
                     "is_skip_bypass": False,

@@ -34,6 +34,7 @@ import math
 from fractions import Fraction
 from typing import Any
 
+from proofline._native import boundaries
 from proofline.compiler.plans.ledger import Ledger, allocate_overlap
 from proofline.compiler.plans.operators import (
     _INDEPENDENT_ELEMENTWISE_TOKENS as _INDEPENDENT_ELEMENTWISE_TOKENS,
@@ -207,22 +208,17 @@ def analyze_inter_kernel_boundaries(
     dag_in_b_fr = _req_exact_nonneg(dag.input_bytes, "dag.input_bytes")
     dag_out_b_fr = _req_exact_nonneg(dag.output_bytes, "dag.output_bytes")
     dag_param_b_fr = _req_exact_nonneg(dag.param_bytes, "dag.param_bytes")
-    q_fwd_stage_tot_fr = sum(q_nodes_fr, Fraction(0))
-    q_effective_stage_sum_fr = sum((max(qf, qh) for qf, qh in zip(q_nodes_fr, q_hk_nodes_fr)), Fraction(0))
-    q_fwd_compulsory_fr = dag_in_b_fr + dag_out_b_fr + min(dag_param_b_fr, q_fwd_stage_tot_fr)
-    q_fwd_hk_excess_fr = sum((max(Fraction(0), qh - qf) for qf, qh in zip(q_nodes_fr, q_hk_nodes_fr)), Fraction(0))
-    q_fwd_hk_max_op_fr = max((qh for qf, qh in zip(q_nodes_fr, q_hk_nodes_fr) if qh > qf), default=Fraction(0))
-    q_fwd_hk_tot_fr = max(q_fwd_compulsory_fr + q_fwd_hk_excess_fr, q_fwd_hk_max_op_fr)
-    q_min_io_bytes_fr = max(q_fwd_compulsory_fr, q_fwd_hk_tot_fr)
-    q_stage_eff_bytes_fr = max(q_min_io_bytes_fr, q_effective_stage_sum_fr)
+    q_min_io_bytes_fr, q_stage_eff_bytes_fr, active_roofline_floor_fr = boundaries.floor(
+        w_nodes_fr,
+        q_nodes_fr,
+        q_hk_nodes_fr,
+        dag_in_b_fr + dag_out_b_fr,
+        dag_param_b_fr,
+        Fraction(10**6) / f_eff_fr,
+        Fraction(10**6) / bw_fr,
+    )
     _fr_to_float(q_min_io_bytes_fr / Fraction(10**6), "q_min_io_mb")
     q_stage_eff_mb = _fr_to_float(q_stage_eff_bytes_fr / Fraction(10**6), "q_stage_eff_mb")
-
-    w_tot_fr = sum(w_nodes_fr, Fraction(0))
-    active_roofline_floor_fr = max(
-        (w_tot_fr / f_eff_fr) * Fraction(10**6),
-        (q_min_io_bytes_fr / bw_fr) * Fraction(10**6),
-    )
     _fr_to_float(active_roofline_floor_fr, "active_roofline_floor_us")
     floor_fr = max(dag_floor_fr, active_roofline_floor_fr)
     if t_abs_floor_us is not None:
@@ -375,20 +371,14 @@ def analyze_inter_kernel_boundaries(
     def _eval_ledger(gd_per_dep_fr: Fraction) -> tuple[float, float, float, float, float, int]:
         gd_tot_fr = Fraction(n_dep_boundaries) * gd_per_dep_fr
         _fr_to_float(gd_tot_fr, "grid_drain_and_sync_us")
-        raw_sq_g_fr = ledger.active_seq_fr + Fraction(n_stages) * tau_graph_fr + gd_tot_fr + ledger.obs_tail_fr
-        raw_sq_e_fr = ledger.active_seq_fr + Fraction(n_stages) * tau_eager_fr + gd_tot_fr + ledger.obs_tail_fr
-        raw_mg_fr = ledger.active_mega_fr + tau_graph_fr + atomic_sync_fr + ledger.unrec_tail_fr
-        t_sq_g_fr = max(floor_fr, raw_sq_g_fr)
-        t_sq_e_fr = max(floor_fr, raw_sq_e_fr)
-        t_mg_fr = max(floor_fr, raw_mg_fr)
-        signed_gain_fr = t_sq_g_fr - t_mg_fr
-        gross_rec_fr = graph_launch_ov_fr + gd_tot_fr + ledger.rec_tail_fr + ledger.total_active_ov_fr
+        t_sq_g_fr, t_sq_e_fr, t_mg_fr, signed_gain_fr, gross_rec_fr, gain_sign = ledger.native.price(
+            floor_fr, tau_graph_fr, tau_eager_fr, t_atomic_sync_us_fr, gd_per_dep_fr
+        )
         t_sq_g = _fr_to_float(t_sq_g_fr, "t_seq_graph_us")
         t_sq_e = _fr_to_float(t_sq_e_fr, "t_seq_eager_us")
         t_mg = _fr_to_float(t_mg_fr, "t_megakernel_est_us")
         signed_gain = _fr_to_float(signed_gain_fr, "signed_net_gain_us")
         gross_rec = _fr_to_float(gross_rec_fr, "gross_recoverable_us")
-        gain_sign = 1 if signed_gain_fr > 0 else (-1 if signed_gain_fr < 0 else 0)
         return t_sq_g, t_sq_e, t_mg, signed_gain, gross_rec, gain_sign
 
     try:
@@ -408,11 +398,6 @@ def analyze_inter_kernel_boundaries(
     ):
         raise ValueError("Megakernel timing ledger produced non-finite latency totals")
     net_recoverable_us = max(0.0, signed_net_gain_us)
-    # Division-first percentage to prevent `100.0 * 1e307` overflow!
-    boundary_tax_share_pct = (
-        min(100.0, (gross_recoverable_us / t_seq_graph_us) * 100.0) if t_seq_graph_us > 0.0 else 0.0
-    )
-
     resources: Resources = assess_resources(
         stages,
         ledger.ordered_parents_by_stage,
@@ -455,36 +440,37 @@ def analyze_inter_kernel_boundaries(
         else "speedup n/a (zero/non-finite denominator)"
     )
 
-    if not backend_supported:
-        regime = "unsupported_backend"
+    regime, boundary_tax_share_pct = boundaries.classify(
+        backend_supported,
+        resources.smem_feasible and resources.regs_feasible and resources.resident_ctas >= 1,
+        signed_gain_sign,
+        gross_recoverable_us,
+        t_seq_graph_us,
+        t_megakernel_est_us if resources.megakernel_feasible else None,
+        launch.min_tax_pct,
+        launch.high_tax_pct,
+        launch.min_speedup,
+    )
+    if regime == "unsupported_backend":
         recommendation = (
             f"Target device {dev_obj.name} ({cap.vendor}/{cap.arch}) does not support persistent GPU CTA megakernels."
         )
-    elif not (resources.smem_feasible and resources.regs_feasible and resources.resident_ctas >= 1):
-        regime = "infeasible_resource_pressure"
+    elif regime == "infeasible_resource_pressure":
         recommendation = (
             "Persistent megakernel is resource-infeasible on this target "
             f"({'; '.join(resources.infeasibility_reasons)}). Split into 2+ smaller fused kernels or reduce per-stage tile footprint."
         )
-    elif signed_gain_sign <= 0:
-        regime = "sync_overhead_dominated_no_gain"
+    elif regime == "sync_overhead_dominated_no_gain":
         recommendation = (
             f"Persistent megakernel sync overhead yields signed gain {signed_net_gain_us:.2f} us; "
             "keep sequential CUDA Graph execution."
         )
-    elif (
-        _raw_sp_g is None
-        or not math.isfinite(_raw_sp_g)
-        or boundary_tax_share_pct < launch.min_tax_pct
-        or _raw_sp_g < launch.min_speedup
-    ):
-        regime = "compute_saturated_marginal_gain"
+    elif regime == "compute_saturated_marginal_gain":
         recommendation = (
             f"Boundary tax is only {boundary_tax_share_pct:.1f}% of sequential graph latency ({sp_label}); persistent megakernel "
             "engineering complexity is unlikely to pay off. Prefer torch.compile + CUDA Graph + per-kernel tile tuning."
         )
-    elif boundary_tax_share_pct >= launch.high_tax_pct:
-        regime = "small_batch_boundary_dominated"
+    elif regime == "small_batch_boundary_dominated":
         ws_note = (
             f"Architecture supports `setmaxnreg` (optional warp-specialized budget ~{resources.warp_spec_opt_regs} regs/thr if explicit producer/consumer warpgroups are engineered)."
             if cap.has_setmaxnreg
@@ -496,7 +482,6 @@ def analyze_inter_kernel_boundaries(
             f"Store-activations || Load-next-weights. {ws_note}"
         )
     else:
-        regime = "moderate_boundary_tax"
         recommendation = (
             f"Moderate inter-kernel boundary tax ({boundary_tax_share_pct:.1f}% of sequential graph latency; {sp_label}). "
             "Evaluate CUDA Graph + multi-op Triton fusion before committing to a full persistent megakernel."

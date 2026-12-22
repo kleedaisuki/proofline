@@ -10,7 +10,7 @@ import re
 import sys
 from typing import Any
 
-from proofline.commands.application import _parse_single_gpu_spec
+from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.commands.options import CommandParser
 
 

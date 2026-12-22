@@ -24,20 +24,15 @@ numerically equivalent `torch.fx.GraphModule` realizing these graph optimization
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import torch
-import torch.nn as nn
+from torch import nn
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from proofline.compiler.canonical_passes import (
-    _canonicalize_assoc_matmul_trees,
-    _canonicalize_eval_bn_folding,
-    _canonicalize_manual_sdpa_patterns,
-    _canonicalize_shared_input_projections,
-    _prune_dead_nodes,
-)
+from proofline.compiler.canonical_passes import Projection, canonical_nodes
 from proofline.compiler.fx_rewrites import optimize_fx_module as optimize_fx_module
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.value_numbering import _CanonicalTraceMeter
@@ -45,7 +40,6 @@ from proofline.config import settings
 from proofline.graph import meter as torch_meter
 from proofline.graph.autodiff_bounds import (
     ComputeDAG,
-    OpNode,
     dag_from_torch_module,
     evaluate_dag_bounds,
 )
@@ -70,7 +64,7 @@ from proofline.graph.trace import (
 )
 from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.hardware.formats import _dtype_key
-from proofline.hardware.microarch import fuse_stage_dag
+from proofline.semantics import capture_dag, capture_nodes
 
 
 def trace_canonical_dag(
@@ -165,99 +159,36 @@ def trace_canonical_dag(
 
     for leaf in live_leaf_nids:
         meter.nodes[leaf].attrs["model_output"] = True
-    live_nodes, dce_pruned = _prune_dead_nodes(meter.nodes, live_leaf_nids)
-
-    # Recompute compulsory input & parameter bytes strictly across surviving live_nodes after DCE!
-    surviving_dense_param_vns: set[int] = set()
-    surviving_sparse_param_bytes: dict[int, int] = {}
-    surviving_input_vns: set[int] = set()
-    for ln in live_nodes:
-        sp_pair: tuple[int, int] | None = ln.attrs.get("sparse_param_vn_bytes")
-        sp_vn: int | None = None
-        if sp_pair is not None:
-            sp_vn, gathered_bytes = sp_pair
-            p_cap: int = meter.param_bytes_by_vn.get(sp_vn, gathered_bytes)
-            surviving_sparse_param_bytes[sp_vn] = min(
-                p_cap, surviving_sparse_param_bytes.get(sp_vn, 0) + gathered_bytes
-            )
-        for bvn in ln.attrs.get("in_base_vns", ()):
-            if bvn in meter.ext_inputs_bytes:
-                surviving_input_vns.add(bvn)
-            elif bvn in meter.param_bytes_by_vn and bvn != sp_vn:
-                surviving_dense_param_vns.add(bvn)
-
-    in_bytes = float(sum(meter.ext_inputs_bytes[vn] for vn in surviving_input_vns))
-    live_param_bytes = float(
-        sum(meter.param_bytes_by_vn[vn] for vn in surviving_dense_param_vns)
-        + sum(nb for vn, nb in surviving_sparse_param_bytes.items() if vn not in surviving_dense_param_vns)
+    projection: Projection = canonical_nodes(
+        meter.nodes,
+        g,
+        b_elem,
+        policy,
+        region=capture_nodes(meter.nodes, outputs=live_leaf_nids | meter.effect_roots),
+        eval_mode=eval_mode,
+        inputs=meter.ext_inputs_bytes,
+        parameters=meter.param_bytes_by_vn,
     )
-
-    n_sdpa_collapsed: int = 0
-    sdpa_saved_bytes: float = 0.0
-    if "manual_sdpa" in policy.enabled:
-        live_nodes, n_sdpa_collapsed, sdpa_saved_bytes = _canonicalize_manual_sdpa_patterns(
-            live_nodes, g, b_elem
-        )
-
-    n_bn_folded: int = 0
-    bn_saved_flops: float = 0.0
-    if eval_mode and "eval_batch_norm" in policy.enabled:
-        live_nodes, live_param_bytes, n_bn_folded, bn_saved_flops = _canonicalize_eval_bn_folding(
-            live_nodes, live_param_bytes
-        )
-
-    nodes_merged, product_stats = _canonicalize_products(live_nodes, g, b_elem, policy)
-    raw_canon_dag = ComputeDAG(
+    g_star: ComputeDAG = ComputeDAG(
         name=model.__class__.__name__,
-        nodes=nodes_merged,
+        nodes=projection.stages,
         dtype=dt_str,
-        param_bytes=live_param_bytes,
-        input_bytes=in_bytes,
+        param_bytes=projection.parameter_bytes,
+        input_bytes=projection.input_bytes,
         output_bytes=out_bytes,
-        notes={**trace_notes, "is_canonical": True},
+        notes=projection.notes(trace_notes),
     )
-
-    # Pass C: Fuse pointwise/residual chains into canonical optimal stage DAG `G*`
-    g_star = fuse_stage_dag(raw_canon_dag)
-    g_star.notes["is_canonical"] = True
 
     stats = {
         "zero_identity_eliminated_ops": meter.zero_identity_eliminated_ops,
         "zero_identity_eliminated_GFLOP": meter.zero_identity_eliminated_flops / 1e9,
         "cse_eliminated_ops": meter.cse_eliminated_ops,
         "cse_eliminated_GFLOP": meter.cse_eliminated_flops / 1e9,
-        "dce_pruned_ops": dce_pruned,
-        "manual_sdpa_collapsed": n_sdpa_collapsed,
-        "manual_sdpa_saved_MB": sdpa_saved_bytes / 1e6,
-        "eval_bn_folded": n_bn_folded,
-        "eval_bn_saved_GFLOP": bn_saved_flops / 1e9,
-        **product_stats,
+        **projection.stats,
         "canonical_stages": len(g_star.nodes),
     }
     g_star.notes["canonical_stats"] = stats
     return g_star, stats
-
-
-def _canonicalize_products(
-    nodes: list[OpNode],
-    device: GPU,
-    b_elem: int,
-    policy: RewritePolicy,
-) -> tuple[list[OpNode], dict[str, int | float]]:
-    n_reassoc: int = 0
-    assoc_saved: float = 0.0
-    n_merged: int = 0
-    merged_saved: float = 0.0
-    if "matrix_chain" in policy.enabled:
-        nodes, n_reassoc, assoc_saved = _canonicalize_assoc_matmul_trees(nodes, device, b_elem, policy)
-    if "shared_input" in policy.enabled:
-        nodes, n_merged, merged_saved = _canonicalize_shared_input_projections(nodes, device, b_elem, policy)
-    return nodes, {
-        "assoc_chains_canonicalized": n_reassoc,
-        "assoc_saved_GFLOP": assoc_saved / 1e9,
-        "shared_input_groups_fused": n_merged,
-        "shared_input_saved_MB": merged_saved / 1e6,
-    }
 
 
 def canonicalize_dag(
@@ -273,20 +204,23 @@ def canonicalize_dag(
     g: GPU = device or default_gpu()
     b_elem = int(max(1, math.ceil(dtype_bytes(dag.dtype))))
     policy: RewritePolicy = resolve_rewrite_policy(rewrite_policy)
-    nodes, stats = _canonicalize_products(list(dag.nodes), g, b_elem, policy)
-    mid = ComputeDAG(
+    projection: Projection = canonical_nodes(
+        dag.nodes, g, b_elem, policy, region=capture_dag(dag),
+        already_fused=bool(dag.notes.get("is_stage_fused")),
+    )
+    return ComputeDAG(
         name=dag.name,
-        nodes=nodes,
+        nodes=projection.stages,
         dtype=dag.dtype,
         param_bytes=dag.param_bytes,
         input_bytes=dag.input_bytes,
         output_bytes=dag.output_bytes,
-        notes={**dag.notes, "is_canonical": True, "rewrite_policy": policy.name},
+        notes={
+            **projection.notes(dag.notes),
+            "rewrite_policy": policy.name,
+            "canonical_stats": {**projection.stats, "canonical_stages": len(projection.stages)},
+        },
     )
-    g_star = fuse_stage_dag(mid)
-    g_star.notes["is_canonical"] = True
-    g_star.notes["canonical_stats"] = {**stats, "canonical_stages": len(g_star.nodes)}
-    return g_star
 
 
 def evaluate_canonical_bounds(

@@ -50,7 +50,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _cmd_locate_error(argv: list[str]) -> None:
     a: argparse.Namespace = _parse_args(argv)
-    from proofline.commands.models import _instantiate_model, parse_input_spec
+    from proofline.host.models import _instantiate_model, parse_input_spec
     from proofline.experiments.error_locator import (
         format_error_localization_report,
         locate_operator_error,

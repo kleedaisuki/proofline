@@ -26,7 +26,7 @@ def bind_view(
     r = trace.rec.setdefault(fname, {"count": 0, "flops": 0, "bytes": 0})
     r["count"] += 1
     if in_infos:
-        root_id, p_nid, p_sid, _, is_p, is_min = in_infos[0]
+        root_id, p_nid, _, _, is_p, is_min = in_infos[0]
         base_max = trace._root_bytes.get(root_id, 0)
         in0 = in_tensors[0] if in_tensors else None
         in0_id = id(in0) if in0 is not None else -1
@@ -60,7 +60,7 @@ def bind_view(
             trace._live_tensors.append(ot)
             nb = torch_meter._tensor_nbytes(ot)
             capped_nb = min(nb, base_max) if base_max else nb
-            trace._tinfo[oid] = (root_id, p_nid, p_sid, capped_nb, is_p, is_min)
+            trace._tinfo[oid] = (root_id, capped_nb, is_p, is_min)
             trace._tensor_carries_grad[oid] = bool(
                 cg0 and (ot.is_floating_point() or ot.is_complex())
             )

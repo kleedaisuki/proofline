@@ -46,7 +46,7 @@ def _cmd_bench(argv: list[str]) -> None:
     a: argparse.Namespace = _parse_args(argv)
     import torch
 
-    from proofline.commands.models import _instantiate_model, parse_input_spec
+    from proofline.host.models import _instantiate_model, parse_input_spec
     from proofline.experiments.bench import (
         _isolated_rng_context,
         benchmark_pair,

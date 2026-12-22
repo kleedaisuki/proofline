@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -72,9 +74,11 @@ def test_gate_policy_uses_exact_custom_metric_and_restores_defaults() -> None:
         dropped: dict[str, Any] = diff_reports(before, {"T_stage_fwd_us": 1}, max_regression_pct=0)
         assert dropped["gate_status"] == "UNEVALUABLE_MISSING_PRIMARY_METRIC"
     assert diff_reports(before, after, max_regression_pct=0)["gate_passed"]
-    with use_config({"catalogs": {"metrics": {"tokens": {"extends": "W_GFLOP", "priority": -1}}}}):
-        with pytest.raises(ConfigError, match="metrics.tokens.*priority"):
-            diff_reports(before, after)
+    with (
+        use_config({"catalogs": {"metrics": {"tokens": {"extends": "W_GFLOP", "priority": -1}}}}),
+        pytest.raises(ConfigError, match="metrics.tokens.*priority"),
+    ):
+        diff_reports(before, after)
 
 
 def test_offline_cluster_chart_embeds_valid_data() -> None:
@@ -89,3 +93,47 @@ def test_offline_cluster_chart_embeds_valid_data() -> None:
     assert data["is_log"] is True
     assert data["items"][0]["label"] == payload["entries"][0]["label"]
     assert page.count("</script>") == 1
+
+
+@pytest.mark.parametrize(
+    ("baseline", "candidate", "limit"),
+    [
+        (100, math.nextafter(105.0, math.inf), 5),
+        (2**64 - 1, 2**64, 0),
+        (2**512 + 1, 2.0**512, 0),
+        pytest.param(2**15000, 2**15000 + 1, 0, id="oversized-counter"),
+        (math.ulp(0.0), 2 * math.ulp(0.0), 100),
+        (1.0, math.ulp(0.0), -100),
+        (1.0, 0.0, -100),
+    ],
+)
+def test_gate_replays_exact_metric_boundaries(
+    baseline: float, candidate: float, limit: float
+) -> None:
+    report: dict[str, Any] = diff_reports(
+        {"T_stage_fwd_us": baseline},
+        {"T_stage_fwd_us": candidate},
+        max_regression_pct=limit,
+    )
+    change: Fraction = 100 * (Fraction(candidate) - Fraction(baseline)) / Fraction(baseline)
+    assert report["gate_passed"] == (change <= limit)
+    assert report["primary_regression_pct_raw"] == float(change)
+    assert report["primary_regression_exact_cmp"] == (
+        "<" if change < limit else "=" if change == limit else ">"
+    )
+
+
+def test_label_collision_keeps_requested_metric_and_unbounded_priority() -> None:
+    aliases: dict[str, Any] = {
+        "slow": {"extends": "W_GFLOP", "priority": 2**90},
+        "fast": {"extends": "W_GFLOP", "priority": 2**90 - 1},
+    }
+    with use_config({"catalogs": {"metrics": aliases}}):
+        comparison: dict[str, Any] = diff_reports(
+            {"slow": 100, "fast": 10},
+            {"slow": 90, "fast": 100},
+            max_regression_pct=5,
+        )
+        assert comparison["primary_metric"] == "fast"
+        assert not comparison["gate_passed"]
+        assert [row["key"] for row in comparison["metrics"]] == ["fast"]

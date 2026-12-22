@@ -37,7 +37,7 @@ def description() -> dict[str, Any]:
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import load_target
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.commands.verbs.lint_triton import parse_blocks, parse_grid
     from proofline.presentation.ecosystem import lint_triton_kernel
 

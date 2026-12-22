@@ -8,17 +8,6 @@ from fractions import Fraction
 from typing import Any
 
 
-def _exact_nonneg_fraction(val: Any) -> Fraction | None:
-    """Convert non-negative finite int/float (never bool) into an exact rational `Fraction`."""
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    if isinstance(val, int):
-        return Fraction(val) if val >= 0 else None
-    if not math.isfinite(val) or val < 0.0:
-        return None
-    return Fraction(val)
-
-
 def _exact_finite_fraction(val: Any) -> Fraction | None:
     """Convert any finite int/float (never bool) into an exact rational `Fraction`."""
     if isinstance(val, bool) or not isinstance(val, (int, float)):

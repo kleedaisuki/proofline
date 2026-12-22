@@ -301,7 +301,11 @@ def _decode(key: str, row: Mapping[str, Any], *, measured: bool) -> GPU:
         unit in ("decimal_gb", "gb_1e9") or (not unit and row.get("vram_detected") is True)
     ):
         values["vram_gb"] = round(values["vram_gb"] * 1e9 / 1024**3, 2)
-    return GPU(**values)
+    device: GPU = GPU(**values)
+    # This provenance describes the enclosing declaration. A replaced dataclass
+    # is a user-supplied scenario and intentionally starts with a fresh origin.
+    object.__setattr__(device, "_resource_source", "profile" if measured else f"catalog:{key}")
+    return device
 
 
 def decode_device(key: str, row: Mapping[str, Any]) -> GPU:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any, NamedTuple
 
+from proofline._native import portfolio
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
@@ -38,8 +40,93 @@ from proofline.discovery.alg_discover import (
     discover_egraph_rewrites,
     synthesize_einsum_kernel,
 )
-from proofline.hardware.arch_specs import compute_sm_occupancy, get_arch_capability
+from proofline.hardware.arch_specs import (
+    ArchCapability,
+    _occupancy_limits,
+    get_arch_capability,
+)
 from proofline.hardware.devices import GPU, dtype_bytes
+
+
+class _Offer(NamedTuple):
+    signature: str
+    time_us: float
+    shared_bytes: float
+    registers: int
+    warps: int | None
+    syntax_valid: bool
+    stable: bool
+    accuracy_recipe: bool
+
+
+def _describe_rejection(
+    cause: portfolio.Rejection, row: dict[str, Any], cap: ArchCapability
+) -> str:
+    if cause == portfolio.Rejection.SHARED_MEMORY:
+        return f"SMEM_OVERFLOW({row['smem_kb']:.1f}KB>{cap.max_smem_per_cta_kb:.1f}KB)"
+    if cause == portfolio.Rejection.REGISTERS:
+        return f"REG_CAP_EXCEEDED({row['regs_per_thread']}>{cap.max_regs_per_thread_hw})"
+    if cause == portfolio.Rejection.STABILITY:
+        return f"NUMERICAL_UNSTABLE({row['stability'].get('mechanism', 'stability')})"
+    return {
+        portfolio.Rejection.SYNTAX: "AST_SYNTAX_INVALID",
+        portfolio.Rejection.RESIDENCY: "ZERO_RESIDENT_CTAS",
+        portfolio.Rejection.DUPLICATE: "DUPLICATE_CONFIG",
+        portfolio.Rejection.OUTSIDE_BUDGET: "DOMINATED_OUTSIDE_TOP_K",
+    }[cause]
+
+
+def _select_portfolio(
+    candidates: list[dict[str, Any]],
+    dev: GPU,
+    max_candidates: int,
+    *,
+    neighbors: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Project code-bearing rows once and restore decisions by source index."""
+    # Neighbor synthesis has already checked syntax and novelty. It explores
+    # physical schedules, not alternative algebraic or precision recipes.
+    score: str = "calibrated_pred_us" if neighbors else "predicted_wall_us"
+    offers: list[_Offer] = [
+        _Offer(
+            row["config_signature"],
+            float(row[score]),
+            float(row["smem_kb"]) * 1024.0,
+            int(row["regs_per_thread"]),
+            int(row["config"].get("num_warps") or 4) if row["backend"] in ("triton", "cuda") else None,
+            neighbors or bool(row.get("ast_valid", True)),
+            neighbors or (row.get("stability") or {}).get("stable") is not False,
+            not neighbors and row.get("pareto_recipe_id") is not None,
+        )
+        for row in candidates
+    ]
+    kept, rejected, occupancy = portfolio.select(_occupancy_limits(dev), offers, max_candidates)
+    for row, percent in zip(candidates, occupancy, strict=True):
+        # compute_sm_occupancy publishes one decimal before either caller
+        # formats percentages. Preserve that boundary in saved sessions.
+        row["predicted_occupancy_pct"] = round(percent, 1) if percent is not None else None
+    selected: list[dict[str, Any]] = [candidates[index] for index in kept]
+    if neighbors:
+        return selected, []
+    cap: ArchCapability = get_arch_capability(dev)
+    pruned: list[dict[str, Any]] = [
+        {
+            **candidates[index],
+            "prune_reasons": [
+                _describe_rejection(cause, candidates[index], cap) for cause in causes
+            ],
+        }
+        for index, causes in rejected
+    ]
+    return selected, pruned
+
+
+def _select_neighbors(
+    candidates: list[dict[str, Any]], dev: GPU, max_candidates: int
+) -> list[dict[str, Any]]:
+    """Apply the same hardware limits to synthesized neighbors after calibration."""
+    chosen, _ = _select_portfolio(candidates, dev, max_candidates, neighbors=True)
+    return chosen
 
 
 def auto_optimize_operator(
@@ -285,17 +372,22 @@ def auto_optimize_operator(
                 win_rec = by_id.get(str(req["recommended_recipe_id"]))
                 if win_rec is not None:
                     picked_recipes.append(win_rec)
-            feasible_frontier = [
-                p for p in pareto_rep.get("pareto_frontier", [])
-                if (not p.get("overflow_risk"))
-                and p.get("active_error") is not None
-                and float(p["active_error"]) <= eff_budget * (1.0 + 1e-12)
-                and all(p["recipe_id"] != x["recipe_id"] for x in picked_recipes)
-            ]
-            feasible_frontier.sort(key=lambda p: (float(p["t_total_us"]), float(p["active_error"])))
-            for extra_rec in feasible_frontier[:1]:
-                if len(picked_recipes) < 2:
-                    picked_recipes.append(extra_rec)
+            frontier: list[dict[str, Any]] = pareto_rep.get("pareto_frontier", [])
+            alternate: int | None = portfolio.alternate(
+                [
+                    (
+                        str(row["recipe_id"]),
+                        float(row["t_total_us"]),
+                        row.get("active_error"),
+                        bool(row.get("overflow_risk")),
+                    )
+                    for row in frontier
+                ],
+                str(picked_recipes[0]["recipe_id"]) if picked_recipes else None,
+                eff_budget,
+            )
+            if alternate is not None:
+                picked_recipes.append(frontier[alternate])
 
             injected_ids: list[str] = []
             for rec in picked_recipes:
@@ -663,11 +755,6 @@ def auto_optimize_operator(
                     }
                 )
 
-    # 4-Gate Zero-GPU Feasibility & Pareto Pruner
-    surviving: list[dict[str, Any]] = []
-    pruned: list[dict[str, Any]] = []
-    seen_sigs: set[str] = set()
-
     for c in candidates_raw:
         # Ensure every candidate carries decomposed physical features (t_compute_us, t_memory_us, t_l2_us, t_launch_us)
         if _extract_physical_features(c) is None:
@@ -679,56 +766,9 @@ def auto_optimize_operator(
                     str(c.get("launch_mode", "cuda_graph_capture")),
                 ),
             )
-        reasons: list[str] = []
-        if not bool(c.get("ast_valid", True)):
-            reasons.append("AST_SYNTAX_INVALID")
-        smem_c = float(c.get("smem_kb", 0.0))
-        if smem_c > float(cap.max_smem_per_cta_kb):
-            reasons.append(f"SMEM_OVERFLOW({smem_c:.1f}KB>{cap.max_smem_per_cta_kb:.1f}KB)")
-        regs_c = int(c.get("regs_per_thread", 32))
-        if regs_c > int(cap.max_regs_per_thread_hw):
-            reasons.append(f"REG_CAP_EXCEEDED({regs_c}>{cap.max_regs_per_thread_hw})")
-        stab = c.get("stability") or {}
-        if stab.get("stable") is False:
-            reasons.append(f"NUMERICAL_UNSTABLE({stab.get('mechanism', 'stability')})")
-
-        # Occupancy diagnostic (non-fatal unless 0 resident CTAs)
-        occ_pct: float | None = None
-        if cap.occupancy_model_supported and c.get("backend") in ("triton", "cuda"):
-            nw = max(1, int((c.get("config") or {}).get("num_warps", 4)))
-            threads_cta = min(int(cap.max_threads_per_cta), nw * int(cap.warp_size))
-            occ = compute_sm_occupancy(max(1, regs_c), threads_cta, max(0.0, smem_c) * 1024.0, dev)
-            raw_occ = occ.get("occupancy_pct")
-            occ_pct = round(float(raw_occ), 2) if raw_occ is not None else None
-            res_ctas = occ.get("resident_ctas_per_sm")
-            if res_ctas is not None and int(res_ctas) < 1:
-                reasons.append("ZERO_RESIDENT_CTAS")
-        c["predicted_occupancy_pct"] = occ_pct
         c["config_signature"] = _config_signature(c.get("config") or {})
 
-        if reasons:
-            pruned.append({**c, "prune_reasons": reasons})
-        elif c["config_signature"] in seen_sigs:
-            pruned.append({**c, "prune_reasons": ["DUPLICATE_CONFIG"]})
-        else:
-            seen_sigs.add(c["config_signature"])
-            surviving.append(c)
-
-    # Sort surviving by predicted wall time (fastest first), keep top `max_candidates`
-    # Protect error-feasible Pareto-injected candidates from eviction when max_candidates is tight.
-    surviving.sort(key=lambda x: (float(x["predicted_wall_us"]), float(x.get("smem_kb", 0.0))))
-    if len(surviving) > max_cands:
-        pareto_keep = [c for c in surviving if c.get("pareto_recipe_id") is not None][:max_cands]
-        pareto_ids_set = {c["candidate_id"] for c in pareto_keep}
-        other_slots = max(0, max_cands - len(pareto_keep))
-        others = [c for c in surviving if c["candidate_id"] not in pareto_ids_set]
-        kept = pareto_keep + others[:other_slots]
-        kept_ids = {c["candidate_id"] for c in kept}
-        for extra in surviving:
-            if extra["candidate_id"] not in kept_ids:
-                pruned.append({**extra, "prune_reasons": ["DOMINATED_OUTSIDE_TOP_K"]})
-        kept.sort(key=lambda x: (float(x["predicted_wall_us"]), float(x.get("smem_kb", 0.0))))
-        surviving = kept
+    surviving, pruned = _select_portfolio(candidates_raw, dev, max_cands)
 
     harness = emit_operator_bench_harness(
         spec_clean,

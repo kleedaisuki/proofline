@@ -32,12 +32,6 @@ class Host:
         strict_bool(self.pdl, "pdl")
         strict_float(self.overlap, "overlap", min_val=0, max_val=1)
 
-    def cost(self, cpu: bool, eager: float, graph: float, static: bool) -> float:
-        if cpu and static and self.cpu_static_us is not None:
-            return self.cpu_static_us
-        base: float = self.cpu_us if cpu else (eager if self.timing == "eager" else graph) + self.extra_us
-        return base * self.static_factor if static else base
-
 
 @dataclass(frozen=True, slots=True)
 class Backend:
@@ -52,11 +46,6 @@ class Backend:
             if field == "pdl_compute" and self.pdl_compute is None:
                 continue
             strict_float(getattr(self, field), field, min_val=0, exclusive_min=True)
-
-    def efficiency(self, compute_bound: bool, pdl: bool) -> float:
-        if not compute_bound:
-            return self.memory
-        return self.pdl_compute if pdl and self.pdl_compute is not None else self.compute
 
 
 @dataclass(frozen=True, slots=True)

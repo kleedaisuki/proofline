@@ -28,13 +28,13 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from string import Template
 from types import MappingProxyType
 from typing import Any, get_type_hints
 
 from proofline._compat import publish_records
-from proofline._native import occupancy
+from proofline._native import capability, occupancy
 from proofline._utils import require_pos_int as _require_pos_int
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.config import Catalog, catalog, current_config
@@ -118,7 +118,7 @@ class ArchCapability:
         # capabilities must carry the actual instruction table, not a lookup key.
         return {
             key: dict(value) if isinstance(value, Mapping) else value
-            for key, value in vars(self).items()
+            for key, value in vars(self).items() if key != "_isa"
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -145,65 +145,24 @@ class ArchCapability:
         """Backward-compatible alias for estimated external DRAM/HBM/GDDR latency (ns)."""
         return self.est_dram_latency_ns
 
+    @cached_property
+    def _isa(self) -> capability.InstructionSet:
+        # Legacy pickles and dataclasses.replace carry instruction facts only.
+        return capability.InstructionSet(self)
+
     def mma_atom_info(self, dtype: Any) -> dict[str, Any]:
-        """Return explicit `(instruction_family, atom, status)` without silent BF16/FP4 fabrication."""
+        """Resolve the ISA spelling before the more general performance format."""
         if dtype is None:
             raise ValueError("MMA dtype must be explicitly specified (got None)")
         key: str = str(dtype).lower().replace("torch.", "").strip()
-        dk: str = self.mma_aliases.get(key) or _dtype_key(dtype)
-        if dk in self.mma_atoms:
-            isa, m, n, k = self.mma_atoms[dk]
-            is_scalar = "scalar" in isa or "fma.rn." in isa
-            return {
-                "dtype": dk,
-                "instruction_family": isa,
-                "atom": (m, n, k),
-                "status": "native_scalar" if is_scalar else "native",
-            }
-        if dk in self.dequant_order:
-            # Weight-only quantization requires explicit dequantization to activation dtype
-            for act_dt in self.dequant_order[dk]:
-                if act_dt in self.mma_atoms:
-                    isa, m, n, k = self.mma_atoms[act_dt]
-                    return {
-                        "dtype": dk,
-                        "instruction_family": f"dequant_to_{act_dt} + {isa}",
-                        "atom": (m, n, k),
-                        "status": "emulated_dequant",
-                    }
-        if not self.mma_atoms:
-            return {
-                "dtype": dk,
-                "instruction_family": "unknown_backend_mma",
-                "atom": (1, 1, 1),
-                "status": "unknown",
-            }
-        return {
-            "dtype": dk,
-            "instruction_family": f"unsupported_native_mma({self.arch}:{dk})",
-            "atom": (1, 1, 1),
-            "status": "unsupported",
-        }
+        canonical: str = key if key in self.mma_aliases else _dtype_key(dtype)
+        return self._isa.lookup(self.arch, key, canonical)
 
     def mma_atom(self, dtype: Any) -> tuple[str, int, int, int]:
         """Return `(instruction_family, atom_m, atom_n, atom_k)` for `dtype` (never silently fabricating BF16/FP4)."""
         info = self.mma_atom_info(dtype)
         m, n, k = info["atom"]
         return (str(info["instruction_family"]), int(m), int(n), int(k))
-
-
-def _effective_smem_kb_raw(raw: Any, physical_default_kb: float) -> float:
-    if raw is None:
-        return physical_default_kb
-    val = _require_pos_finite(raw, "smem_per_sm_kb")
-    return min(val, physical_default_kb)
-
-
-def _effective_smem_kb(device: GPU, physical_default_kb: float) -> float:
-    """Resolve effective per-SM SMEM cap: ONLY missing (`None`) uses arch default; invalid values raise."""
-    return _effective_smem_kb_raw(
-        getattr(device, "smem_per_sm_kb", None), physical_default_kb
-    )
 
 
 _CAP_FIELDS: dict[str, Any] = get_type_hints(ArchCapability)
@@ -285,22 +244,10 @@ def _decode_architecture(name: str, row: Mapping[str, Any]) -> ArchCapability:
 ARCHITECTURES: Catalog[ArchCapability] = Catalog("architectures", _decode_architecture)
 
 
-def _vendor_family(arch: str, vendor: str, mxu: int) -> tuple[str, str]:
-    # Legacy profiles can name a device family rather than an ISA. An explicit
-    # architecture record takes precedence over these spelling conventions.
-    if arch.startswith("apple_") or vendor == "apple":
-        return "apple", "apple"
-    if (
-        (mxu > 0 and vendor in ("", "unknown", "generic"))
-        or vendor in ("google", "tpu")
-        or arch.startswith("tpu")
-    ):
-        return "tpu", "google"
-    if vendor in ("huawei", "ascend") or "ascend" in arch or "davinci" in arch:
-        return "huawei", "huawei"
-    if vendor in ("amd_cpu", "intel", "cpu", "x86") or arch.startswith(("x86", "cpu")):
-        return "cpu", "cpu"
-    return "generic", vendor
+@dataclass(frozen=True, eq=False, slots=True)
+class _ResolvedArchitecture:
+    record: ArchCapability
+    native: capability.EffectiveArchitecture
 
 
 def _resolve_architecture(
@@ -310,70 +257,39 @@ def _resolve_architecture(
     raw_smem: float | None,
     tmem: bool,
     mxu: int,
-) -> ArchCapability:
-    # Each scoped configuration has its own generation of architecture data.
-    family, inferred_vendor = _vendor_family(arch, vendor, mxu)
-    template: ArchCapability
-    if arch != "generic" and arch in ARCHITECTURES:
-        template = ARCHITECTURES[arch]
-        resolved_arch: str = template.arch
-        expected: str = template.vendor
-    else:
-        template = ARCHITECTURES[family]
-        resolved_arch = arch
-        expected = inferred_vendor
-    canonical_vendor: str = {
-        "ascend": "huawei",
-        "tpu": "google",
-        "amd_cpu": "cpu",
-        "intel": "cpu",
-        "x86": "cpu",
-    }.get(vendor, vendor)
-    if expected in ("", "unknown", "generic"):
-        expected = vendor
-    if (
-        canonical_vendor not in ("", "unknown", "generic", expected)
-        and vendor != expected
-    ):
-        raise ValueError(
-            f"Conflicting device vendor={vendor!r} and {expected} arch={arch!r}, mxu={mxu}"
-        )
-
+) -> _ResolvedArchitecture:
+    device: capability.DeviceArchitecture = capability.DeviceArchitecture(
+        arch, vendor, cluster_ok, raw_smem, tmem, mxu
+    )
+    match: capability.ArchitectureMatch = device.match(arch in ARCHITECTURES)
+    template: ArchCapability = ARCHITECTURES[match.key]
+    native: capability.EffectiveArchitecture = match.resolve(device, template)
+    # Keep immutable catalog metadata and its original insertion order in the
+    # published Python record; only MXU templates instantiate new atom shapes.
     atoms: Mapping[str, tuple[str, int, int, int]] = template.mma_atoms
     if template.mxu_min_dim:
-        side: int = max(template.mxu_min_dim, mxu)
-        atoms = MappingProxyType(
-            {
-                key: (family_name.replace("{mxu}", str(side)), side, side, side)
-                if "{mxu}" in family_name
-                else (family_name, m, n, k)
-                for key, (family_name, m, n, k) in atoms.items()
-            }
-        )
-    smem: float = min(
-        _effective_smem_kb_raw(raw_smem, template.physical_smem_per_sm_kb),
-        template.max_smem_per_cta_kb,
-    )
-    return replace(
+        resolved: dict[str, tuple[str, int, int, int]] = native.mma_atoms
+        atoms = MappingProxyType({key: resolved[key] for key in atoms})
+    record: ArchCapability = replace(
         template,
-        arch=resolved_arch,
-        vendor=expected,
-        max_smem_per_cta_kb=smem,
-        has_cluster_dsm=template.has_cluster_dsm and cluster_ok,
-        has_tmem=template.has_tmem and tmem,
+        arch=native.arch,
+        vendor=native.vendor,
+        max_smem_per_cta_kb=native.max_smem_per_cta_kb,
+        has_cluster_dsm=native.has_cluster_dsm,
+        has_tmem=native.has_tmem,
         mma_atoms=atoms,
     )
+    object.__setattr__(record, "_isa", native.isa)
+    return _ResolvedArchitecture(record, native)
 
 
 def _architecture_cache() -> Callable[
-    [str, str, bool, float | None, bool, int], ArchCapability
+    [str, str, bool, float | None, bool, int], _ResolvedArchitecture
 ]:
-    # Scope the cache to a snapshot; an old request cannot pin unrelated program data.
     return lru_cache(maxsize=256)(_resolve_architecture)
 
 
-def get_arch_capability(device: GPU) -> ArchCapability:
-    """Resolve the current architecture template, constrained by device-specific capacities."""
+def _architecture(device: GPU) -> _ResolvedArchitecture:
     arch: str = str(getattr(device, "arch", "generic")).lower().strip()
     vendor: str = str(getattr(device, "vendor", "unknown")).lower().strip()
     cluster_ok: bool = int(getattr(device, "cluster_max_sms", 1) or 1) > 1
@@ -385,6 +301,16 @@ def get_arch_capability(device: GPU) -> ArchCapability:
     return current_config().memoize(_architecture_cache)(
         arch, vendor, cluster_ok, raw_smem, tmem is None or tmem > 0, mxu
     )
+
+
+def native_architecture(device: GPU) -> capability.EffectiveArchitecture:
+    """Get the native ISA and carveout snapshot shared with occupancy planning."""
+    return _architecture(device).native
+
+
+def get_arch_capability(device: GPU) -> ArchCapability:
+    """Resolve the architecture template with device-specific capacities."""
+    return _architecture(device).record
 
 
 def device_smem_limit_kb(device: GPU) -> float:
@@ -437,25 +363,12 @@ class _OccupancyModel:
 
 @lru_cache(maxsize=256)
 def _occupancy_model(
-    cap: ArchCapability, smem_sm_limit_kb: float, reg_file_words: int
+    architecture: _ResolvedArchitecture, register_kb: float
 ) -> _OccupancyModel:
+    cap: ArchCapability = architecture.record
     supported: bool = cap.occupancy_model_supported
-    limits: occupancy.Limits = occupancy.Limits(
-        warp_size=cap.warp_size,
-        max_warps=cap.max_warps_per_sm,
-        max_ctas=cap.max_ctas_per_sm,
-        max_threads=cap.max_threads_per_cta,
-        max_registers_per_thread=cap.max_regs_per_thread_hw,
-        max_registers_per_cta=cap.max_regs_per_cta_hw,
-        register_words=reg_file_words,
-        partitions=cap.sm_subpartitions,
-        register_quantum=cap.reg_alloc_granularity_per_warp,
-        smem_quantum=cap.smem_alloc_granularity_bytes,
-        smem_reservation=cap.smem_reserved_per_cta_bytes,
-        smem_per_cta=cap.max_smem_per_cta_kb * 1024.0,
-        smem_per_sm=smem_sm_limit_kb * 1024.0,
-        supported=cap.occupancy_model_supported,
-    )
+    limits: occupancy.Limits = architecture.native.limits(register_kb)
+    smem_sm_limit_kb: float = architecture.native.smem_per_sm_kb
     assumptions: list[str]
     if not supported:
         evidence, model = "UNAVAILABLE", "unsupported_non_cuda_backend"
@@ -492,23 +405,17 @@ def _occupancy_model(
     )
 
 
-def _limits_for_device(device: GPU, cap: ArchCapability) -> tuple[float, int]:
-    smem: float = _effective_smem_kb(device, cap.physical_smem_per_sm_kb)
+def _device_occupancy(device: GPU) -> _OccupancyModel:
+    architecture: _ResolvedArchitecture = _architecture(device)
     registers: float = _require_pos_finite(
         getattr(device, "regfile_per_sm_kb", 256.0), "regfile_per_sm_kb"
     )
-    if cap.max_regfile_kb is not None and registers > cap.max_regfile_kb:
-        raise ValueError(
-            f"regfile_per_sm_kb ({registers}) exceeds {cap.vendor} {cap.arch} physical limit "
-            f"({cap.max_regfile_kb} KiB/SM)"
-        )
-    return smem, int(registers * 1024.0 / 4.0)
+    return _occupancy_model(architecture, registers)
 
 
 def _occupancy_limits(device: GPU) -> occupancy.Limits:
-    """Compile the exact same limits for batched schedule scoring as for single requests."""
-    cap: ArchCapability = get_arch_capability(device)
-    return _occupancy_model(cap, *_limits_for_device(device, cap)).limits
+    """Share limits between batched schedule scoring and single requests."""
+    return _device_occupancy(device).limits
 
 
 @lru_cache(maxsize=8192)
@@ -604,10 +511,7 @@ def _compute_sm_occupancy_ro(
     r_in = _require_pos_int(regs_per_thread, "regs_per_thread")
     t_in = _require_pos_int(threads_per_cta, "threads_per_cta")
     user_smem_b = _require_nonneg_finite(smem_bytes_per_cta, "smem_bytes_per_cta")
-    cap = get_arch_capability(device)
-    return _compute_sm_occupancy_cached(
-        r_in, t_in, user_smem_b, _occupancy_model(cap, *_limits_for_device(device, cap))
-    )
+    return _compute_sm_occupancy_cached(r_in, t_in, user_smem_b, _device_occupancy(device))
 
 
 def compute_sm_occupancy(

@@ -9,12 +9,12 @@ import math
 import sys
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import (
+from proofline.host.analysis import (
     _parse_single_gpu_spec,
     _suppress_faketensor_logs,
 )
 from proofline.commands.options import CommandParser
-from proofline.commands.targets import Target, resolve_target
+from proofline.host.targets import Target, resolve_target
 
 if TYPE_CHECKING:
     from proofline.hardware.devices import GPU
@@ -77,7 +77,7 @@ def _cmd_blueprint(argv: list[str]) -> None:
 
 
 def _run_blueprint(a: argparse.Namespace) -> None:
-    from proofline.commands.models import _instantiate_model, parse_input_spec
+    from proofline.host.models import _instantiate_model, parse_input_spec
     from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
 
     if a.max_regs < 1 or a.max_regs > 255:

@@ -170,7 +170,7 @@ def description() -> dict[str, Any]:
 
 
 def _operator(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.discovery.accuracy_pareto import analyze_operator_pareto
 
     policy: dict[str, Any] = effective_settings("pareto")
@@ -237,7 +237,7 @@ def _operator(args: dict[str, Any]) -> dict[str, Any]:
 
 def _module(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
 
     policy: dict[str, Any] = effective_settings("pareto")

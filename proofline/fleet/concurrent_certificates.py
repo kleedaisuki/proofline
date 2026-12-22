@@ -6,15 +6,14 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
-from proofline._native import training
+from proofline._native import saturation, training
 from proofline.fleet.packing import (
     ConcurrentWorkloadSpec,
     default_device,
     packing_options,
+    plan_workloads,
 )
-from proofline.fleet.packing import evaluate as _evaluate_concurrent
 from proofline.fleet.packing import format_bound as _format_concurrent
-from proofline.fleet.packing import share_weights as _share_weights
 from proofline.fleet.packing import spill_bw_gbs as _spill_bw_gbs
 from proofline.graph.lean_utils import safe_lean_ident as _safe_id
 from proofline.graph.lean_utils import write_and_verify_lean
@@ -36,11 +35,12 @@ def prove_concurrent_makespan_z3(
 
     device = gpu or default_device()
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
-    bound: training.Bound = _evaluate_concurrent(workloads, device, mode, vram_reserve_gib)
-    rep: dict[str, Any] = _format_concurrent(bound, workloads, device, mode, vram_reserve_gib)
+    plan: saturation.CoSchedule = plan_workloads(workloads, device, mode, vram_reserve_gib)
+    bound: training.Bound = plan.bound
+    rep: dict[str, Any] = _format_concurrent(plan, workloads, device, mode, vram_reserve_gib)
     t_floor_us: float = max(bound.ceilings) * 1e6
     l2_thrash: bool = bound.evicted
-    same_name_fwd: bool = _share_weights(workloads, mode)
+    same_name_fwd: bool = plan.shared_weights
 
     f_tc_us = float(device.peak_flops("bf16")) / 1e6
     f_alu_us = float(device.peak_flops("fp32")) / 1e6
@@ -148,10 +148,11 @@ def emit_concurrent_lean4_certificate(
     """Emit a standalone Lean 4 (`import Std`) certificate for `P` concurrent workloads."""
     device = gpu or default_device()
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
-    bound: training.Bound = _evaluate_concurrent(workloads, device, mode, vram_reserve_gib)
-    rep: dict[str, Any] = _format_concurrent(bound, workloads, device, mode, vram_reserve_gib)
+    plan: saturation.CoSchedule = plan_workloads(workloads, device, mode, vram_reserve_gib)
+    bound: training.Bound = plan.bound
+    rep: dict[str, Any] = _format_concurrent(plan, workloads, device, mode, vram_reserve_gib)
     l2_thrash: bool = bound.evicted
-    same_name_fwd: bool = _share_weights(workloads, mode)
+    same_name_fwd: bool = plan.shared_weights
 
     # Conservative directional rounding (ceil rates in units/us, floor compulsory work/bytes & critical ns)
     f_tc_us = max(1, math.ceil(float(device.peak_flops("bf16")) / 1e6))

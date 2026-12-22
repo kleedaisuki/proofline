@@ -19,9 +19,7 @@ from proofline.compiler.fusion.passes import (
     Resources,
     Retention,
 )
-from proofline.compiler.fusion.primals import collect_primals
-from proofline.compiler.fusion.rematerialization import choose_retention
-from proofline.compiler.fusion.replay import charge_writes, plan_replay
+from proofline.compiler.fusion.primals import plan_activations
 from proofline.compiler.fusion.timing import summarize_training
 
 
@@ -32,10 +30,11 @@ def synthesize_backward(
     exact shared-HW + DAG precedence timing, shared-weight joins, and strict joint acyclicity check."""
     resources: Resources = resource_limits(problem)
     live: Liveness = analyze_liveness(problem)
-    primals: Primals = collect_primals(problem, resources, live)
-    retention: Retention = choose_retention(problem, resources, live, primals)
-    replay: Replay = plan_replay(problem, resources, live, primals, retention)
-    totals: ForwardTotals = charge_writes(problem, resources, live, primals, retention)
+    primals: Primals
+    retention: Retention
+    replay: Replay
+    totals: ForwardTotals
+    primals, retention, replay, totals = plan_activations(problem, resources, live)
     fan_in: FanIn = analyze_fan_in(problem, live, primals)
     gradients: Gradients = emit_gradients(problem, resources, live, primals, replay, fan_in)
     join_parameter_gradients(problem, resources, gradients)

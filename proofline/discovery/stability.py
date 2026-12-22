@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
+from proofline._native import equality
 from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
@@ -50,11 +52,26 @@ def check_algebraic_stability(
     Explicitly separates mathematical equivalence over R from floating-point
     safety under finite mantissa precision and dynamic range.
     """
-    dk = _norm_dtype(dtype)
+    budget: equality.ErrorBudget = _budget(
+        _norm_dtype(dtype), max_rel_error_budget, matrix_size, condition_number, mean_to_std_ratio, fp32_accum
+    )
+    alg: str = str(algorithm).strip().lower()
+    model: StabilityModel = AMPLIFICATION[alg if alg in AMPLIFICATION else "generic"]
+    verdict: equality.Stability = equality.assess(model, alg, budget, ALGEBRA["egraph"]["strassen_leaf_size"])
+    return _stability_report(verdict, budget, fp32_accum)
+
+
+def _budget(
+    dk: str,
+    max_rel_error_budget: float | None = None,
+    matrix_size: int | None = None,
+    condition_number: float | None = None,
+    mean_to_std_ratio: float | None = None,
+    fp32_accum: bool | None = None,
+) -> equality.ErrorBudget:
     fp: Mapping[str, float] = FORMATS[ALIASES[dk]]
     eps: float = fp["stability_epsilon"]
     max_fin: float = fp["max_val"]
-    policy: Mapping[str, Any] = ALGEBRA["egraph"]
     if max_rel_error_budget is None:
         max_rel_error_budget = settings("discover")["max_rel_err"]
     if matrix_size is None:
@@ -69,28 +86,25 @@ def check_algebraic_stability(
     fp32_accum = api_flag("fp32_accum", fp32_accum)
     tol = _strict_float(max_rel_error_budget, "max_rel_error_budget", min_val=1e-15, exclusive_min=True)
 
-    alg = str(algorithm).strip().lower()
-    model: StabilityModel = AMPLIFICATION[alg if alg in AMPLIFICATION else "generic"]
-    values: tuple[float, ...] = (n_sz, kappa, mu_sig, max_fin, policy["strassen_leaf_size"])
-    amp: float = _strict_float(model.formula.evaluate(values), f"amplification for {alg}", min_val=0)
-    overflow_risk: bool = dk in model.overflow_formats and bool(model.overflow_when.evaluate(values))
     accum_eps: float = FORMATS["fp32"]["stability_epsilon"] if fp32_accum else eps
-    eff_eps: float = eps if model.storage_sensitive else accum_eps
-    mechanism: str = model.mechanism
-    notes: str = model.notes.replace("{amplification}", f"{amp:.1f}")
-    est_rel_err = amp * eff_eps
-    passed = (est_rel_err <= tol) and (not overflow_risk)
+    return equality.ErrorBudget(eps, accum_eps, max_fin, tol, n_sz, kappa, mu_sig, dk)
 
+
+def _stability_report(
+    verdict: equality.Stability, budget: equality.ErrorBudget, fp32_accum: bool | None = None
+) -> dict[str, Any]:
+    alg: str = verdict.algorithm
+    model: StabilityModel = AMPLIFICATION[alg if alg in AMPLIFICATION else "generic"]
     return {
         "algorithm": alg,
-        "dtype": dk,
-        "fp32_accum": fp32_accum,
-        "dtype_eps": eps,
-        "amplification_factor": round(amp, 4),
-        "estimated_rel_error": float(f"{est_rel_err:.6g}"),
-        "max_rel_error_budget": tol,
-        "overflow_risk": overflow_risk,
-        "stable": bool(passed),
-        "mechanism": mechanism,
-        "notes": notes,
+        "dtype": budget.format,
+        "fp32_accum": api_flag("fp32_accum", fp32_accum),
+        "dtype_eps": budget.storage_epsilon,
+        "amplification_factor": round(verdict.amplification, 4),
+        "estimated_rel_error": float(f"{verdict.relative_error:.6g}"),
+        "max_rel_error_budget": budget.tolerance,
+        "overflow_risk": verdict.overflow,
+        "stable": verdict.stable,
+        "mechanism": model.mechanism,
+        "notes": model.notes.replace("{amplification}", f"{verdict.amplification:.1f}"),
     }

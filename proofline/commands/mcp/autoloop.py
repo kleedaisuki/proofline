@@ -192,7 +192,7 @@ def _session_status(args: dict[str, Any]) -> dict[str, Any]:
 
 def _session_init(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.commands.verbs.autoloop import _baseline_spec_source_sha256
     from proofline.experiments.autoloop import OptimizationSession
 
@@ -241,7 +241,7 @@ def _session_init(args: dict[str, Any]) -> dict[str, Any]:
 
 def _prune(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.experiments.autoloop import prune_and_rank_candidates
 
     policy: dict[str, Any] = effective_settings("autoloop")
@@ -303,7 +303,7 @@ def _prune(args: dict[str, Any]) -> dict[str, Any]:
 
 def _diagnose(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.experiments.autoloop import diagnose_optimization_gap
 
     policy: dict[str, Any] = effective_settings("autoloop")
@@ -352,7 +352,7 @@ def _diagnose(args: dict[str, Any]) -> dict[str, Any]:
 
 def _session_eval(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.commands.verbs.autoloop import _baseline_spec_source_sha256
     from proofline.commands.verbs.random_state import (
         _isolated_rng_context_for_autoloop,

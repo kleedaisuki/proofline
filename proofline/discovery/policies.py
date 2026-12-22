@@ -268,20 +268,6 @@ class NodeCost:
     kernels: Expression
     elementwise: bool
 
-    def evaluate(self, values: Mapping[str, float]) -> tuple[float, float, int]:
-        frame: list[float] = [values[name] for name in self.inputs]
-        for _, expression in self.bindings:
-            frame.append(expression.evaluate(frame))
-        work: float = self.work.evaluate(frame)
-        traffic: float = self.traffic.evaluate(frame)
-        launches: float = self.kernels.evaluate(frame)
-        kernels: int = int(launches)
-        if not (work >= 0 and traffic >= 0 and launches >= 0 and kernels == launches):
-            raise ValueError(
-                f"{self.algorithm}: expected nonnegative costs and whole kernel count"
-            )
-        return work, traffic, kernels
-
 
 def _cost(name: str, row: Mapping[str, Any]) -> NodeCost:
     extra: set[str] = set(row) - {

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import _parse_single_gpu_spec
+from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.commands.options import CommandParser
 from proofline.commands.verbs.arguments import (
     _parse_cli_float_bounds,
@@ -35,7 +37,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     def _add_spec_args(sp: CommandParser) -> None:
         sp.add_argument("--mode", choices=AUTOOPT_MODES, setting="mode")
-        sp.add_argument("--spec-json", default=None, help="Raw JSON spec dict (overrides individual flags)")
+        sp.add_argument(
+            "--spec-json",
+            default=None,
+            help="Raw JSON spec dict (overrides individual flags)",
+        )
         sp.add_argument("--family", setting="family")
         sp.add_argument("--equation", default=None)
         sp.add_argument("--dims", default=None, help="Comma-separated k=int dims for einsum mode")
@@ -70,12 +76,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         )
 
     pp: CommandParser = sub.add_parser(
-        "plan", help="One-shot algorithmic discovery + candidate portfolio + 4-gate pre-GPU pruning"
+        "plan",
+        help="One-shot algorithmic discovery + candidate portfolio + 4-gate pre-GPU pruning",
     )
     _add_spec_args(pp)
     pp.add_argument("--max-candidates", type=int, setting="max_candidates")
     pp.add_argument(
-        "--harness-out", default=None, help="Optional path to write runnable benchmark harness script"
+        "--harness-out",
+        default=None,
+        help="Optional path to write runnable benchmark harness script",
     )
     pp.add_argument("--json", action="store_true")
 
@@ -87,14 +96,31 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pi.add_argument("--json", action="store_true")
 
     ppr: CommandParser = sub.add_parser(
-        "propose", help="Propose next calibrated Top-K candidate batch from an existing session"
+        "propose",
+        help="Propose next calibrated Top-K candidate batch from an existing session",
     )
     ppr.add_argument("--state", required=True)
     ppr.add_argument("--batch-size", type=int, setting="batch_size")
     ppr.add_argument("--json", action="store_true")
 
+    pnext: CommandParser = sub.add_parser(
+        "next", help="Request a keyed batch within the remaining trial budget"
+    )
+    pnext.add_argument("--state", required=True)
+    pnext.add_argument("--batch-size", type=int, setting="batch_size")
+    pnext.add_argument("--json", action="store_true")
+
+    observe: CommandParser = sub.add_parser(
+        "observe",
+        help="Commit a JSON array of keyed observations, accepting exact retries",
+    )
+    observe.add_argument("--state", required=True)
+    observe.add_argument("--observations", required=True, help="Observation file or - for stdin")
+    observe.add_argument("--json", action="store_true")
+
     prc: CommandParser = sub.add_parser(
-        "record", help="Record measured trial + hardware evidence and spawn mutated next candidate"
+        "record",
+        help="Record measured trial + hardware evidence and spawn mutated next candidate",
     )
     prc.add_argument("--state", required=True)
     prc.add_argument("--candidate-id", required=True)
@@ -108,13 +134,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     prc.add_argument("--json", action="store_true")
 
     ph: CommandParser = sub.add_parser(
-        "harness", help="Export the runnable paired benchmark & FP32 parity harness from a session"
+        "harness",
+        help="Export the runnable paired benchmark & FP32 parity harness from a session",
     )
     ph.add_argument("--state", required=True)
     ph.add_argument("--out", default=None)
 
     pst: CommandParser = sub.add_parser(
-        "status", help="Inspect current session status, calibration, and stopping oracle"
+        "status",
+        help="Inspect current session status, calibration, and stopping oracle",
     )
     pst.add_argument("--state", required=True)
     pst.add_argument("--json", action="store_true")
@@ -130,7 +158,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _cmd_autoopt(argv: list[str]) -> None:
-    """Assisted autonomous operator optimization (`proofline autoopt <plan|init|propose|record|harness|status|export>`)."""
+    """Assisted autonomous operator optimization (`proofline autoopt <plan|init|propose|next|observe|record|harness|status|export>`)."""
     a: argparse.Namespace = _parse_args(argv)
     from proofline.compiler.op_autoopt import (
         OperatorOptSession,
@@ -192,6 +220,13 @@ def _cmd_autoopt(argv: list[str]) -> None:
         rep = sess.status()
     elif a.action == "propose":
         rep = OperatorOptSession.load(a.state).propose_next_batch(batch_size=a.batch_size)
+    elif a.action == "next":
+        rep = OperatorOptSession.load(a.state).request_batch(batch_size=a.batch_size)
+    elif a.action == "observe":
+        payload: str = (
+            sys.stdin.read() if a.observations == "-" else Path(a.observations).read_text(encoding="utf-8")
+        )
+        rep = OperatorOptSession.load(a.state).observe(json.loads(payload))
     elif a.action == "record":
         rep = OperatorOptSession.load(a.state).record_trial(
             a.candidate_id,

@@ -1,292 +1,343 @@
-"""Executable PyTorch FX lowering for the configured rewrite family."""
+"""Capture FX facts once and materialize an ordered native rewrite plan."""
 
 from __future__ import annotations
 
 import copy
 import operator
-from typing import Any, cast
+from dataclasses import dataclass
+from typing import Any
 
 import torch
-import torch.fx as fx
-import torch.nn as nn
+from torch import fx, nn
 from torch.fx.passes.shape_prop import ShapeProp
+from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
 
-from proofline._native import compiler
+from proofline._native import rewrites
+from proofline._native.rewrites import Action, Kind
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
+from proofline.compiler.source_plans import native_policy
+from proofline.semantics import Region, capture_fx
 
 
-def _fold_batch_norm(gm: fx.GraphModule, policy: RewritePolicy) -> int:
-    modules: dict[str, nn.Module] = dict(gm.named_modules())
-    bn_folded: int = 0
+@dataclass(frozen=True, slots=True)
+class RewriteDecision:
+    """One edit using source FX node names, including the original root.
 
-    from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
+    The first member anchors the replacement. Product steps use the same
+    append-only slot convention as plan_matrix_chain. Work and writes describe
+    matrix products only and use the selected contraction formula.
+    """
 
-    for node in list(gm.graph.nodes):
-        if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            bn_mod = modules.get(str(node.target))
-            prev_node = node.args[0]
-            if (
-                isinstance(bn_mod, nn.modules.batchnorm._BatchNorm)
-                and not bn_mod.training
-                and bn_mod.track_running_stats
-                and prev_node.op == "call_module"
-                and len(prev_node.users) == 1
-            ):
-                p_mod = modules.get(str(prev_node.target))
-                if isinstance(p_mod, nn.modules.conv._ConvNd) and not getattr(p_mod, "transposed", False):
-                    fused_c = fuse_conv_bn_eval(p_mod, bn_mod)
-                    f_name = f"_proofline_folded_conv_bn_{bn_folded}"
-                    bn_folded += 1
-                    gm.add_submodule(f_name, fused_c)
-                    with gm.graph.inserting_before(node):
-                        f_call = gm.graph.call_module(f_name, prev_node.args, prev_node.kwargs)
-                    node.replace_all_uses_with(f_call)
-                elif isinstance(p_mod, nn.Linear) and p_mod.out_features == bn_mod.num_features:
-                    fused_l = fuse_linear_bn_eval(p_mod, bn_mod)
-                    f_name = f"_proofline_folded_linear_bn_{bn_folded}"
-                    bn_folded += 1
-                    gm.add_submodule(f_name, fused_l)
-                    with gm.graph.inserting_before(node):
-                        f_call = gm.graph.call_module(f_name, prev_node.args, prev_node.kwargs)
-                    node.replace_all_uses_with(f_call)
-
-    return bn_folded
+    action: str
+    members: tuple[str, ...]
+    operands: tuple[str, ...]
+    steps: tuple[tuple[int, int], ...]
+    original_work: float
+    replacement_work: float
+    original_elements: float
+    replacement_elements: float
+    materialized_outputs: tuple[str, ...]
 
 
-def _eliminate_identities(gm: fx.GraphModule, policy: RewritePolicy) -> int:
-    modules: dict[str, nn.Module] = dict(gm.named_modules())
-    zero_nodes: set[fx.Node] = set()
-    one_nodes: set[fx.Node] = set()
-    zero_elim: int = 0
-
-    def _same_meta(n_out: fx.Node, n_rep: fx.Node) -> bool:
-        tm_o = n_out.meta.get("tensor_meta")
-        tm_r = n_rep.meta.get("tensor_meta")
-        if tm_o is None or tm_r is None:
-            return False
-        return tuple(tm_o.shape) == tuple(tm_r.shape) and tm_o.dtype == tm_r.dtype
-
-    # Zero / One algebraic identities (preserving broadcast shapes, dtype promotion, and alpha!=1)
-    for node in list(gm.graph.nodes):
-        if node.op == "call_function":
-            if node.target in (torch.zeros, torch.zeros_like):
-                zero_nodes.add(node)
-            elif node.target in (torch.ones, torch.ones_like):
-                one_nodes.add(node)
-            elif node.target in (operator.add, torch.add) and len(node.args) >= 2:
-                a, b = node.args[0], node.args[1]
-                alpha = node.kwargs.get("alpha", 1)
-                alpha_is_one = isinstance(alpha, (int, float)) and float(alpha) == 1.0
-                if a in zero_nodes and alpha_is_one and isinstance(b, fx.Node) and _same_meta(node, b):
-                    node.replace_all_uses_with(b)
-                    zero_elim += 1
-                elif b in zero_nodes and isinstance(a, fx.Node) and _same_meta(node, a):
-                    node.replace_all_uses_with(a)
-                    zero_elim += 1
-                elif (
-                    isinstance(b, (int, float))
-                    and float(b) == 0.0
-                    and isinstance(a, fx.Node)
-                    and _same_meta(node, a)
-                ):
-                    node.replace_all_uses_with(a)
-                    zero_elim += 1
-            elif node.target in (operator.sub, torch.sub) and len(node.args) >= 2:
-                a, b = node.args[0], node.args[1]
-                alpha = node.kwargs.get("alpha", 1)
-                alpha_is_one = isinstance(alpha, (int, float)) and float(alpha) == 1.0
-                if a is b and alpha_is_one and isinstance(a, fx.Node):
-                    with gm.graph.inserting_before(node):
-                        z = gm.graph.call_function(torch.zeros_like, (a,))
-                    z.meta["tensor_meta"] = node.meta.get("tensor_meta")
-                    zero_nodes.add(z)
-                    node.replace_all_uses_with(z)
-                    zero_elim += 1
-                elif b in zero_nodes and isinstance(a, fx.Node) and _same_meta(node, a):
-                    node.replace_all_uses_with(a)
-                    zero_elim += 1
-            elif node.target in (operator.mul, torch.mul) and len(node.args) >= 2:
-                a, b = node.args[0], node.args[1]
-                if a in zero_nodes and isinstance(a, fx.Node) and _same_meta(node, a):
-                    node.replace_all_uses_with(a)
-                    zero_elim += 1
-                elif b in zero_nodes and isinstance(b, fx.Node) and _same_meta(node, b):
-                    node.replace_all_uses_with(b)
-                    zero_elim += 1
-                elif (a in zero_nodes or b in zero_nodes) and node.meta.get("tensor_meta") is not None:
-                    tm_m = node.meta["tensor_meta"]
-                    ref_in = a if isinstance(a, fx.Node) else b
-                    if isinstance(ref_in, fx.Node):
-                        with gm.graph.inserting_before(node):
-                            zm = gm.graph.call_method(
-                                "new_zeros", (ref_in, tuple(tm_m.shape)), {"dtype": tm_m.dtype}
-                            )
-                        zm.meta["tensor_meta"] = tm_m
-                        zero_nodes.add(zm)
-                        node.replace_all_uses_with(zm)
-                        zero_elim += 1
-                elif a in one_nodes and isinstance(b, fx.Node) and _same_meta(node, b):
-                    node.replace_all_uses_with(b)
-                    zero_elim += 1
-                elif b in one_nodes and isinstance(a, fx.Node) and _same_meta(node, a):
-                    node.replace_all_uses_with(a)
-                    zero_elim += 1
-                elif (
-                    isinstance(b, (int, float))
-                    and float(b) == 1.0
-                    and isinstance(a, fx.Node)
-                    and _same_meta(node, a)
-                ):
-                    node.replace_all_uses_with(a)
-                    zero_elim += 1
-        elif node.op == "call_module":
-            mod = modules.get(str(node.target))
-            if isinstance(mod, nn.Linear) and mod.bias is None and node.args and node.args[0] in zero_nodes:
-                tm = node.meta.get("tensor_meta")
-                if tm is not None:
-                    with gm.graph.inserting_before(node):
-                        z2 = gm.graph.call_method(
-                            "new_zeros", (node.args[0], tuple(tm.shape)), {"dtype": tm.dtype}
-                        )
-                    z2.meta["tensor_meta"] = tm
-                    zero_nodes.add(z2)
-                    node.replace_all_uses_with(z2)
-                    zero_elim += 1
-
-    return zero_elim
+_FUNCTIONS: dict[Any, Kind] = {
+    torch.zeros: Kind.ZEROS,
+    torch.zeros_like: Kind.ZEROS,
+    torch.ones: Kind.ONES,
+    torch.ones_like: Kind.ONES,
+    operator.add: Kind.ADD,
+    torch.add: Kind.ADD,
+    operator.sub: Kind.SUBTRACT,
+    torch.sub: Kind.SUBTRACT,
+    operator.mul: Kind.MULTIPLY,
+    torch.mul: Kind.MULTIPLY,
+    operator.truediv: Kind.DIVIDE,
+    torch.div: Kind.DIVIDE,
+    operator.matmul: Kind.PRODUCT,
+    torch.matmul: Kind.PRODUCT,
+    torch.mm: Kind.PRODUCT,
+}
+_METHODS: dict[str, Kind] = {"mm": Kind.PRODUCT, "matmul": Kind.PRODUCT}
 
 
-def _eliminate_common_subexpressions(gm: fx.GraphModule, policy: RewritePolicy) -> int:
-    modules: dict[str, nn.Module] = dict(gm.named_modules())
-    cse_elim: int = 0
-    cse_env: dict[Any, fx.Node] = {}
-    for node in list(gm.graph.nodes):
-        if node.op in ("call_function", "call_method"):
-            tname = str(getattr(node.target, "__name__", node.target))
-            if tname in policy.impure or tname.endswith("_") or "rand" in tname or "dropout" in tname:
-                continue
-            key = (
-                node.op,
-                node.target,
-                tuple(a if not isinstance(a, list) else tuple(a) for a in node.args),
-                tuple(sorted(node.kwargs.items())),
+def _skeleton(value: Any) -> Any:
+    """The Region already carries input occurrences; intern only the call's literal structure."""
+    if isinstance(value, fx.Node):
+        return fx.Node
+    if isinstance(value, (tuple, list)):
+        return type(value), tuple(_skeleton(v) for v in value)
+    if isinstance(value, dict):
+        return type(value), tuple((k, _skeleton(v)) for k, v in value.items())
+    if isinstance(value, slice):
+        return slice, _skeleton((value.start, value.stop, value.step))
+    if isinstance(value, float):
+        return float, value.hex()
+    return type(value), value
+
+
+def _facts(
+    node: fx.Node,
+    gm: fx.GraphModule,
+    policy: RewritePolicy,
+    signatures: dict[Any, int],
+    placements: dict[tuple[torch.device, torch.dtype, bool], int],
+) -> rewrites.Traits:
+    if node.op not in ("call_module", "call_function", "call_method"):
+        return rewrites.Traits(Kind.OTHER)
+    name: str = str(getattr(node.target, "__name__", node.target))
+    if node.op == "call_method" and name in {"stride", "is_contiguous", "storage_offset"}:
+        return rewrites.Traits(Kind.OBSERVE_LAYOUT)
+    signature: int = 0
+    if name not in policy.impure:
+        key: Any = (node.op, node.target, _skeleton(node.args), _skeleton(node.kwargs))
+        try:
+            signature = signatures.setdefault(key, len(signatures) + 1)
+        except TypeError:
+            # Unknown literal semantics: preserve the operation as an independent call.
+            pass
+    if node.op == "call_module" and len(node.args) == 1 and not node.kwargs:
+        mod: nn.Module = gm.get_submodule(str(node.target))
+        if isinstance(mod, nn.Linear):
+            trainable: bool = mod.weight.requires_grad or (
+                mod.bias is not None and mod.bias.requires_grad
             )
-            existing = cse_env.get(key)
-            if existing is not None:
-                node.replace_all_uses_with(existing)
-                cse_elim += 1
-            else:
-                cse_env[key] = node
-        elif node.op == "call_module":
-            mod = modules.get(str(node.target))
-            if isinstance(mod, (nn.Linear, nn.Conv2d, nn.LayerNorm, nn.ReLU, nn.GELU, nn.SiLU)):
-                key = ("call_module", node.target, node.args, tuple(sorted(node.kwargs.items())))
-                existing = cse_env.get(key)
-                if existing is not None:
-                    node.replace_all_uses_with(existing)
-                    cse_elim += 1
-                else:
-                    cse_env[key] = node
-
-    return cse_elim
-
-
-def _reassociate_products(gm: fx.GraphModule, policy: RewritePolicy) -> int:
-    """Lower single-user product forests to the native plan's straight-line code."""
-    nodes: list[fx.Node] = []
-    indices: dict[fx.Node, int] = {}
-    products: list[compiler.Product] = []
-    for node in gm.graph.nodes:
-        if node.kwargs or len(node.args) != 2:
-            continue
-        if not (
-            (node.op == "call_function" and node.target in (operator.matmul, torch.matmul, torch.mm))
-            or (node.op == "call_method" and node.target in ("mm", "matmul"))
-        ):
-            continue
-        lhs, rhs = node.args
-        if not isinstance(lhs, fx.Node) or not isinstance(rhs, fx.Node):
-            continue
-        left_meta: Any = lhs.meta.get("tensor_meta")
-        right_meta: Any = rhs.meta.get("tensor_meta")
-        if left_meta is None or right_meta is None or len(left_meta.shape) != 2 or len(right_meta.shape) != 2:
-            continue
-
-        left: int | None = indices.get(lhs) if lhs is not rhs and len(lhs.users) == 1 else None
-        right: int | None = indices.get(rhs) if lhs is not rhs and len(rhs.users) == 1 else None
-        indices[node] = len(nodes)
-        nodes.append(node)
-        products.append(compiler.Product(*left_meta.shape, right_meta.shape[-1], 1, left, right))
-
-    count: int = 0
-    for tree in compiler.plan_products(products, policy.write_cost, policy.contraction):
-        plan: compiler.ChainPlan = tree.plan
-        old_cost: float = tree.original_work + policy.write_cost * tree.original_written_elements
-        if plan.work + policy.write_cost * plan.written_elements >= old_cost:
-            continue
-        root: fx.Node = nodes[tree.root]
-        # Both operands passed the Node check above. Read the live edges because
-        # earlier trees may have replaced a shared operand with a new Node.
-        slots: list[fx.Node] = cast("list[fx.Node]", [nodes[i].args[side] for i, side in tree.leaves])
-        with gm.graph.inserting_before(root):
-            for i, j in plan.steps:
-                slots.append(gm.graph.call_function(torch.matmul, (slots[i], slots[j])))
-        root.replace_all_uses_with(slots[-1])
-        count += 1
-    return count
-
-
-def _fuse_sibling_projections(gm: fx.GraphModule, policy: RewritePolicy) -> int:
-    modules: dict[str, nn.Module] = dict(gm.named_modules())
-    fused_linears: int = 0
-    by_in_node: dict[fx.Node, list[tuple[fx.Node, nn.Linear]]] = {}
-    for node in list(gm.graph.nodes):
+            placement: int = placements.setdefault(
+                (mod.weight.device, mod.weight.dtype, trainable), len(placements)
+            )
+            return rewrites.Traits(
+                Kind.LINEAR,
+                signature,
+                placement,
+                mod.in_features,
+                mod.out_features,
+                mod.bias is not None,
+            )
+        if isinstance(mod, nn.modules.conv._ConvNd) and not mod.transposed:
+            return rewrites.Traits(Kind.CONVOLUTION, signature, out_features=mod.out_channels)
         if (
-            node.op == "call_module"
-            and len(node.args) == 1
-            and not node.kwargs
-            and isinstance(node.args[0], fx.Node)
+            isinstance(mod, nn.modules.batchnorm._BatchNorm)
+            and not mod.training
+            and mod.track_running_stats
         ):
-            mod = modules.get(str(node.target))
-            if isinstance(mod, nn.Linear):
-                by_in_node.setdefault(node.args[0], []).append((node, mod))
+            return rewrites.Traits(Kind.BATCH_NORM, signature, in_features=mod.num_features)
+    kind: Kind = (
+        _METHODS.get(name, Kind.OTHER)
+        if node.op == "call_method"
+        else _FUNCTIONS.get(node.target, Kind.OTHER)
+    )
+    if kind in (Kind.ZEROS, Kind.ONES):
+        return rewrites.Traits(kind, signature)
+    if len(node.args) != 2 or node.kwargs.keys() - {"alpha"}:
+        return rewrites.Traits(Kind.OTHER, signature)
+    alpha: Any = node.kwargs.get("alpha", 1.0)
+    if not isinstance(alpha, (float, int)):
+        return rewrites.Traits(Kind.OTHER, signature)
+    left, right = node.args
+    scalar: Any = right if isinstance(left, fx.Node) else left
+    if isinstance(scalar, (float, int)):
+        return rewrites.Traits(
+            kind,
+            signature,
+            scalar=float(scalar),
+            scalar_first=not isinstance(left, fx.Node),
+            alpha=float(alpha),
+        )
+    if isinstance(left, fx.Node) and isinstance(right, fx.Node):
+        return rewrites.Traits(kind, signature, alpha=float(alpha))
+    return rewrites.Traits(Kind.OTHER, signature)
 
-    for x_node, items in by_in_node.items():
-        if len(items) < policy.projection_min_count:
-            continue
-        in_f = items[0][1].in_features
-        dt = items[0][1].weight.dtype
-        dev = items[0][1].weight.device
-        if any(m.in_features != in_f or m.weight.dtype != dt for _, m in items):
-            continue
-        any_bias = any(m.bias is not None for _, m in items)
-        sizes = [m.out_features for _, m in items]
-        fused_mod = nn.Linear(in_f, sum(sizes), bias=any_bias, device=dev, dtype=dt)
-        with torch.no_grad():
-            fused_mod.weight.copy_(torch.cat([m.weight.detach() for _, m in items], dim=0))
-            if any_bias:
-                biases = [
-                    m.bias.detach()
-                    if m.bias is not None
-                    else torch.zeros(m.out_features, device=dev, dtype=dt)
-                    for _, m in items
+
+def _plan(gm: fx.GraphModule, policy: RewritePolicy, semantics: str) -> rewrites.Plan:
+    region: Region = capture_fx(gm)
+    signatures: dict[Any, int] = {}
+    placements: dict[tuple[torch.device, torch.dtype, bool], int] = {}
+    traits: list[rewrites.Traits] = [
+        _facts(node, gm, policy, signatures, placements) for node in gm.graph.nodes
+    ]
+    return rewrites.plan(region, traits, native_policy(policy, semantics))
+
+
+def plan_fx_rewrites(
+    gm: fx.GraphModule, *, semantics: str = "exact", rewrite_policy: str | None = None
+) -> tuple[RewriteDecision, ...]:
+    """Inspect one captured FX graph without running or mutating it.
+
+    Shape-dependent transforms use existing tensor metadata. The default
+    exact contract allows only pure, storage-transparent reuse. Algebraic
+    mode permits finite-value identities and changes in rounding order.
+    """
+    plan: rewrites.Plan = _plan(gm, resolve_rewrite_policy(rewrite_policy), semantics)
+    names: list[str] = [node.name for node in gm.graph.nodes]
+    return tuple(
+        RewriteDecision(
+            edit.action.name.lower(),
+            tuple(names[i] for i in edit.members),
+            tuple(names[i] for i in edit.operands),
+            tuple(edit.steps),
+            edit.original_work,
+            edit.replacement_work,
+            edit.original_elements,
+            edit.replacement_elements,
+            tuple(names[i] for i in edit.materialized_outputs),
+        )
+        for edit in plan.edits
+    )
+
+
+def _module_call(gm: fx.GraphModule, name: str, mod: nn.Module, source: fx.Node) -> fx.Node:
+    # Preserve user modules that already occupy a generated helper name.
+    while hasattr(gm, name):
+        name += "_"
+    gm.add_submodule(name, mod)
+    with gm.graph.inserting_before(source):
+        return gm.graph.call_module(name, source.args, source.kwargs)
+
+
+def _pack(gm: fx.GraphModule, calls: list[fx.Node], number: int) -> list[fx.Node]:
+    layers: list[nn.Linear] = []
+    for call in calls:
+        layer: nn.Module = gm.get_submodule(str(call.target))
+        assert isinstance(layer, nn.Linear)
+        layers.append(layer)
+    first: nn.Linear = layers[0]
+    sizes: list[int] = [layer.out_features for layer in layers]
+    bias: bool = any(layer.bias is not None for layer in layers)
+    # This API returns a detached evaluation snapshot, whereas source export
+    # retains original state and builds a differentiable pack at execution.
+    fused: nn.Linear = nn.Linear(
+        first.in_features, sum(sizes), bias=bias, device="meta", dtype=first.weight.dtype
+    )
+    fused.weight = nn.Parameter(
+        torch.cat([layer.weight.detach() for layer in layers]),
+        requires_grad=any(layer.weight.requires_grad for layer in layers),
+    )
+    if bias:
+        fused.bias = nn.Parameter(
+            torch.cat(
+                [
+                    layer.bias.detach()
+                    if layer.bias is not None
+                    else layer.weight.new_zeros(layer.out_features)
+                    for layer in layers
                 ]
-                fused_mod.bias.copy_(torch.cat(biases, dim=0))
+            ),
+            requires_grad=any(
+                layer.bias is not None and layer.bias.requires_grad for layer in layers
+            ),
+        )
+    call: fx.Node = _module_call(gm, f"_proofline_fused_linear_{number}", fused.eval(), calls[0])
+    with gm.graph.inserting_before(calls[0]):
+        split: fx.Node = gm.graph.call_function(torch.split, (call, sizes), {"dim": -1})
+        return [gm.graph.call_function(operator.getitem, (split, i)) for i in range(len(sizes))]
 
-        mod_attr = f"_proofline_fused_linear_{fused_linears}"
-        gm.add_submodule(mod_attr, fused_mod)
 
-        # Insert right after the latest input/preceding dependency before the first sibling consumer
-        first_sib = items[0][0]
-        with gm.graph.inserting_before(first_sib):
-            fused_call = gm.graph.call_module(mod_attr, (x_node,))
-            splits = gm.graph.call_function(torch.split, (fused_call, sizes), {"dim": -1})
-            for idx, (sib_node, _) in enumerate(items):
-                part = gm.graph.call_function(operator.getitem, (splits, idx))
-                sib_node.replace_all_uses_with(part)
-        fused_linears += 1
+def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
+    values: list[fx.Node] = list(gm.graph.nodes)
+    effects: set[fx.Node] = {values[i] for i in plan.effects}
+    counter: dict[Action, str] = {
+        Action.FOLD: "eval_bn_folded",
+        Action.SUBSTITUTE: "zero_identity_eliminated",
+        Action.ZERO: "zero_identity_eliminated",
+        Action.REUSE: "cse_eliminated",
+        Action.REASSOCIATE: "reassociated_matmul_chains",
+        Action.PACK: "fused_shared_input_linear_groups",
+    }
+    stats: dict[str, int] = dict.fromkeys(counter.values(), 0)
+    for edit in plan.edits:
+        key: str = counter[edit.action]
+        number: int = stats[key]
+        stats[key] += 1
+        members: list[int] = edit.members
+        root: fx.Node = values[members[0]]
+        operands: list[fx.Node] = [values[idx] for idx in edit.operands]
+        replacement: fx.Node
+        if edit.action == Action.FOLD:
+            producer: fx.Node = values[members[1]]
+            norm: nn.Module = gm.get_submodule(str(root.target))
+            affine: nn.Module = gm.get_submodule(str(producer.target))
+            assert isinstance(norm, nn.modules.batchnorm._BatchNorm)
+            if isinstance(affine, nn.Linear):
+                folded: nn.Module = fuse_linear_bn_eval(affine, norm)
+                prefix: str = "linear"
+            else:
+                assert isinstance(affine, nn.modules.conv._ConvNd)
+                folded = fuse_conv_bn_eval(affine, norm)
+                prefix = "conv"
+            replacement = _module_call(
+                gm, f"_proofline_folded_{prefix}_bn_{number}", folded, producer
+            )
+        elif edit.action == Action.PACK:
+            outputs: list[fx.Node] = _pack(gm, [values[i] for i in members], number)
+            copies: set[int] = set(edit.materialized_outputs)
+            for index, output in zip(members, outputs, strict=True):
+                if index in copies:
+                    with gm.graph.inserting_before(root):
+                        output = gm.graph.call_method(
+                            "clone", (output,), {"memory_format": torch.contiguous_format}
+                        )
+                values[index].replace_all_uses_with(output)
+                values[index] = output
+            continue
+        elif edit.action == Action.ZERO:
+            meta: Any = root.meta["tensor_meta"]
+            with gm.graph.inserting_before(root):
+                if len(root.args) == 2 and root.args[0] is root.args[1]:
+                    replacement = gm.graph.call_function(
+                        torch.zeros_like, (operands[0],), {"dtype": meta.dtype}
+                    )
+                else:
+                    replacement = gm.graph.call_method(
+                        "new_zeros", (operands[0], tuple(meta.shape)), {"dtype": meta.dtype}
+                    )
+        elif edit.action == Action.REASSOCIATE:
+            with gm.graph.inserting_before(root):
+                for left, right in edit.steps:
+                    operands.append(
+                        gm.graph.call_function(torch.matmul, (operands[left], operands[right]))
+                    )
+            replacement = operands[-1]
+        else:
+            replacement = operands[0]
+        root.replace_all_uses_with(replacement)
+        values[members[0]] = replacement
 
-    return fused_linears
+    # FX's default DCE lacks a general effect model. Region barriers preserve
+    # in-place methods and side effects even with zero explicit data users.
+    for node in reversed(list(gm.graph.nodes)):
+        if not node.users and node.op not in ("output", "placeholder") and node not in effects:
+            gm.graph.erase_node(node)
+    gm.graph.lint()
+    gm.recompile()
+    return stats
+
+
+def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
+    snapshot: nn.Module = copy.deepcopy(model).eval()
+    if next(snapshot.buffers(), None) is None:
+        return fx.symbolic_trace(snapshot)
+    # FX normally reads buffers as constants. Keep buffer operations in
+    # the graph: rand_like(buffer) and buffer writes belong to each call.
+    tracer: fx.Tracer = fx.Tracer()
+    tracer.proxy_buffer_attributes = True
+    try:
+        graph: fx.Graph = tracer.trace(snapshot)
+    except fx.proxy.TraceError:
+        # A Python branch on a constant buffer shape can still be handled
+        # by the legacy tracer. Restart with an untouched evaluation copy.
+        return fx.symbolic_trace(copy.deepcopy(model).eval())
+    return fx.GraphModule(snapshot, graph)
+
+
+def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> None:
+    # A shape probe must not count as a real model invocation. Keep the
+    # original graph's buffers pristine and share read-only parameters.
+    if next(gm.buffers(), None) is None:
+        ShapeProp(gm).propagate(*inputs)
+        return
+    probe: fx.GraphModule = copy.deepcopy(gm, {id(p): p for p in gm.parameters()})
+    ShapeProp(probe).propagate(*inputs)
+    for node, observed in zip(gm.graph.nodes, probe.graph.nodes, strict=True):
+        if "tensor_meta" in observed.meta:
+            node.meta["tensor_meta"] = observed.meta["tensor_meta"]
 
 
 def optimize_fx_module(
@@ -294,41 +345,32 @@ def optimize_fx_module(
     example_input: Any,
     *,
     rewrite_policy: str | None = None,
+    semantics: str = "algebraic",
 ) -> tuple[fx.GraphModule, dict[str, int]]:
-    """Return an executable, detached evaluation graph and per-pass rewrite counts.
+    """Return a detached evaluation snapshot and per-pass rewrite counts.
 
-    Operations with algebraic identities assume ordinary finite tensor values.
-    For input-dependent values, choose an explicit policy that excludes identities.
+    Algebraic identities assume ordinary finite tensors. Shape-dependent
+    choices specialize to the supplied example, as in the original FX API.
+    Use semantics="exact" for pure expression reuse alone.
     """
     policy: RewritePolicy = resolve_rewrite_policy(rewrite_policy)
-    gm: fx.GraphModule = fx.symbolic_trace(copy.deepcopy(model).eval())
-    inputs: torch.Tensor = (
-        example_input.detach().clone()
-        if torch.is_tensor(example_input)
-        else torch.zeros(*example_input, dtype=torch.float32)
+    supplied: tuple[Any, ...] = (
+        tuple(example_input) if isinstance(example_input, (tuple, list)) else (example_input,)
     )
-    stats: dict[str, int] = {}
-    # Recompute metadata only when a previous pass introduced new operations.
-    # This avoids running a model twice solely to reassociate its products.
-    fresh: bool = False
-    for name, result_key, execute in (
-        ("eval_batch_norm", "eval_bn_folded", _fold_batch_norm),
-        ("identities", "zero_identity_eliminated", _eliminate_identities),
-        ("cse", "cse_eliminated", _eliminate_common_subexpressions),
-        ("matrix_chain", "reassociated_matmul_chains", _reassociate_products),
-        ("shared_input", "fused_shared_input_linear_groups", _fuse_sibling_projections),
-    ):
-        stats[result_key] = 0
-        if name not in policy.enabled:
-            continue
-        if name in {"identities", "matrix_chain"} and not fresh:
-            ShapeProp(gm).propagate(inputs)
-            fresh = True
-        stats[result_key] = execute(gm, policy)
-        if stats[result_key]:
-            gm.graph.eliminate_dead_code()
-            fresh = False
-    gm.graph.eliminate_dead_code()
-    gm.graph.lint()
-    gm.recompile()
-    return gm, stats
+    devices: set[int] = {
+        tensor.get_device()
+        for tensor in (*supplied, *model.parameters(), *model.buffers())
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda
+    }
+    with torch.random.fork_rng(devices=sorted(devices)):
+        gm: fx.GraphModule = _trace_snapshot(model)
+        if semantics != "exact" and policy.enabled.intersection(
+            {"identities", "matrix_chain", "eval_batch_norm"}
+        ):
+            inputs: tuple[torch.Tensor, ...]
+            if supplied and all(torch.is_tensor(x) for x in supplied):
+                inputs = tuple(x.detach().clone() for x in supplied)
+            else:
+                inputs = (torch.zeros(*example_input, dtype=torch.float32),)
+            _propagate_shapes(gm, inputs)
+    return gm, _materialize(gm, _plan(gm, policy, semantics))

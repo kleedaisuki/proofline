@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cache
+from typing import Any
 
 from proofline._native.precision import Prediction
+from proofline._native.precision_noise import NoisePolicy, RecipeNoise, estimate_noise
 from proofline.config import settings
 from proofline.discovery.alg_discover import check_algebraic_stability
 from proofline.discovery.precision_policy import (
@@ -34,67 +38,42 @@ def _sqnr_db_from_rel_err(rel_err: float | None) -> float | None:
     return round(max(-60.0, -20.0 * math.log10(rel_err)), 2)
 
 
-def _operand_quant_rms(
-    fmt: str,
-    *,
-    block_size: int,
-    scale_dtype: str | None,
-    outlier_ratio: float,
-    hadamard_rotation: bool,
-    reduction_dim: int,
-) -> float:
-    noise: Noise = noise_policy()
-    base: float = noise.operand_rms[fmt]
-    if fmt not in probe_formats().quantized_operands:
-        return base
+@dataclass(frozen=True, slots=True)
+class RecipeError:
+    rms: float | None
+    worst_case: float | None
+    sqnr_db: float | None
+    cliff_reasons: tuple[str, ...]
 
-    # Outlier / crest-factor amplification relative to standard Gaussian (crest ~ 3.5)
-    eff_outlier = noise.crest if hadamard_rotation else max(noise.crest, float(outlier_ratio))
-    excess = max(0.0, eff_outlier / noise.crest - 1.0)
-    if block_size <= 0:
-        # Per-tensor quantization suffers directly from outlier dynamic range stretching
-        outlier_mult = 1.0 + noise.tensor_penalty * excess
-    else:
-        # Micro-scaling localizes outlier impact to the fraction of elements sharing the block
-        frac = min(1.0, math.sqrt(float(block_size) / max(float(reduction_dim), float(block_size))))
-        outlier_mult = 1.0 + noise.block_penalty * excess * frac
-
-    # Scale granularity / format adjustment (E8M0 power-of-2 wastes up to ~1.25x dynamic range vs E4M3/FP16/FP32)
-    policy: Calibration = calibration()
-    scale_mult = 1.0
-    if scale_dtype == "e8m0":
-        scale_mult = noise.e8m0_multiplier
-    elif scale_dtype == "e4m3" and block_size <= policy.e4m3_block:
-        scale_mult = noise.e4m3_multiplier
-    elif block_size > 0 and block_size <= policy.small_block:
-        scale_mult = noise.small_block_multiplier
-
-    return base * outlier_mult * scale_mult
+    @property
+    def overflow_risk(self) -> bool:
+        return bool(self.cliff_reasons)
 
 
-def _evaluate_recipe_error_analytical(
+@dataclass(frozen=True, slots=True)
+class _Bound:
+    cliff_reasons: tuple[str, ...]
+    amplification: float
+    rounding_error: float | None
+
+
+def _recipe_bound(
     recipe: AccuracyRecipe,
     cost: Cost,
     *,
     reduction_len: int,
     input_bound: float,
-    outlier_ratio: float | None = None,
-    condition_number: float | None = None,
-    sparsity_calibrated: bool = False,
-    head_dim: int | None = None,
-) -> dict[str, Any]:
-    """Compute dual-tier analytical error: sound `_fp_bounds` cliff/worst-case + statistical RMS/SQNR."""
-    noise: Noise = noise_policy()
-    policy: Calibration = calibration()
-    formats: ProbeFormats = probe_formats()
-    if outlier_ratio is None:
-        outlier_ratio = float(settings("pareto")["outlier_ratio"])
-    if condition_number is None:
-        condition_number = float(settings("pareto")["condition_number"])
+    outlier_ratio: float,
+    condition_number: float,
+    head_dim: int | None,
+    policy: Calibration,
+    formats: ProbeFormats,
+    infer: Callable[..., dict[str, Any]],
+) -> _Bound:
+    """Resolve overflow and rounding evidence from the configured reference model."""
     fam: str = cost.family
     k_len = max(1, int(reduction_len))
     b_in = float(input_bound)
-    overflow_risk = False
     cliff_reasons: list[str] = []
     worst_case_rel_err: float | None = None
 
@@ -116,7 +95,6 @@ def _evaluate_recipe_error_analytical(
             if dt_name in _FP_FORMAT_PARAMS:
                 max_v = float(_FP_FORMAT_PARAMS[dt_name]["max_val"])
                 if b_in > max_v:
-                    overflow_risk = True
                     cliff_reasons.append(
                         f"{dt_name.upper()}_{role.upper()}_OVERFLOW(|x|={b_in:g}>{max_v:g})"
                     )
@@ -124,7 +102,6 @@ def _evaluate_recipe_error_analytical(
         # Block-scaled formats normalize each block into the local grid; only extreme FP32/E4M3 scale exponents overflow
         max_scale: float = float(_FP_FORMAT_PARAMS["fp16"]["max_val"])
         if recipe.scale_dtype == "fp16" and b_in > max_scale:
-            overflow_risk = True
             cliff_reasons.append(f"FP16_SCALE_OVERFLOW(|x|={b_in:g}>{max_scale:g})")
         elif (
             recipe.scale_dtype == "e4m3"
@@ -132,7 +109,6 @@ def _evaluate_recipe_error_analytical(
         ):
             # NVFP4 uses a 2-level scale (FP32 tensor scale * FP8 E4M3 block scale), safe unless tensor scale overflows
             if b_in > policy.global_scale_limit:
-                overflow_risk = True
                 cliff_reasons.append("NVFP4_GLOBAL_SCALE_OVERFLOW")
 
     # FP16 accumulator overflow check (dot product / reduction sum can exceed 65504 even when inputs are O(1)!)
@@ -153,7 +129,6 @@ def _evaluate_recipe_error_analytical(
         if typical_sum > max_fp16 * policy.accumulator_headroom or (
             b_in >= policy.accumulator_worst_case_from and worst_sum > max_fp16
         ):
-            overflow_risk = True
             cliff_reasons.append(
                 f"FP16_ACCUM_OVERFLOW_RISK(est_sum={typical_sum:.1f}, worst={worst_sum:.1f}>{max_fp16:g})"
             )
@@ -201,9 +176,9 @@ def _evaluate_recipe_error_analytical(
         )
     else:
         eff_b = b_in
-    if not overflow_risk:
+    if not cliff_reasons:
         try:
-            fp_res = infer_fp_error_bound(
+            fp_res = infer(
                 fp_kind,
                 dtype=out_fp_dt,
                 accum_dtype=recipe.accum_dtype,
@@ -222,7 +197,6 @@ def _evaluate_recipe_error_analytical(
                     and "overflow" in issue_str.lower()
                 )
                 if recipe.accum_dtype == "fp16" or is_narrow_out_overflow:
-                    overflow_risk = True
                     cliff_reasons.append(issue_str)
             else:
                 rtol_v = fp_res.get("rtol")
@@ -246,88 +220,93 @@ def _evaluate_recipe_error_analytical(
         )
         alg_amp = float(st_alg["amplification_factor"])
         if st_alg["overflow_risk"] or float(st_alg["estimated_rel_error"]) >= policy.unstable_error:
-            overflow_risk = True
             cliff_reasons.append(f"{recipe.approx_alg.upper()}_OVERFLOW_OR_BLOWUP(amp={alg_amp:.0f}x)")
 
-    # 3. Statistical RMS relative error model (`DERIVED_STATISTICAL`)
-    sig_w = _operand_quant_rms(
-        recipe.weight_dtype,
-        block_size=recipe.block_size,
-        scale_dtype=recipe.scale_dtype,
-        outlier_ratio=noise.crest,  # weights are typically smoother than activations
-        hadamard_rotation=recipe.hadamard_rotation,
-        reduction_dim=k_len,
-    )
-    sig_a = _operand_quant_rms(
-        recipe.act_dtype,
-        block_size=recipe.block_size,
-        scale_dtype=recipe.scale_dtype,
-        outlier_ratio=outlier_ratio,
-        hadamard_rotation=recipe.hadamard_rotation,
-        reduction_dim=k_len,
-    )
-    u_acc: float = float(_FP_FORMAT_PARAMS[recipe.accum_dtype]["u"])
-    sig_acc: float = math.sqrt(max(1.0, k_len / tile) / 6.0) * u_acc
-    sfu_u: float = float(_FP_FORMAT_PARAMS["fp32"]["u"]) if recipe.fast_math_sfu else 0.0
-    variance: float = cost.variance.evaluate(
-        (sig_w, sig_a, sig_acc, sfu_u, recipe.approx_alg == "kv_quant")
-    )
-    if not math.isfinite(variance) or variance < 0:
-        raise ValueError(f"{fam}/{recipe.recipe_id}: invalid error variance {variance}")
-    rms_err: float = math.sqrt(variance)
+    return _Bound(tuple(cliff_reasons), alg_amp, worst_case_rel_err)
 
-    # Apply algebraic transform amplification (e.g. Winograd Vandermonde conditioning)
-    if alg_amp > 1.0:
-        rms_err *= alg_amp
-        if worst_case_rel_err is not None:
-            worst_case_rel_err *= alg_amp
 
-    # Apply 2:4 structured sparsity truncation error
-    if recipe.sparse_24:
-        # Exact zero-shot 2-of-4 Gaussian pruning drops ~14.5% weight energy -> RMS rel err ~0.38;
-        # after sparse fine-tuning / Wanda+LoRA calibration, residual error drops to ~0.07-0.10.
-        sig_sp = noise.calibrated_sparse_rms if sparsity_calibrated else noise.sparse_rms
-        rms_err = math.sqrt(rms_err * rms_err + sig_sp * sig_sp)
-        if worst_case_rel_err is not None:
-            worst_case_rel_err = max(worst_case_rel_err, sig_sp)
-
-    # Apply low-rank SVD truncation error (assuming moderate power-law singular value spectrum sigma_i ~ i^-1.0)
-    if recipe.approx_alg == "low_rank_svd" and recipe.rank_ratio is not None:
-        r_frac = max(policy.rank_min, min(policy.rank_max, float(recipe.rank_ratio)))
-        tail_rms = (
-            math.sqrt(max(0.0, (1.0 - r_frac) / (1.0 + noise.svd_decay * r_frac))) * noise.svd_tail_scale
+def evaluate_recipe_errors(
+    recipes: Sequence[AccuracyRecipe],
+    cost: Cost,
+    *,
+    reduction_len: int,
+    input_bound: float,
+    outlier_ratio: float,
+    condition_number: float | None = None,
+    sparsity_calibrated: bool = False,
+    head_dim: int | None = None,
+) -> list[RecipeError]:
+    """Bind the host's formal evidence to a single native statistical study."""
+    noise: Noise = noise_policy()
+    policy: Calibration = calibration()
+    formats: ProbeFormats = probe_formats()
+    if condition_number is None:
+        condition_number = float(settings("pareto")["condition_number"])
+    # Many recipes use the same accumulator/output path. Keep the evidence
+    # local to one workload and configuration so overlays never share bounds.
+    infer: Callable[..., dict[str, Any]] = cache(infer_fp_error_bound)
+    bounds: list[_Bound] = []
+    inputs: list[RecipeNoise] = []
+    sparse: float = noise.calibrated_sparse_rms if sparsity_calibrated else noise.sparse_rms
+    special: float = float(_FP_FORMAT_PARAMS["fp32"]["u"])
+    quantized: tuple[str, ...] = formats.quantized_operands
+    for recipe in recipes:
+        bound: _Bound = _recipe_bound(
+            recipe, cost, reduction_len=reduction_len, input_bound=input_bound,
+            outlier_ratio=outlier_ratio, condition_number=condition_number, head_dim=head_dim,
+            policy=policy, formats=formats, infer=infer,
         )
-        rms_err = math.sqrt(rms_err * rms_err + tail_rms * tail_rms)
-        if worst_case_rel_err is not None:
-            worst_case_rel_err = max(worst_case_rel_err, tail_rms)
-
-    # Ensure worst_case >= rms_err when finite and includes operand quantization envelope for sub-BF16 grids
-    quant_fmts: tuple[str, ...] = formats.quantized_operands
-    has_quant_operand = (recipe.weight_dtype in quant_fmts) or (recipe.act_dtype in quant_fmts)
-    if not overflow_risk:
-        if worst_case_rel_err is None:
-            worst_case_rel_err = rms_err * max(
-                policy.envelope_min,
-                min(policy.envelope_max, math.sqrt(float(k_len)) * policy.envelope_scale),
+        bounds.append(bound)
+        scale: float = 1.0
+        if recipe.scale_dtype == "e8m0":
+            scale = noise.e8m0_multiplier
+        elif recipe.scale_dtype == "e4m3" and recipe.block_size <= policy.e4m3_block:
+            scale = noise.e4m3_multiplier
+        elif 0 < recipe.block_size <= policy.small_block:
+            scale = noise.small_block_multiplier
+        rank: float | None = None
+        if recipe.approx_alg == "low_rank_svd" and recipe.rank_ratio is not None:
+            rank = max(policy.rank_min, min(policy.rank_max, recipe.rank_ratio))
+        inputs.append(
+            RecipeNoise(
+                weight=(noise.operand_rms[recipe.weight_dtype], recipe.weight_dtype in quantized),
+                activation=(noise.operand_rms[recipe.act_dtype], recipe.act_dtype in quantized),
+                block_size=recipe.block_size,
+                scale_multiplier=scale,
+                rotate=recipe.hadamard_rotation,
+                accumulator_roundoff=_FP_FORMAT_PARAMS[recipe.accum_dtype]["u"],
+                special_roundoff=special if recipe.fast_math_sfu else 0.0,
+                kv_only=recipe.approx_alg == "kv_quant",
+                amplification=bound.amplification,
+                sparse_rms=sparse if recipe.sparse_24 else 0.0,
+                retained_rank_ratio=rank,
+                rounding_bound=bound.rounding_error,
             )
-        elif has_quant_operand:
-            worst_case_rel_err = worst_case_rel_err + math.sqrt(3.0) * rms_err
-        else:
-            worst_case_rel_err = max(worst_case_rel_err, rms_err)
-    else:
-        worst_case_rel_err = None
-
-    return {
-        "provenance": "DERIVED_STATISTICAL+DERIVED_CLIFF",
-        "overflow_risk": bool(overflow_risk),
-        "cliff_reasons": cliff_reasons,
-        "typical_rms_rel_err": None if overflow_risk else float(f"{rms_err:.6g}"),
-        "worst_case_rel_err": None
-        if (overflow_risk or worst_case_rel_err is None)
-        else float(f"{worst_case_rel_err:.6g}"),
-        "est_sqnr_db": None if overflow_risk else _sqnr_db_from_rel_err(rms_err),
-        "alg_amplification": round(alg_amp, 3),
-    }
+        )
+    study: NoisePolicy = NoisePolicy(
+        reduction=max(1, reduction_len),
+        accumulation_tile=cost.accumulator_tile,
+        outlier_ratio=outlier_ratio,
+        crest=noise.crest,
+        tensor_penalty=noise.tensor_penalty,
+        block_penalty=noise.block_penalty,
+        svd_tail_scale=noise.svd_tail_scale,
+        svd_decay=noise.svd_decay,
+        envelope_min=policy.envelope_min,
+        envelope_max=policy.envelope_max,
+        envelope_scale=policy.envelope_scale,
+    )
+    return [
+        RecipeError(None, None, None, bound.cliff_reasons)
+        if bound.cliff_reasons
+        else RecipeError(
+            float(f"{estimate.rms:.6g}"),
+            float(f"{estimate.envelope:.6g}"),
+            _sqnr_db_from_rel_err(estimate.rms),
+            (),
+        )
+        for estimate, bound in zip(estimate_noise(study, cost.variance, inputs), bounds, strict=True)
+    ]
 
 
 # ---------------------------------------------------------------------------

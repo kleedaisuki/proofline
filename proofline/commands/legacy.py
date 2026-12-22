@@ -10,7 +10,7 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any, TextIO, TypedDict
 
-from proofline.commands.models import (
+from proofline.host.models import (
     _instantiate_model,
     load_source_file,
     load_target,
@@ -21,7 +21,7 @@ from proofline.commands.summaries import (
     _print_llm_summary,
     print_distributed_llm,
 )
-from proofline.commands.targets import resolve_target
+from proofline.host.targets import resolve_target
 from proofline.fleet.batch import infer_leading_batch
 
 if TYPE_CHECKING:

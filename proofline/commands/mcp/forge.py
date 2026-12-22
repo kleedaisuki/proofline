@@ -194,7 +194,7 @@ def description() -> dict[str, Any]:
 
 
 def _launch(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.kernel_forge import plan_launch_strategy
 
     policy: dict[str, Any] = effective_settings("forge")
@@ -219,7 +219,7 @@ def _launch(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
 
     policy: dict[str, Any] = effective_settings("forge")
@@ -258,7 +258,7 @@ def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _iterate(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.kernel_forge import forge_iterate
 
     policy: dict[str, Any] = effective_settings("forge")
@@ -297,7 +297,7 @@ def _iterate(args: dict[str, Any]) -> dict[str, Any]:
 
 def _fx_codegen(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
     from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton

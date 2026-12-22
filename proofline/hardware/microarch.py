@@ -16,230 +16,79 @@ Models five physical hardware walls on a unified stage-fused ComputeDAG:
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import microarch as native
+from proofline._native import silicon
 from proofline.config import Configuration, current_config, settings, use_config
-from proofline.graph.bounds import CompiledDAG, compile_dag
+from proofline.graph.bounds import _PHASES, CompiledDAG, compile_dag
 from proofline.graph.ir import ComputeDAG, OpNode
+from proofline.graph.output_mapping import remap_outputs
 from proofline.graph.phase import Phase
 from proofline.graph.trace import require_complete_dag
-from proofline.hardware.devices import GPU, _dtype_key, dtype_bytes, parse_device_spec
+from proofline.hardware.arch_specs import native_architecture
+from proofline.hardware.devices import GPU, _dtype_key, parse_device_spec
 from proofline.hardware.microarch_policy import MicroarchPolicy, Mix, current_policy
 
 if TYPE_CHECKING:
     import torch
 
-    from proofline._native.graph import Estimate
 
 _GIB: float = float(1024**3)
 
 
 def spill_bandwidth_bps(device: GPU) -> float:
     """Host link or, for unified RAM, backing storage bandwidth [B/s]."""
-    host: float = max(device.host_bw_gbs * 1e9, 1.0)
-    return min(host, current_policy().unified_spill_gbs * 1e9) if device.unified_memory else host
+    return device.resource_profile().spill_bandwidth(current_policy().unified_spill_gbs * 1e9)
+
+
+def _compile_policy() -> silicon.Policy:
+    return silicon.Policy(current_policy())
 
 
 def _raw_unit_flops(node: OpNode, policy: MicroarchPolicy | None = None) -> Mix:
-    """Classify work by tensor, ALU and SFU units. Node-local costs take priority."""
-    if "unit_flops" in node.attrs:
-        u: dict[str, float] = node.attrs["unit_flops"]
-        return float(u.get("tensor", 0.0)), float(u.get("alu", 0.0)), float(u.get("sfu", 0.0))
-
-    w: float = float(node.W_fwd)
-    if w <= 0.0:
-        return 0.0, 0.0, 0.0
-    policy = policy or current_policy()
-    low: str = node.name.lower()
-    mix: Mix
-    if node.kind in policy.kind_mix:
-        mix = policy.kind_mix[node.kind]
-    elif node.attrs.get("is_complex"):
-        if not (any(tok in low for tok in policy.pure_sfu) or low in ("polar", "angle")):
-            return 0.0, w, 0.0
-        mix = policy.mix["complex_sfu"]
-    elif node.kind in ("gemm", "conv"):
-        if "sdpa" not in low and "scaled_dot" not in low:
-            return w, 0.0, 0.0
-        m: float = float(node.attrs.get("m", 0.0))
-        n: float = float(node.attrs.get("n", 0.0))
-        if m > 0 and n > 0:
-            b_h: float = float(node.attrs.get("b_heads", 1.0))
-            softmax: float = min(
-                w * policy.attention_softmax_cap, policy.attention_softmax_flops * b_h * m * n
-            )
-            tc, alu, sfu = policy.mix["softmax"]
-            return w - softmax + tc * softmax, alu * softmax, sfu * softmax
-        mix = policy.mix["attention"]
-    elif "softmax" in low:
-        mix = policy.mix["softmax"]
-    elif any(tok in low for tok in policy.pure_sfu):
-        return 0.0, 0.0, w
-    elif any(tok in low for tok in policy.mixed_sfu):
-        mix = policy.mix["mixed_sfu"]
-    elif node.kind == "reduce" and "norm" in low:
-        mix = policy.mix["norm"]
-    else:
-        return 0.0, w, 0.0
-    return mix[0] * w, mix[1] * w, mix[2] * w
+    compiled: silicon.Policy = (
+        current_config().memoize(_compile_policy) if policy is None else silicon.Policy(policy)
+    )
+    return compiled.classify(node)
 
 
-def fuse_stage_dag(dag: ComputeDAG) -> ComputeDAG:
-    """Fold elementwise chains into producers; preserve the immutable cost inputs."""
+def _project(dag: ComputeDAG) -> tuple[ComputeDAG, silicon.Demand]:
     require_complete_dag(dag)
-    if dag.notes.get("is_stage_fused"):
-        return dag
-    policy: MicroarchPolicy = current_policy()
-    stage_of: dict[int, int] = {}
-    stages: list[OpNode] = []
-    operators: list[list[str]] = []
-    node: OpNode
-    for node in dag.nodes:
-        if node.id in stage_of:
-            raise ValueError(f"Duplicate DAG node {node.id} in {dag.name!r}")
-        try:
-            parents: set[int] = {stage_of[p] for p in node.parents}
-        except KeyError as exc:
-            raise ValueError(
-                f"Node {node.id} has missing or forward dependency {exc.args[0]}"
-            ) from exc
-        low: str = node.name.lower()
-        tc, alu, sfu = _raw_unit_flops(node, policy)
-        fusible: bool = node.kind == "pointwise" or (
-            low in policy.pointwise and node.kind not in ("gemm", "conv", "reduce")
-        )
-        input_bytes: float = float(node.attrs.get("act_in_bytes", 0.0))
-        output_bytes: float = float(node.attrs.get("out_bytes", 0.0))
-        stage: OpNode
-        if fusible and parents:
-            stage = stages[max(parents)]
-            stage.W_fwd += node.W_fwd
-            stage.W_bwd_dx += node.W_bwd_dx
-            stage.W_bwd_dw += node.W_bwd_dw
-            stage.remat_flops += node.remat_flops
-            units: dict[str, float] = stage.attrs["unit_flops"]
-            units["tensor"] += tc
-            units["alu"] += alu
-            units["sfu"] += sfu
-            # A residual consumes other producers, but reads this producer on chip.
-            if len(parents) > 1:
-                parents.remove(stage.id)
-                stage.parents = tuple(sorted(parents.union(stage.parents)))
-                stage.attrs["has_fused_ext_merge"] = True
-                external: float = max(0.0, input_bytes - stage.attrs["out_bytes"])
-                stage.Q_fwd += external
-                stage.Q_bwd_store += external
-                stage.Q_bwd_remat += external
-                stage.attrs["act_in_bytes"] += external
-            if output_bytes > 0:
-                stage.attrs["out_bytes"] = output_bytes
-                stage.act_save_bytes = max(stage.act_save_bytes, node.act_save_bytes)
-            stage.requires_grad_in |= node.requires_grad_in
-            stage.requires_grad_param |= node.requires_grad_param
-        else:
-            attrs: dict[str, Any] = dict(node.attrs)
-            attrs["unit_flops"] = {"tensor": tc, "alu": alu, "sfu": sfu}
-            attrs["act_in_bytes"] = input_bytes
-            attrs["out_bytes"] = output_bytes
-            stage = OpNode(
-                id=len(stages),
-                name=node.name,
-                kind=node.kind,
-                W_fwd=node.W_fwd,
-                W_bwd_dx=node.W_bwd_dx,
-                W_bwd_dw=node.W_bwd_dw,
-                Q_fwd=node.Q_fwd,
-                Q_bwd_store=node.Q_bwd_store,
-                Q_bwd_remat=node.Q_bwd_remat,
-                Q_hk_fwd=node.Q_hk_fwd,
-                Q_hk_bwd=node.Q_hk_bwd,
-                act_save_bytes=node.act_save_bytes,
-                remat_flops=node.remat_flops,
-                tau_fwd=node.tau_fwd,
-                tau_bwd=node.tau_bwd,
-                parents=tuple(sorted(parents)),
-                requires_grad_in=node.requires_grad_in,
-                requires_grad_param=node.requires_grad_param,
-                attrs=attrs,
-            )
-            stages.append(stage)
-            operators.append([])
-        stage_of[node.id] = stage.id
-        operators[stage.id].append(node.name)
-        if low in policy.nonlinear:
-            stage.attrs["has_fused_nonlinearity"] = True
-    for stage in stages:
-        stage.attrs["fused_ops"] = tuple(operators[stage.id])
+    already_fused: bool = bool(dag.notes.get("is_stage_fused"))
+    policy: silicon.Policy = current_config().memoize(_compile_policy)
+    stages, stage_of, demand = policy.project(dag.nodes, OpNode, already_fused)
+    if already_fused:
+        return dag, demand
     return replace(
         dag,
         nodes=stages,
         notes={
-            **dag.notes,
+            **remap_outputs(dag.notes, stage_of),
+            "stage_by_raw_id": stage_of,
             "is_stage_fused": True,
             "raw_nodes": len(dag.nodes),
             "fused_stages": len(stages),
         },
-    )
+    ), demand
 
 
-def _stage_row(node: OpNode, policy: MicroarchPolicy) -> native.StageRow:
-    """Lower classification and layout once, outside the numeric solve."""
-    attrs: dict[str, Any] = node.attrs
-    batch: int = 1
-    m: int = 0
-    n: int = 0
-    k: int = 0
-    if node.kind == "gemm":
-        k = int(attrs.get("k", 0) or 0)
-        if "m" in attrs and "n" in attrs:
-            batch = max(1, int(attrs.get("batch", 1)))
-            m, n = max(1, int(attrs["m"])), max(1, int(attrs["n"]))
-    elif node.kind == "conv" and all(key in attrs for key in ("batch", "h_out", "w_out", "c_out")):
-        m = max(1, int(attrs["batch"]) * int(attrs["h_out"]) * int(attrs["w_out"]))
-        n = max(1, int(attrs["c_out"]))
-    params: float = float(attrs.get("param_bytes", 0.0))
-    act: float = float(attrs.get("act_in_bytes", 0.0))
-    out: float = float(attrs.get("out_bytes", 0.0))
-    working_set: float = act + out + params
-    if working_set <= 0:
-        working_set = max(node.Q_fwd, node.Q_hk_fwd)
-    barrier: bool = node.kind in policy.barriers
-    if node.kind == "reduce" and out >= policy.local_output_fraction * act:
-        low: str = node.name.lower()
-        if any(tok in low for tok in policy.local_reductions):
-            barrier = False
-    tc, alu, sfu = _raw_unit_flops(node, policy)
-    return (
-        tc,
-        alu,
-        sfu,
-        params,
-        working_set,
-        node.act_save_bytes,
-        batch,
-        m,
-        n,
-        k,
-        node.kind in ("gemm", "conv"),
-        barrier,
-    )
+def fuse_stage_dag(dag: ComputeDAG) -> ComputeDAG:
+    """Fold elementwise chains into producers and project observable output identities."""
+    if dag.notes.get("is_stage_fused"):
+        require_complete_dag(dag)
+        return dag
+    return _project(dag)[0]
 
 
 def _effective_tc_dtype(device: GPU, dtype: str) -> str:
-    policy: MicroarchPolicy = current_policy()
-    k: str = _dtype_key(dtype)
-    fallback: str = "fp16" if device.arch in policy.fp16_fallback_arches else "fp32"
-    if k == "bf16" and not device.supports_bf16:
-        return fallback
-    if (k in policy.fp8_formats and not device.supports_fp8) or (
-        k in policy.fp4_formats and not device.supports_fp4
-    ):
-        return "bf16" if device.supports_bf16 else fallback
-    return k
+    return (
+        current_config()
+        .memoize(_compile_policy)
+        .effective_format(device.resource_profile(), _dtype_key(dtype))
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,11 +104,15 @@ class CompiledMicroarch:
     params: float
     inputs: float
     outputs: float
-    _plan: native.Plan = field(repr=False)
+    _plan: silicon.Demand = field(repr=False)
     _config: Configuration = field(repr=False)
 
     def evaluate(
-        self, device: GPU, phase: str = "fwd", dtype: str | None = None, kv_cache_gb: float = 0.0
+        self,
+        device: GPU,
+        phase: str = "fwd",
+        dtype: str | None = None,
+        kv_cache_gb: float = 0.0,
     ) -> dict[str, Any]:
         if self._config is current_config():
             return self._evaluate(device, phase, dtype, kv_cache_gb)
@@ -269,75 +122,56 @@ class CompiledMicroarch:
     def _evaluate(
         self, device: GPU, phase: str, dtype: str | None, kv_cache_gb: float
     ) -> dict[str, Any]:
-        scope: Phase = Phase.parse(phase)
-        forward: bool = scope is Phase.FORWARD
-        policy: MicroarchPolicy = current_policy()
         dt: str = _dtype_key(dtype if dtype is not None else self.graph.dtype)
-        eff_dt: str = _effective_tc_dtype(device, dt)
-        element_bytes: int = max(1, math.ceil(dtype_bytes(eff_dt)))
-        n_sm: int = max(1, int(device.sm_count))
-        on_chip: float = max((device.smem_per_sm_kb + device.tmem_per_sm_kb) * 1024, 1024.0)
-        usable_vram_bytes: float = max(
-            device.usable_vram_bytes(frac_cap=policy.usable_fraction), 1.0
+        result: silicon.Result = self._config.memoize(_compile_policy).evaluate(
+            self._request(device),
+            _PHASES[Phase.parse(phase)],
+            dt,
+            float(kv_cache_gb) * _GIB,
         )
-        ev: Estimate = self.graph.estimate(device, scope)
-        machine: native.Machine = native.Machine(
-            tensor_rate=device.peak_flops(eff_dt),
-            alu_rate=device.peak_flops("fp32"),
-            sfu_rate=device.sfu_flops(),
-            bandwidth=device.BW,
-            l2_bandwidth=(device.l2_bw_gbs or 0.0) * 1e9,
-            spill_bandwidth=spill_bandwidth_bps(device),
-            fabric_bandwidth=max(1.0, (device.interconnect_bw_gbs or device.host_bw_gbs) * 1e9),
-            usable_bytes=usable_vram_bytes,
-            l2_bytes=device.l2_bytes,
-            on_chip_bytes=on_chip,
-            sms=n_sm,
-            cluster_size=max(1, device.cluster_max_sms),
-            array_width=device.mxu_dim,
-            launch_us=device.tau_graph * 1e6,
-            grid_sync_us=device.tau_grid_sync_us,
-            cluster_sync_us=device.tau_cluster_sync_us,
+        return self._report(device, phase, dt, result)
+
+    def _request(self, device: GPU) -> silicon.Row:
+        return (
+            self.graph._plan,
+            self._plan,
+            self.inputs,
+            self.params,
+            self.outputs,
+            device.resource_profile(),
+            native_architecture(device).sfu_fp32_ratio if device.F_sfu is None else 0.0,
+            _dtype_key(self.graph.dtype),
         )
-        workload: native.Scenario = native.Scenario(
-            traffic=ev.minimum_io,
-            serial_steps=ev.steps,
-            params=self.params,
-            inputs=self.inputs,
-            outputs=self.outputs,
-            cache=max(0.0, float(kv_cache_gb)) * _GIB,
-            work_scale=1 if forward else policy.training_work,
-            sync_scale=1 if forward else policy.training_syncs,
-            param_copies=1 if forward else policy.training_param_copies,
-            spill_transfers=1 if forward else policy.training_spill_transfers,
-            tile_side=policy.tile_side(on_chip, element_bytes),
-            split_depth=policy.split_depth,
-            split_occupancy=policy.split_occupancy,
-        )
-        cost: native.Estimate = self._plan.evaluate(machine, workload)
+
+    def sweep(
+        self,
+        devices: Sequence[GPU],
+        phase: str = "fwd",
+        dtype: str | None = None,
+        kv_cache_gb: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        """Evaluate a fixed cost snapshot across multiple resource profiles in one batch."""
+        with use_config(self._config):
+            dt: str = _dtype_key(dtype if dtype is not None else self.graph.dtype)
+            return _compare([(self, device) for device in devices], phase, dt, kv_cache_gb)
+
+    def _report(self, device: GPU, phase: str, dt: str, result: silicon.Result) -> dict[str, Any]:
+        policy: MicroarchPolicy = current_policy()
+        cost: native.Estimate = result.cost
         sync_us: float = cost.serial_us + cost.sync_us
-        walls: dict[str, float] = {
-            "wave_compute": cost.wave_us,
-            "tensor_core": cost.tensor_us,
-            "alu": cost.alu_us,
-            "sfu": cost.sfu_us,
-            "memory": cost.memory_us,
-            "grid_sync" if cost.sync_us > 0 else "serial": sync_us,
-            "pcie_offload": cost.spill_us,
-        }
-        dominant_wall: str = max(walls, key=walls.__getitem__)
-        floor: float = walls[dominant_wall]
+        usable_vram_bytes: float = result.usable_bytes
+        floor: float = result.floor_us
         return {
             "model": self.graph.name,
             "device": device.name,
             "arch": device.arch,
             "dtype": dt,
-            "effective_tc_dtype": eff_dt,
+            "effective_tc_dtype": result.effective_format,
             "phase": phase,
             "n_stages": self.graph.n_nodes,
             "raw_ops": self.raw_ops,
             "T_microarch_floor_us": floor,
-            "T_abs_roofline_us": ev.floor * 1e6,
+            "T_abs_roofline_us": result.absolute_seconds * 1e6,
             "T_three_unit_us": max(cost.tensor_us, cost.alu_us, cost.sfu_us),
             "T_wave_compute_us": cost.wave_us,
             "T_tc_us": cost.tensor_us,
@@ -355,12 +189,12 @@ class CompiledMicroarch:
             "required_mem_gb": cost.required / _GIB,
             "fits_in_vram": cost.spill == 0,
             "spill_gb": cost.spill / _GIB,
-            "spill_transfers": 1 if forward else policy.training_spill_transfers,
+            "spill_transfers": 1 if Phase.parse(phase) is Phase.FORWARD else result.spill_transfers,
             "min_chips_no_offload": int(cost.chips),
-            "dominant_wall": dominant_wall,
+            "dominant_wall": result.dominant_wall,
             "wave_efficiency": cost.wave_efficiency,
-            "sm_count": n_sm,
-            "onchip_sm_kb": on_chip / 1024.0,
+            "sm_count": max(1, int(device.sm_count)),
+            "onchip_sm_kb": result.on_chip_bytes / 1024.0,
             "l2_mb": device.l2_bytes / 1e6,
             "l2_resident": cost.l2_resident,
             "working_set_mb": cost.working_set / 1e6,
@@ -378,15 +212,14 @@ class CompiledMicroarch:
 
 def compile_microarch(dag: ComputeDAG) -> CompiledMicroarch:
     """Lower once; subsequent evaluations use two native immutable plans."""
-    fused: ComputeDAG = fuse_stage_dag(dag)
-    policy: MicroarchPolicy = current_policy()
+    fused, demand = _project(dag)
     return CompiledMicroarch(
         compile_dag(fused),
         int(fused.notes.get("raw_nodes", len(fused.nodes))),
         float(fused.param_bytes),
         float(fused.input_bytes),
         float(fused.output_bytes),
-        native.Plan([_stage_row(node, policy) for node in fused.nodes]),
+        demand,
         current_config(),
     )
 
@@ -498,13 +331,36 @@ def compare_hardware(
             raise ValueError(f"compare_hardware expects individual devices, received {spec!r}")
         gpu_list.append(dev)
 
-    rows: list[dict[str, Any]] = []
-    for dev in gpu_list:
-        dag = dag_from_torch_module(model, sample_input, dtype=dtype, gpu=dev)
-        rows.append(
-            evaluate_microarch_dag(dag, dev, phase=phase, dtype=dtype, kv_cache_gb=kv_cache_gb)
+    # Tracing is a host operation; the tiled-traffic bound can depend on the
+    # device used for capture. Preserve one plan per target in request order.
+    batch: list[tuple[CompiledMicroarch, GPU]] = [
+        (
+            compile_microarch(dag_from_torch_module(model, sample_input, dtype=dtype, gpu=dev)),
+            dev,
         )
-    return rows
+        for dev in gpu_list
+    ]
+    return _compare(batch, phase, _dtype_key(dtype), kv_cache_gb)
+
+
+def _compare(
+    batch: list[tuple[CompiledMicroarch, GPU]],
+    phase: str,
+    dtype: str,
+    kv_cache_gb: float,
+) -> list[dict[str, Any]]:
+    if not batch:
+        return []
+    requests: list[silicon.Row] = [plan._request(device) for plan, device in batch]
+    results: list[silicon.Result] = (
+        current_config()
+        .memoize(_compile_policy)
+        .compare(requests, _PHASES[Phase.parse(phase)], dtype, float(kv_cache_gb) * _GIB)
+    )
+    return [
+        plan._report(device, phase, dtype, result)
+        for (plan, device), result in zip(batch, results, strict=True)
+    ]
 
 
 def print_hardware_compare(

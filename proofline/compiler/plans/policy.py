@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from types import MappingProxyType
-from typing import Any, Mapping, TypeVar
+from typing import Any, TypeVar
 
 from proofline.config import Catalog, settings
+
+VALID_DEPTHS: tuple[str, ...] = ("graph", "kernel", "warp", "instruction")
 
 
 @dataclass(frozen=True)

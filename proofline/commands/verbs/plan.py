@@ -9,13 +9,13 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import (
+from proofline.host.analysis import (
     _is_llm_like,
     _parse_gpu_spec,
     _parse_single_gpu_spec,
 )
 from proofline.commands.options import CommandParser
-from proofline.commands.targets import Target, resolve_target
+from proofline.host.targets import Target, resolve_target
 from proofline.commands.verbs.blueprint import _run_blueprint, _validate_mem_budget_mb
 from proofline.config import settings
 
@@ -154,7 +154,7 @@ class PlanRequest:
             raise ValueError(f"--input required for --mode {self.mode} with PyTorch modules")
         from torch.nn import Module
 
-        from proofline.commands.models import _instantiate_model, parse_input_spec
+        from proofline.host.models import _instantiate_model, parse_input_spec
 
         inputs: TensorInputs = parse_input_spec(target.inputs, default_dtype=self.dtype)
         model: object

@@ -30,6 +30,7 @@ from typing import Any
 
 import torch.nn as nn
 
+from proofline._native import selection
 from proofline.compiler.canonical import trace_canonical_dag
 from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
 from proofline.compiler.megakernel import analyze_inter_kernel_boundaries
@@ -39,7 +40,6 @@ from proofline.compiler.plans.certification import (
 from proofline.compiler.plans.certification import (
     evaluate_megakernel_certification as evaluate_megakernel_certification,
 )
-from proofline.compiler.plans.comparison import Comparison, compare_execution_plans
 from proofline.compiler.plans.constraints import _budget_tol_mb as _budget_tol_mb
 from proofline.compiler.plans.constraints import (
     _extract_primary_baseline_act_mb as _extract_primary_baseline_act_mb,
@@ -62,11 +62,13 @@ from proofline.compiler.plans.constraints import (
     _validate_kernel_lat_entry as _validate_kernel_lat_entry,
 )
 from proofline.compiler.plans.diagnostics import schedule_diagnostics
-from proofline.compiler.plans.frontier import Frontier
+from proofline.compiler.plans.frontier import render_selection
 from proofline.compiler.plans.manifest import (
     _validate_blueprint_completeness as _validate_blueprint_completeness,
 )
 from proofline.compiler.plans.occupancy import occupancy_snapshot
+from proofline.compiler.plans.persistent import read_persistent
+from proofline.compiler.plans.policy import current_policy
 from proofline.compiler.plans.presentation import (
     _revalidate_plan_paired_benchmark as _revalidate_plan_paired_benchmark,
 )
@@ -244,7 +246,6 @@ def optimize_module(
         include_backward=include_backward,
         max_regs_per_thread=max_regs_per_thread,
         memory_budget_mb=memory_budget_mb,
-        phase_scope=phase_scope,
         recompute_policy=recompute_policy,
         top_k=top_k,
         d_rank=d_rank,
@@ -283,14 +284,23 @@ def optimize_module(
         use_z3,
     )
 
-    # 5b. Inter-Kernel Boundary Tax & Persistent Megakernel Analysis (strictly eval-mode forward inference ONLY!)
-    if eff_eval_mode and not include_backward:
+    scope: selection.ExecutionScope = selection.ExecutionScope(
+        backward=include_backward,
+        evaluation=eff_eval_mode,
+        kernel_depth=d_rank >= _DEPTH_RANK["kernel"],
+        work=schedules.work,
+        floor_us=t_abs_floor_us,
+        forward_floor_us=t_fwd_abs_floor_us,
+        resolution_us=current_policy().advice.headroom_resolution_us,
+        activation_budget_mb=memory_budget_mb,
+    )
+    if scope.inference:
         megakernel_rep: dict[str, Any] = dict(
             analyze_inter_kernel_boundaries(
                 canon_dag,
                 device,
                 dtype=dtype,
-                blueprint=schedules.bp_raw if schedules.bp_val_info["whole_plan_feasible"] else None,
+                blueprint=schedules.blueprint.source if schedules.blueprint.structurally_feasible else None,
                 t_abs_floor_us=t_abs_floor_us,
                 max_regs_per_thread=max_regs_per_thread,
             )
@@ -321,28 +331,39 @@ def optimize_module(
             "evidence_tier": "UNAVAILABLE",
         }
 
-    comparison: Comparison = compare_execution_plans(
-        schedules,
-        raw_dag,
-        device,
-        megakernel_rep=megakernel_rep,
-        canon_stats=canon_stats,
-        layout_rep=layout_rep,
-        m_rep=m_rep,
-        phase_scope=phase_scope,
-        include_backward=include_backward,
-        eff_eval_mode=eff_eval_mode,
-        d_rank=d_rank,
-        memory_budget_mb=memory_budget_mb,
-        t_abs_floor_us=t_abs_floor_us,
-        t_fwd_abs_floor_us=t_fwd_abs_floor_us,
-        t_canon_stage_us=t_canon_stage_us,
-        t_eager_fwd_us=t_eager_fwd_us,
-        hbm_canon_stage_mb=hbm_canon_stage_mb,
-        hbm_unfused_mb=hbm_unfused_mb,
-        evaluate_dag_bounds=evaluate_dag_bounds,
+    offer: selection.BlueprintOffer = schedules.blueprint.offer
+    proxy: selection.TrainingProxy | None = None
+    if include_backward and not offer.has_training_costs():
+        # This is the only additional graph evaluation needed for an unavailable
+        # training-step manifest. The native application marks it ineligible as a baseline.
+        ev_raw_train: dict[str, Any] = evaluate_dag_bounds(raw_dag, device, phase="train_store")
+        proxy = selection.TrainingProxy(
+            selection.ExecutionCost(
+                _require_finite_nonneg(ev_raw_train["T_stage_floor_us"], "raw_train_stage_us"),
+                _require_finite_nonneg(ev_raw_train["Q_stage_MB"], "raw_train_stage_mb"),
+            ),
+            len(raw_dag.nodes),
+            device.tau_graph,
+            device.tau_eager,
+        )
+    estimates: selection.PlanEstimates = selection.PlanEstimates(
+        selection.ExecutionCost(t_eager_fwd_us, hbm_unfused_mb),
+        selection.ExecutionCost(t_canon_stage_us, hbm_canon_stage_mb),
+        proxy,
     )
-    frontier: Frontier = comparison.frontier
+    request: selection.SelectionRequest = selection.SelectionRequest(
+        scope, estimates, offer, read_persistent(megakernel_rep)
+    )
+    selected: selection.PlanSelection = selection.select_execution_plan(request)
+    bounds_fields, plan_fields = render_selection(
+        request,
+        selected,
+        schedules,
+        layout=layout_rep,
+        persistent=megakernel_rep,
+        raw_nodes=int(canon_stats.get("n_raw_nodes", m_rep.get("n_kernels", 0))),
+        canonical_nodes=int(canon_stats.get("n_canon_nodes", m_rep.get("n_stages", 0))),
+    )
 
     # Optional Triton autotune + benchmark scaffold (prefer first FEASIBLE schedule!)
     triton_scaffold: str | None = None
@@ -379,15 +400,14 @@ def optimize_module(
             "include_backward": include_backward,
             "recompute_policy": recompute_policy if include_backward else None,
             "memory_budget_mb": float(memory_budget_mb) if memory_budget_mb is not None else None,
-            "activation_budget_evaluated": comparison.budget_evaluated,
+            "activation_budget_evaluated": selected.budget_evaluated,
             "max_regs_per_thread": max_regs_per_thread,
         },
         "arch_capability_snapshot": arch_capability_snapshot,
         "bounds_summary_us": {
             "T_eager_us": _round_preserve_pos(t_eager_fwd_us, 3),
             "T_eager_fwd_us": _round_preserve_pos(t_eager_fwd_us, 3),
-            "T_baseline_phase_us": _round_preserve_pos(comparison.baseline_us, 3),
-            "baseline_phase_is_proxy": comparison.is_baseline_proxy,
+            **bounds_fields,
             "T_stage_fwd_us": _round_preserve_pos(t_stage_fwd_us, 3),
             "T_stage_train_us": _round_preserve_pos(t_stage_train_us, 3),
             "T_canonical_stage_us": _round_preserve_pos(t_canon_stage_us, 3),
@@ -395,28 +415,13 @@ def optimize_module(
             "T_abs_floor_us_raw": t_abs_floor_us,
             "T_abs_floor_fwd_us": _round_preserve_pos(t_fwd_abs_floor_us, 3),
             "T_abs_floor_fwd_us_raw": t_fwd_abs_floor_us,
-            "dag_work_valid": schedules.dag_work_valid,
-            "compiler_captures_headroom_pct": frontier.compiler_captures_pct,
-            "headroom_status": frontier.headroom_status,
-            "unconstrained_compiler_captures_headroom_pct": frontier.unconstrained_compiler_captures_pct,
-            "unconstrained_headroom_status": frontier.unconstrained_headroom_status,
-            "inconsistent_bounds": frontier.inconsistent_bounds,
-            "inconsistent_bounds_reason": frontier.inconsistent_bounds_reason,
-            "inconsistent_plan_ids": frontier.inconsistent_plan_ids,
-            "below_floor_plan_ids": frontier.below_floor_plan_ids,
-            "upstream_veto_plan_ids": frontier.upstream_veto_plan_ids,
-            "inconsistent_bounds_reasons_by_plan": frontier.inconsistent_reasons_by_plan,
+            "dag_work_valid": schedules.work != selection.GraphWork.INVALID,
         },
         "canonical_stats": canon_stats,
         "layout_analysis": layout_rep,
         "inter_kernel_boundary_analysis": megakernel_rep,
-        "counterfactual_plans": frontier.counterfactual_plans,
-        "pareto_frontier_unconstrained": frontier.pareto_unconstrained,
-        "pareto_frontier_effort_latency": frontier.pareto_frontier,
-        "pareto_frontier": frontier.pareto_frontier,
-        "budget_feasible_pareto_frontier": frontier.budget_verified_pareto if comparison.budget_requested else None,
-        "epilogue_fusion_opportunities": comparison.epilogue_opportunities,
-        "blueprint_summary": schedules.blueprint_summary,
+        **plan_fields,
+        "blueprint_summary": schedules.blueprint.summary,
         "gemm_schedule_coverage": schedules.gemm_coverage_info,
         "kernel_schedules": schedules.kernel_schedules,
         "non_gemm_schedules": schedules.non_gemm_schedules,

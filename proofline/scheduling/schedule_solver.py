@@ -149,39 +149,32 @@ def _candidate(row: Report) -> Report:
     return public
 
 
-def _rejections(domain: Search, policy: GemmPolicy) -> list[Report]:
+def _rejections(domain: Search) -> list[Report]:
     rejected_summary: list[Report] = [{**r, "tile": r["tile"].copy()} for r in domain.rejected]
-    if policy.ranking[0] != "latency":
-        return rejected_summary
-    best_split_k: Report | None = next(
-        (c for c in domain.rows if c["schedule_kind"] == "split_k_two_stage"), None
-    )
-    best_zero_ws: Report | None = next(
-        (c for c in domain.rows if c["schedule_kind"] == "data_parallel"), None
-    )
-    if best_zero_ws is not None and best_split_k is not None:
-        if best_zero_ws["_raw_est_us"] < best_split_k["_raw_est_us"] - policy.dominance_epsilon_us:
-            rejected_summary.insert(
-                0,
-                {
-                    "schedule_kind": "split_k_two_stage",
-                    "tile": {
-                        "BLOCK_M": best_split_k["BLOCK_M"],
-                        "BLOCK_N": best_split_k["BLOCK_N"],
-                        "BLOCK_K": best_split_k["BLOCK_K"],
-                        "split_k": best_split_k["split_k"],
-                    },
-                    "bucket": "dominated_by_zero_workspace",
-                    "reason": (
-                        f"Slower than zero-workspace {best_zero_ws['BLOCK_M']}x{best_zero_ws['BLOCK_N']} "
-                        f"({best_zero_ws['est_effective_us']:.2f} us vs {best_split_k['est_effective_us']:.2f} us): "
-                        f"Split-K={best_split_k['split_k']} allocates {best_split_k['split_k_workspace_mib']:.2f} MiB "
-                        f"FP32 workspace ({best_split_k['workspace_vs_weights_pct']:.1f}% of weight size, "
-                        f"{best_split_k['workspace_io_mib']:.2f} MiB R+W traffic) + reduction kernel."
-                    ),
+    if domain.dominated_split is not None:
+        data, split = domain.dominated_split
+        best_zero_ws: Report = domain.rows[data]
+        best_split_k: Report = domain.rows[split]
+        rejected_summary.insert(
+            0,
+            {
+                "schedule_kind": "split_k_two_stage",
+                "tile": {
+                    "BLOCK_M": best_split_k["BLOCK_M"],
+                    "BLOCK_N": best_split_k["BLOCK_N"],
+                    "BLOCK_K": best_split_k["BLOCK_K"],
+                    "split_k": best_split_k["split_k"],
                 },
-            )
-
+                "bucket": "dominated_by_zero_workspace",
+                "reason": (
+                    f"Slower than zero-workspace {best_zero_ws['BLOCK_M']}x{best_zero_ws['BLOCK_N']} "
+                    f"({best_zero_ws['est_effective_us']:.2f} us vs {best_split_k['est_effective_us']:.2f} us): "
+                    f"Split-K={best_split_k['split_k']} allocates {best_split_k['split_k_workspace_mib']:.2f} MiB "
+                    f"FP32 workspace ({best_split_k['workspace_vs_weights_pct']:.1f}% of weight size, "
+                    f"{best_split_k['workspace_io_mib']:.2f} MiB R+W traffic) + reduction kernel."
+                ),
+            },
+        )
     return rejected_summary
 
 
@@ -241,7 +234,7 @@ def _report(q: _Query, domain: Search, ep_list: tuple[str, ...], target_name: st
     rows: list[Report] = [_candidate(r) for r in domain.rows]
     top_candidates: list[Report] = rows[: domain.selected]
     alternatives: list[Report] = rows[domain.selected :]
-    rejected_summary: list[Report] = _rejections(domain, policy)
+    rejected_summary: list[Report] = _rejections(domain)
     # Native selection already guarantees distinct schedule/tile/split signatures.
     autotune_configs: list[Report] = [row["triton_config"] for row in rows[: policy.autotune_limit]]
     falsification_conditions: list[str] = [

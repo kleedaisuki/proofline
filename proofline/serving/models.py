@@ -8,10 +8,12 @@ import os
 import warnings
 from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, field, fields
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_type_hints
 
 from proofline._compat import publish_records
+from proofline._native.model_shape import ModelShape
 from proofline.config import Catalog, ConfigError
 
 if TYPE_CHECKING:
@@ -85,29 +87,23 @@ class LLMConfig:
 
     @property
     def rope_width(self) -> int:
-        return self.qk_rope_head_dim or self.mla_rope_default
+        return native_shape(self, self.mlp_matrix_count).rope_width()
 
     @property
     def kv_heads(self) -> int:
-        return (
-            int(self.n_kv_heads) if self.n_kv_heads is not None else int(self.n_q_heads)
-        )
+        return native_shape(self, self.mlp_matrix_count).kv_heads()
 
     @property
     def head_dim(self) -> int:
-        if self.d_head is not None:
-            return int(self.d_head)
-        if self.is_mla and (self.qk_nope_head_dim + self.qk_rope_head_dim) > 0:
-            return int(self.qk_nope_head_dim + self.qk_rope_head_dim)
-        return max(1, int(self.d_model) // max(1, int(self.n_q_heads)))
+        return native_shape(self, self.mlp_matrix_count).head_dim()
 
     @property
     def value_head_dim(self) -> int:
-        return int(self.d_head_v) if self.d_head_v is not None else self.head_dim
+        return native_shape(self, self.mlp_matrix_count).value_head_dim()
 
     @property
     def gqa_group_size(self) -> float:
-        return float(self.n_q_heads) / float(max(1, self.kv_heads))
+        return native_shape(self, self.mlp_matrix_count).gqa_group_size()
 
     @property
     def mlp_matrix_count(self) -> int:
@@ -115,76 +111,36 @@ class LLMConfig:
 
     @property
     def is_moe(self) -> bool:
-        return self.n_routed_experts > 0 and self.top_k > 0
+        return native_shape(self, self.mlp_matrix_count).is_moe()
 
     @property
     def is_mla(self) -> bool:
-        return int(self.kv_lora_rank) > 0
+        return native_shape(self, self.mlp_matrix_count).is_mla()
 
     def effective_moe_layers(self) -> int:
-        if not self.is_moe:
-            return 0
-        layers: int = max(1, int(self.n_layers))
-        start: int = min(layers, max(0, int(self.first_k_dense_replace)))
-        freq: int = max(1, int(self.moe_layer_freq))
-        return (layers - start + freq - 1) // freq
+        return native_shape(self, self.mlp_matrix_count).effective_moe_layers()
 
     def kv_elements_per_token_per_layer(self) -> int:
-        if self.is_mla:
-            return int(self.kv_lora_rank) + self.rope_width
-        return int(self.kv_heads) * (int(self.head_dim) + int(self.value_head_dim))
+        return native_shape(
+            self, self.mlp_matrix_count
+        ).kv_elements_per_token_per_layer()
 
     def full_attn_param_count(self) -> int:
-        d: int = int(self.d_model)
-        hq: int = int(self.n_q_heads)
-        if self.is_mla:
-            kv_r: int = int(self.kv_lora_rank)
-            q_r: int = int(self.q_lora_rank)
-            qk_nope: int = (
-                int(self.qk_nope_head_dim)
-                if self.qk_nope_head_dim > 0
-                else int(self.head_dim)
-            )
-            qk_rope: int = self.rope_width
-            v_d: int = int(self.value_head_dim)
-            p_q: int = (
-                (d * q_r + q_r * hq * (qk_nope + qk_rope))
-                if q_r > 0
-                else (d * hq * (qk_nope + qk_rope))
-            )
-            p_kv: int = d * (kv_r + qk_rope) + kv_r * hq * (qk_nope + v_d)
-            p_o: int = (hq * v_d) * d
-            return int(p_q + p_kv + p_o)
-        hkv: int = int(self.kv_heads)
-        dh_k: int = int(self.head_dim)
-        dh_v: int = int(self.value_head_dim)
-        return int(
-            d * (hq * dh_k) + d * (hkv * dh_k) + d * (hkv * dh_v) + (hq * dh_v) * d
-        )
+        return native_shape(self, self.mlp_matrix_count).full_attn_param_count()
 
     def sliding_layer_split(self, n_full: int) -> tuple[int, int]:
         """Return `(n_global_attn_layers, n_sliding_attn_layers)` summing to `n_full`."""
-        sw: int = int(self.sliding_window)
-        if sw <= 0 or n_full <= 0:
-            return int(n_full), 0
-        sliding: int | None = self.num_sliding_layers
-        full: int | None = self.num_full_layers
-        if sliding is not None or full is not None:
-            if full is None and sliding is not None:
-                full = n_full - sliding
-            elif sliding is None and full is not None:
-                sliding = n_full - full
-            assert full is not None and sliding is not None
-            if min(full, sliding) < 0 or full + sliding != n_full:
-                raise ValueError(
-                    "Sliding and full layer counts must sum to attention depth"
-                )
-            return full, sliding
-        pat: int = int(self.sliding_window_pattern)
-        if pat >= 2:
-            n_global: int = max(1, n_full // pat)
-            return n_global, max(0, n_full - n_global)
-        return 0, int(n_full)
+        return native_shape(self, self.mlp_matrix_count).sliding_layer_split(n_full)
+
+
+@lru_cache(maxsize=256)
+def native_shape(cfg: LLMConfig, matrices: int) -> ModelShape:
+    """Snapshot geometry outside the pickled model record.
+
+    The scoped matrix count is part of the key so nested catalog overrides
+    obtain the same geometry for both property access and full model planning.
+    """
+    return ModelShape(cfg, matrices)
 
 
 def qwen3_8_flash_next_config() -> LLMConfig:

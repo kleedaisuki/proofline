@@ -51,7 +51,9 @@ def emit_spatial(
     bwd_tile: BackwardTile
     if group.g_kind == "triton_sram_2d_tile":
         bwd_tile = _solve_2d_sram_tile_backward(
-            group.knodes, problem.roles, problem.device, problem.b_elem, fwd_tile, max_regs_per_thread=problem.max_regs_per_thread
+            group.knodes, problem.roles, problem.device, problem.b_elem, fwd_tile,
+            max_regs_per_thread=problem.max_regs_per_thread,
+            model=problem.spatial,
         )
     else:
         fwd_smem_b = float(group.fkc.est_smem_kb) * 1024.0

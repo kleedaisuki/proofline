@@ -227,7 +227,7 @@ def description() -> dict[str, Any]:
 
 
 def _numbers(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.fleet.cluster_scale import cluster_latency_numbers
     from proofline.serving.models import resolve_llm_config
 
@@ -251,7 +251,7 @@ def _numbers(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _train(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.fleet.cluster_scale import (
         analyze_cluster_training,
         default_reliability,
@@ -309,7 +309,7 @@ def _train(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _recommend_train(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.fleet.cluster_scale import recommend_cluster_training
     from proofline.serving.models import resolve_llm_config
 
@@ -330,7 +330,7 @@ def _recommend_train(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _serve(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.fleet.cluster_scale import (
         analyze_cluster_inference,
         default_reliability,

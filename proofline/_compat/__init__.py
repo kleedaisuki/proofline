@@ -6,6 +6,16 @@ import sys
 from typing import Any, get_type_hints
 
 
+def preserve_record_paths(module: str, *records: type[Any]) -> None:
+    """Keep the original pickle path where the old module still re-exports these types.
+
+    The facade owns its module entry and may contain unrelated command syntax.
+    Importing a host adapter must not install it as a wholesale replacement.
+    """
+    for record in records:
+        record.__module__ = module
+
+
 def publish_records(module: str, *records: type[Any]) -> None:
     """Keep the original pickle GLOBAL paths while moving implementation files.
 
@@ -24,4 +34,4 @@ def publish_records(module: str, *records: type[Any]) -> None:
             record.__annotations__ = {
                 name: hints[name] for name in record.__annotations__
             }
-        record.__module__ = module
+    preserve_record_paths(module, *records)

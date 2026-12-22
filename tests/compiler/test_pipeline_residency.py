@@ -13,7 +13,6 @@ from proofline.optimizer import optimize_module
 from torch import Tensor, nn
 
 from proofline._native import pipeline
-from proofline.compiler.plans.ledger import _allocate
 from proofline.compiler.plans.operators import _edge_streaming_tile_ready_frac_exact
 from proofline.compiler.plans.policy import current_policy
 from proofline.config import use_config
@@ -59,9 +58,18 @@ def test_native_matches_dense_residency(scale: Fraction) -> None:
         reads: list[Fraction] = [rng.randrange(40) * scale for _ in range(size)]
         capacity: Fraction = 19 * scale
         budget: Fraction = rng.randrange(2, 120) * scale
-        assert list(_allocate(parents, outputs, reads, capacity, budget)) == _dense_reference(
+        expected: list[tuple[int, int, Fraction]] = _dense_reference(
             parents, outputs, reads, capacity, budget
         )
+        assert pipeline.allocate_exact(parents, outputs, reads, capacity, budget) == expected
+        if scale == 1:
+            assert pipeline.allocate_bytes(
+                parents,
+                [int(value) for value in outputs],
+                [int(value) for value in reads],
+                int(capacity),
+                int(budget),
+            ) == expected
 
 
 def test_stable_order_and_diagnostics() -> None:

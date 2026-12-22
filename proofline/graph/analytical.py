@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import keyword
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
-from graphlib import TopologicalSorter
 from string import Template
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from proofline._native import graph as kernel
+from proofline._native import recipes
 from proofline.config import Catalog, settings
-from proofline.engine.expression import Expression, compile_expression, expression_names
+from proofline.engine.expression import (
+    Expression,
+    expression_names,
+    symbolic_expression,
+)
 from proofline.hardware.formats import format_spec
 
 from .ir import ComputeDAG, OpNode
@@ -37,23 +39,23 @@ def _expr(source: Any, available: set[str]) -> Expression:
     used: frozenset[str] = expression_names(source)
     if used - available:
         raise ValueError(f"{source!r}: unknown variables {sorted(used - available)}")
-    return compile_expression(source, sorted(used))
+    return symbolic_expression(source)
 
 
 def _assignments(table: Table, available: set[str]) -> Assignments:
     if not isinstance(table, Mapping):
-        raise ValueError("expected a mapping of named expressions")
+        raise ValueError("expected a mapping of named expressions")  # noqa: TRY004
     for key in table:
         if not key.isidentifier() or keyword.iskeyword(key) or key in {*available, "i", "op"}:
             raise ValueError(f"invalid or reserved name {key!r}")
     # TOML object order and deep-merge order do not affect expression binding.
-    dependencies: dict[str, set[str]] = {
-        key: set(expression_names(value)) & table.keys() for key, value in table.items()
+    dependencies: dict[str, list[str]] = {
+        key: sorted(expression_names(value) & table.keys()) for key, value in table.items()
     }
     available.update(table)
     return tuple(
         (key, _expr(table[key], available))
-        for key in TopologicalSorter(dependencies).static_order()
+        for key in recipes.dependency_order(list(dependencies.items()))
     )
 
 
@@ -66,74 +68,24 @@ class _Stage:
     repeat: Expression
     work: Expression
     traffic: Expression
-    tiled_io: Expression | tuple[str, tuple[Expression, ...]]
+    tiled_io: Expression | tuple[Expression, ...]
     costs: Assignments
 
-    def instantiate(
-        self, op: str, inputs: Frame, nodes: list[OpNode], parents: tuple[int, ...]
-    ) -> tuple[int, ...]:
-        count: float = self.repeat(inputs)
-        iterations: int = int(count)
-        if iterations != count or count < 0:
-            raise ValueError(
-                f"{op}: {self.kind}.repeat must produce a nonnegative integer, got {count}"
-            )
-        frame: Frame = inputs.copy()
-        for i in range(iterations):
-            frame["i"] = i
-            frame["W_fwd"] = self.work(frame)
-            frame["Q_fwd"] = self.traffic(frame)
-            if isinstance(self.tiled_io, tuple):
-                mechanism: str
-                arguments: tuple[Expression, ...]
-                mechanism, arguments = self.tiled_io
-                shape: list[float] = [argument(frame) for argument in arguments]
-                memory: tuple[float, ...] = (
-                    frame["element_bytes"],
-                    frame["Q_fwd"],
-                    frame["fast_bytes"],
-                )
-                if mechanism == "gemm":
-                    frame["Q_hk_fwd"] = kernel.gemm_io(*shape, *memory)
-                else:
-                    frame["Q_hk_fwd"] = kernel.sdpa_io(*shape[:4], *memory, bool(shape[4]))
-            else:
-                frame["Q_hk_fwd"] = self.tiled_io(frame)
-            costs: Frame = {key: expr(frame) for key, expr in self.costs}
-            gradient_input: bool = bool(costs.pop("requires_grad_in", costs["W_bwd_dx"] > 0))
-            gradient_parameter: bool = bool(costs.pop("requires_grad_param", costs["W_bwd_dw"] > 0))
-            costs.setdefault("tau_bwd", float(gradient_input or gradient_parameter))
-            index: int = len(nodes)
-            nodes.append(
-                OpNode(
-                    id=index,
-                    name=self.label.substitute(frame, op=op),
-                    kind=self.kind,
-                    parents=parents,
-                    W_fwd=frame["W_fwd"],
-                    Q_fwd=frame["Q_fwd"],
-                    Q_hk_fwd=frame["Q_hk_fwd"],
-                    requires_grad_in=gradient_input,
-                    requires_grad_param=gradient_parameter,
-                    W_bwd_dx=costs["W_bwd_dx"],
-                    W_bwd_dw=costs["W_bwd_dw"],
-                    Q_bwd_store=costs["Q_bwd_store"],
-                    Q_bwd_remat=costs["Q_bwd_remat"],
-                    Q_hk_bwd=costs.get("Q_hk_bwd", 0.0),
-                    act_save_bytes=costs.get("act_save_bytes", 0.0),
-                    remat_flops=costs.get("remat_flops", 0.0),
-                    tau_fwd=costs.get("tau_fwd", 1.0),
-                    tau_bwd=costs["tau_bwd"],
-                )
-            )
-            parents = (index,)
-        # A zero-trip stage contributes no work while preserving its dependencies.
-        return parents
+    def lower(self, ids: Mapping[str, int]) -> recipes.Stage:
+        return recipes.Stage(
+            self.kind,
+            [ids[p] for p in self.after],
+            self.repeat,
+            self.work,
+            self.traffic,
+            self.tiled_io,
+            dict(self.costs),
+        )
 
 
 def _stage(row: Table, names: set[str]) -> _Stage:
     if not isinstance(row, Mapping):
-        raise ValueError("each stage must be a mapping")
+        raise ValueError("each stage must be a mapping")  # noqa: TRY004
     kind: str = row["kind"]
     if not isinstance(kind, str) or not kind:
         raise ValueError("kind must be a nonempty string")
@@ -145,7 +97,7 @@ def _stage(row: Table, names: set[str]) -> _Stage:
     traffic: Expression = _expr(row["Q_fwd"], variables)
     variables.update(("W_fwd", "Q_fwd"))
     io: Any = row.get("Q_hk_fwd", 0)
-    tiled: Expression | tuple[str, tuple[Expression, ...]]
+    tiled: Expression | tuple[Expression, ...]
     if isinstance(io, Mapping):
         operation: str
         args: tuple[Any, ...]
@@ -156,16 +108,13 @@ def _stage(row: Table, names: set[str]) -> _Stage:
             or len(args) != (4 if operation == "gemm" else 5)
         ):
             raise ValueError("Q_hk_fwd expects gemm=[M,N,K,B] or sdpa=[B*H,Nq,Nkv,D,causal]")
-        tiled = (operation, tuple(_expr(arg, variables) for arg in args))
+        tiled = tuple(_expr(arg, variables) for arg in args)
     else:
         tiled = _expr(io, variables)
     variables.add("Q_hk_fwd")
-    zero_costs: dict[str, int] = dict.fromkeys(
-        ("W_bwd_dx", "W_bwd_dw", "Q_bwd_store", "Q_bwd_remat"), 0
-    )
     costs: Assignments = tuple(
         (key, _expr(source, variables))
-        for key, source in {**zero_costs, **row}.items()
+        for key, source in row.items()
         if key in _COSTS - {"W_fwd", "Q_fwd", "Q_hk_fwd"}
     )
     name: str = row.get("name", kind)
@@ -193,8 +142,8 @@ def _stage(row: Table, names: set[str]) -> _Stage:
 class Operator:
     label: Template
     dtype: str | None
-    parameters: Assignments
-    derived: Assignments
+    variables: tuple[str, ...]
+    recipe: recipes.OperatorRecipe
     notes: tuple[str, ...]
     stages: tuple[_Stage, ...]
 
@@ -202,7 +151,14 @@ class Operator:
 def _decode(key: str, row: Table) -> Operator:
     if "dtype" in row and (not isinstance(row["dtype"], str) or format_spec(row["dtype"]) is None):
         raise ValueError(f"unknown dtype {row['dtype']!r}")
-    extra: set[str] = set(row) - {"label", "dtype", "parameters", "let", "notes", "stages"}
+    extra: set[str] = set(row) - {
+        "label",
+        "dtype",
+        "parameters",
+        "let",
+        "notes",
+        "stages",
+    }
     if extra:
         raise ValueError(f"unknown operator fields: {sorted(extra)}")
     available: set[str] = set(_INPUTS)
@@ -243,14 +199,44 @@ def _decode(key: str, row: Table) -> Operator:
                 f"{name}: unknown dependencies {sorted(set(parents) - registry.keys())}"
             )
     stages: tuple[_Stage, ...] = tuple(
-        registry[name] for name in TopologicalSorter(edges).static_order()
+        registry[name] for name in recipes.dependency_order(list(edges.items()))
     )
     label: Template = Template(row.get("label", key))
     label.substitute(dict.fromkeys(available | {"op"}))
-    return Operator(label, row.get("dtype"), parameters, derived, notes, stages)
+    ids: dict[str, int] = {stage.name: i for i, stage in enumerate(stages)}
+    assignments: Assignments = parameters + derived
+    recipe: recipes.OperatorRecipe = recipes.OperatorRecipe(
+        key, assignments, [stage.lower(ids) for stage in stages]
+    )
+    return Operator(
+        label, row.get("dtype"), tuple(k for k, _ in assignments), recipe, notes, stages
+    )
 
 
 GRAPH_OPERATORS: Catalog[Operator] = Catalog("graph_ops", _decode)
+
+
+def _inputs(element_bytes: float, fast_bytes: float, overrides: Table) -> recipes.Inputs:
+    return recipes.Inputs(
+        element_bytes,
+        fast_bytes,
+        settings("graph")["sdpa_backward_ratio"],
+        {key: float(value) for key, value in overrides.items()},
+    )
+
+
+def _frame(spec: Operator, values: list[float]) -> Frame:
+    # Preserve the Python spelling of integer dimensions in labels and notes.
+    frame: Frame = dict(
+        zip(
+            ("element_bytes", "fast_bytes", "sdpa_backward_ratio"),
+            values[:3],
+            strict=True,
+        )
+    )
+    for key, value in zip(spec.variables, values[3:], strict=True):
+        frame[key] = int(value) if value.is_integer() else value
+    return frame
 
 
 def operator_variables(
@@ -258,20 +244,7 @@ def operator_variables(
 ) -> Frame:
     """Resolve the same dimensions and derived quantities for graph and aggregate cost frontends."""
     spec: Operator = GRAPH_OPERATORS[op_name]
-    frame: Frame = {
-        "element_bytes": element_bytes,
-        "fast_bytes": fast_bytes,
-        "sdpa_backward_ratio": settings("graph")["sdpa_backward_ratio"],
-    }
-    for name, expr in (*spec.parameters, *spec.derived):
-        value: float = float(overrides.pop(name)) if name in overrides else expr(frame)
-        if not math.isfinite(value):
-            raise ValueError(f"{op_name}.{name}: expected a finite number")
-        whole: int = int(value)
-        frame[name] = whole if whole == value else value
-    if overrides:
-        raise ValueError(f"{op_name}: unknown parameter(s): {sorted(overrides)}")
-    return frame
+    return _frame(spec, spec.recipe.variables(_inputs(element_bytes, fast_bytes, overrides)))
 
 
 def dag_from_op(op_name: str, gpu: GPU | None = None, **kw: Any) -> ComputeDAG:
@@ -290,29 +263,26 @@ def dag_from_op(op_name: str, gpu: GPU | None = None, **kw: Any) -> ComputeDAG:
     dtype: str = str(kw.pop("dtype", spec.dtype or settings("analysis")["dtype"]))
     if format_spec(dtype) is None:
         raise ValueError(f"{op_name}: unknown dtype {dtype!r}")
-    frame: Frame = operator_variables(
-        key,
-        element_bytes=dtype_bytes(dtype),
-        fast_bytes=max(device.sram_bytes, device.sm_sram_bytes),
-        **kw,
+    inputs: recipes.Inputs = _inputs(
+        dtype_bytes(dtype), max(device.sram_bytes, device.sm_sram_bytes), kw
     )
+    values, rows, input_bytes, param_bytes, output_bytes = spec.recipe.instantiate(inputs)
+    frame: Frame = _frame(spec, values)
     nodes: list[OpNode] = []
-    tails: dict[str, tuple[int, ...]] = {}
-    for stage in spec.stages:
-        parents: tuple[int, ...] = tuple(
-            dict.fromkeys(p for name in stage.after for p in tails[name])
+    for index, row in enumerate(rows):
+        stage_id, iteration = row[:2]
+        stage: _Stage = spec.stages[stage_id]
+        node: OpNode = OpNode(index, "", stage.kind, *row[2:])
+        node.name = stage.label.substitute(
+            frame, i=iteration, op=key, W_fwd=node.W_fwd, Q_fwd=node.Q_fwd, Q_hk_fwd=node.Q_hk_fwd
         )
-        tails[stage.name] = stage.instantiate(key, frame, nodes, parents)
-    if len(nodes) == 1 and not frame.keys() & {"input_bytes", "param_bytes", "output_bytes"}:
-        # A standalone cost has no internal edges. Count its declared traffic
-        # once at the boundary, retaining explicit zero-I/O declarations.
-        frame["input_bytes"] = nodes[0].Q_fwd
+        nodes.append(node)
     return ComputeDAG(
         spec.label.substitute(frame, op=key),
         nodes,
         dtype=dtype,
-        param_bytes=frame.get("param_bytes", 0.0),
-        input_bytes=frame.get("input_bytes", 0.0),
-        output_bytes=frame.get("output_bytes", 0.0),
+        param_bytes=frame.get("param_bytes", param_bytes),
+        input_bytes=frame.get("input_bytes", input_bytes),
+        output_bytes=frame.get("output_bytes", output_bytes),
         notes={name: frame[name] for name in spec.notes},
     )

@@ -17,7 +17,15 @@ from proofline.scheduling.gemm_domain import machine
 from proofline.scheduling.policies import SpatialPolicy, resolve_policy
 
 Extent = tuple[
-    int, int, int, float, dict[int, int], dict[int, int], dict[int, int], dict[int, int], float
+    int,
+    int,
+    int,
+    float,
+    dict[int, int],
+    dict[int, int],
+    dict[int, int],
+    dict[int, int],
+    float,
 ]
 
 
@@ -61,28 +69,16 @@ def solve_2d_tile_pareto(
         shapes.append((*size, extent[0], extent[1], regs, extent[3], extent[8]))
 
     points, failures = schedule.spatial(
-        (h, w, c, batch, n_bufs), b_elem, max_regs_per_thread, machine(device), rules, shapes
+        (h, w, c, batch, n_bufs),
+        b_elem,
+        max_regs_per_thread,
+        machine(device),
+        rules,
+        shapes,
     )
-    rejected: list[dict[str, Any]] = []
-    for i, ct, nw, smem_b in failures:
-        tile: tuple[int, int, int] = shapes[i][0], shapes[i][1], ct
-        if nw == 0:
-            rejected.append(
-                {
-                    "tile": tile,
-                    "smem_kb": round(smem_b / 1024, 2),
-                    "reason": f"SMEM {smem_b / 1024:.1f} KiB > {cap.arch} per-CTA cap ({cap.max_smem_per_cta_kb:.0f} KiB)",
-                }
-            )
-        else:
-            occ: dict[str, Any] = compute_sm_occupancy(
-                shapes[i][4], nw * cap.warp_size, smem_b, device
-            )
-            reason: str = (
-                occ["infeasible_reason"]
-                or f"regs ({occ['quantized_regs_per_thread']}) > max_regs_per_thread ({max_regs_per_thread})"
-            )
-            rejected.append({"tile": tile, "num_warps": nw, "reason": reason})
+    alternatives, rejected = describe_tiles(
+        points, failures, shapes, device, max_regs_per_thread, rules
+    )
 
     if not points:
         return {
@@ -121,6 +117,51 @@ def solve_2d_tile_pareto(
         "hiding_ratio": hiding,
         "score_us": round(score, 3),
     }
+    return {
+        "feasible": True,
+        "status": "ok",
+        "best": best,
+        "alternatives": alternatives,
+        "rejected": rejected,
+    }
+
+
+def describe_tiles(
+    points: list[schedule.Point],
+    failures: list[schedule.Rejected],
+    shapes: list[schedule.Extent],
+    device: GPU,
+    max_regs_per_thread: int,
+    rules: SpatialPolicy,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """One user-facing format for native DAGs and external extent callbacks."""
+    cap: ArchCapability = get_arch_capability(device)
+    rejected: list[dict[str, Any]] = []
+    for i, ct, nw, smem_b in failures:
+        tile: tuple[int, int, int] = shapes[i][0], shapes[i][1], ct
+        if nw == 0:
+            rejected.append(
+                {
+                    "tile": tile,
+                    "smem_kb": round(smem_b / 1024, 2),
+                    "reason": f"SMEM {smem_b / 1024:.1f} KiB > {cap.arch} per-CTA cap ({cap.max_smem_per_cta_kb:.0f} KiB)",
+                }
+            )
+        else:
+            occ: dict[str, Any] = compute_sm_occupancy(
+                shapes[i][4], nw * cap.warp_size, smem_b, device
+            )
+            reason: str = (
+                occ["infeasible_reason"]
+                or f"regs ({occ['quantized_regs_per_thread']}) > max_regs_per_thread ({max_regs_per_thread})"
+            )
+            rejected.append({"tile": tile, "num_warps": nw, "reason": reason})
+
+    if not points:
+        return [], rejected
+
+    i, ct = points[0][:2]
+    th, tw = shapes[i][:2]
     alternatives: list[dict[str, Any]] = []
     seen: set[tuple[int, int, int]] = {(th, tw, ct)}
     for i, ct, nw, smem_b, _, _, _, pct, wave, _, score in points[1:]:
@@ -135,16 +176,10 @@ def solve_2d_tile_pareto(
                 "tile": list(tile),
                 "num_warps": nw,
                 "smem_kb": round(smem_b / 1024, 2),
-                "halo_overhead_pct": round(max(0.0, (extents[i][3] - 1.0) * 100.0), 1),
+                "halo_overhead_pct": round(max(0.0, (shapes[i][5] - 1.0) * 100.0), 1),
                 "occupancy_pct": pct,
                 "wave_efficiency": round(wave, 4),
                 "score_us": round(score, 3),
             }
         )
-    return {
-        "feasible": True,
-        "status": "ok",
-        "best": best,
-        "alternatives": alternatives,
-        "rejected": rejected,
-    }
+    return alternatives, rejected

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
-from proofline._native import nongemm, occupancy
+from proofline._native import attention_search, nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
 from proofline._utils import require_pos_int as _require_pos_int
 from proofline.hardware.arch_specs import (
@@ -19,9 +18,13 @@ from proofline.hardware.devices import (
     _dtype_key,
     dtype_bytes,
 )
-from proofline.scheduling.attention_cost import AttentionCost, Tile
+from proofline.scheduling.attention_cost import (
+    AttentionBatch,
+    AttentionWork,
+    LaunchDomain,
+    Tile,
+)
 from proofline.scheduling.causal_tiles import (
-    _causal_qblock_kv_counts,
     _exact_causal_active_pairs,
 )
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
@@ -29,7 +32,6 @@ from proofline.scheduling.layout_analyzer import (
     analyze_smem_bank_conflicts,
 )
 from proofline.scheduling.non_gemm_common import (
-    _admit,
     _assert_finite_json,
     _cached_plan,
     _require_bool,
@@ -251,10 +253,7 @@ def _solve_attention_schedule_impl(
     t_lb_s: float = max(total_mma_flops / f_tc, base_exp2_ops / f_sfu, q_comp_total / bw, tau_g_s)
 
     if is_decode:
-        shortest: int = min(policy.decode_rows)
-        br_opts: tuple[int, ...] = (
-            policy.decode_rows if ql_i * gqa_group >= shortest else (shortest,)
-        )
+        br_opts: tuple[int, ...] = policy.decode_rows
         bc_opts: tuple[int, ...] = policy.decode_columns
         warp_opts: tuple[int, ...] = policy.warps if cap.has_wgmma else policy.decode_warps
         split_opts: tuple[int, ...] = policy.decode_splits
@@ -272,7 +271,7 @@ def _solve_attention_schedule_impl(
     # Pre-cache independent K and V SMEM bank-conflict audits OUTSIDE the 5-deep loop!
     k_cols: int = (mla_rank_i + mla_rope_i) if mla_rank_i is not None else d_qk
     v_cols: int = d_v
-    b_kv_i: int = int(round(b_kv))
+    b_kv_i: int = round(b_kv)
     k_bank_cache: dict[int, dict[str, Any]] = {}
     v_bank_cache: dict[int, dict[str, Any]] = {}
     for bc in bc_opts:
@@ -282,205 +281,114 @@ def _solve_attention_schedule_impl(
         else:
             v_bank_cache[bc] = _audit_smem_matrix_layout(bc, v_cols, b_kv_i, dev)
 
-    feasible: list[dict[str, Any]] = []
-    rejected: list[dict[str, Any]] = []
-    rej_hist: dict[str, int] = {}
-    attempted: int = 0
-
-    def _rec_rej(bucket: str, cfg: dict[str, Any], reason: str) -> None:
-        rej_hist[bucket] = rej_hist.get(bucket, 0) + 1
-        if len(rejected) < 12:
-            rejected.append({"bucket": bucket, "tile": cfg, "reason": reason})
-
-    rates: AttentionCost = AttentionCost(
-        policy=policy,
-        machine=machine,
-        processors=n_sm,
-        alu_rate=f_fp32,
-        scalar_rate=f_sfu,
-        bandwidth=bw,
-        launch=tau_g_s,
-        l2_bytes=l2_b,
-        queries=ql_i,
-        keys=kvl_i,
-        causal=causal_b,
-        decode=is_decode,
+    batch: AttentionBatch = AttentionBatch(
+        ql_i, kvl_i, d_qk, b_i * hq_i, b_i * hkv_i, gqa_group, n_sm, causal_b, is_decode, page_blk_i
+    )
+    barrier: int = (
+        policy.async_barrier_bytes if cap.has_tma or cap.has_cp_async else policy.sync_barrier_bytes
+    )
+    launch: LaunchDomain = LaunchDomain(
+        warp_opts, stage_opts, barrier, l2_b, max_regs_i, can_overlap_sfu_hw
+    )
+    work: AttentionWork = AttentionWork(
         query_width=d_qk,
         value_width=d_v,
         query_bytes=b_q,
-        page_size=page_blk_i,
-        total_mma_flops=total_mma_flops,
+        kv_bytes=b_kv,
+        mma_work=total_mma_flops,
         useful_pairs=base_exp2_ops,
-        compulsory_kv_bytes=kv_comp_bytes,
-        kv_bytes_per_pos=kv_bytes_per_pos,
+        compulsory_kv=kv_comp_bytes,
         output_bytes=o_bytes,
-        minimum=t_lb_s,
-        batch_heads=b_i * hq_i,
+        floor=t_lb_s,
+        paged=page_blk_i is not None,
         latent=mla_rank_i is not None,
     )
+    request: attention_search.Search = attention_search.Search(
+        machine, limits, policy, launch, work
+    )
+    layouts: list[tuple[int, int, int, bool]] = [
+        (
+            bc,
+            k_bank_cache[bc]["pad_elems"],
+            v_bank_cache[bc]["pad_elems"],
+            batch.page_aligned(bc),
+        )
+        for bc in bc_opts
+    ]
+    limit: int = min(top_k_i, len(br_opts) * len(bc_opts) * len(split_opts) * len(warp_opts))
 
-    for br in br_opts:
-        # Strict within-KV-head GQA packing (NEVER cross KV-head boundaries!)
-        gqa_packed: int = min(gqa_group, max(1, br // max(1, ql_i))) if is_decode else 1
-        head_groups_per_kv: int = _ceil_div(gqa_group, gqa_packed)
-        head_groups_per_batch: int = hkv_i * head_groups_per_kv
-        q_blocks: int = _ceil_div(ql_i, br) if not is_decode else 1
+    def describe(shape: tuple[int, int, int, int]) -> Tile:
+        return Tile(
+            *shape, k_bank_cache[shape[1]]["pad_elems"], v_bank_cache[shape[1]]["pad_elems"]
+        )
 
-        # True M-tail utilization across ALL Q-blocks
-        if is_decode:
-            m_tail_eff: float = float(ql_i * gqa_group) / float(head_groups_per_kv * br)
+    result: tuple[list[tuple[int, int, int, int]], attention_search.Plan] | None = (
+        request.schedule(batch, br_opts, split_opts, layouts, policy, limit)
+        if batch.fits_word() and (not causal_b or min(ql_i, kvl_i) <= min(br_opts) * 4096)
+        else None
+    )
+    if result is None:
+        # Count blocks in the arbitrary-width input domain before projecting rates
+        # to binary64: subtracting rounded lengths would lose the final active block.
+        masked: int = max(0, ql_i - kvl_i) if causal_b else 0
+        shapes: list[tuple[int, int, int, int]] = attention_search.shapes(
+            [(br, _ceil_div(ql_i, br) - masked // br) for br in br_opts],
+            bc_opts,
+            split_opts,
+            ql_i,
+            kvl_i,
+            gqa_group,
+            b_i * hkv_i,
+            n_sm * policy.max_split_waves,
+            policy.oversize_floor,
+            policy.oversize_multiple,
+            is_decode,
+        )
+        facts: list[attention_search.Population] = [
+            describe(shape).wide_population(batch) for shape in shapes
+        ]
+        plan: attention_search.Plan = request.search(facts, limit)
+    else:
+        shapes, plan = result
+    attempted, n_feasible, histogram, failures, choices = plan
+
+    buckets: tuple[str, ...] = (
+        "register_cap_exceeded",
+        "smem_cap_exceeded",
+        "occupancy_infeasible",
+    )
+    rej_hist: dict[str, int] = {name: n for name, n in zip(buckets, histogram, strict=True) if n}
+    rejected: list[dict[str, Any]] = []
+    for reason_code, row in failures:
+        if reason_code == 0:
+            reason: str = f"Estimated {row['est_regs_per_thread']} regs/thread > cap {min(max_regs_i, cap.max_regs_per_thread_hw)}."
+        elif reason_code == 1:
+            reason = f"Staged SMEM {row['smem_bytes'] / 1024:.1f} KiB > {cap.max_smem_per_cta_kb:.0f} KiB/CTA on {cap.arch}."
         else:
-            m_tail_eff = float(ql_i) / float(q_blocks * br)
-        m_tail_eff = min(1.0, max(1e-6, m_tail_eff))
+            reason = f"0 resident CTAs/SM ({row['occupancy_limiter']})."
+        rejected.append(
+            {
+                "bucket": buckets[reason_code],
+                "tile": describe(shapes[row["index"]]).tag(row),
+                "reason": reason,
+            }
+        )
 
-        for bc in bc_opts:
-            if bc > max(policy.oversize_floor, kvl_i * policy.oversize_multiple):
-                continue
-            kv_blocks_total: int = max(1, _ceil_div(kvl_i, bc))
-            k_lay: dict[str, Any] = k_bank_cache[bc]
-            v_lay: dict[str, Any] = v_bank_cache[bc]
-            k_pad: int = int(k_lay["pad_elems"])
-            v_pad: int = int(v_lay["pad_elems"])
-            both_conflict_free: bool = bool(k_lay["conflict_free"] and v_lay["conflict_free"])
-            swizzle_str: str = (
-                k_lay["desc"]
-                if (mla_rank_i is not None or k_lay["desc"] == v_lay["desc"])
-                else f"K:{k_lay['desc']},V:{v_lay['desc']}"
-            )
-
-            q_stat_base: dict[str, Any] = _causal_qblock_kv_counts(
-                ql_i, kvl_i, br, bc, causal_b, split_kv=1
-            )
-            active_base_ctas: int = (
-                b_i * head_groups_per_batch * int(q_stat_base["active_q_blocks"])
-            )
-
-            for split_kv in split_opts:
-                if split_kv > 1 and (
-                    kv_blocks_total < split_kv or active_base_ctas >= n_sm * policy.max_split_waves
-                ):
-                    continue
-                q_stat: dict[str, Any] = (
-                    q_stat_base
-                    if split_kv == 1
-                    else _causal_qblock_kv_counts(ql_i, kvl_i, br, bc, causal_b, split_kv=split_kv)
-                )
-                tile: Tile = Tile(
-                    br,
-                    bc,
-                    split_kv,
-                    q_blocks,
-                    head_groups_per_kv,
-                    q_stat,
-                    b_i * head_groups_per_batch,
-                    gqa_packed,
-                )
-                estimates: dict[bool, dict[str, Any]] = {}
-
-                for nw in warp_opts:
-                    threads: int = nw * cap.warp_size
-                    if threads > cap.max_threads_per_cta:
-                        continue
-                    o_acc_regs: int = _ceil_div(br * d_v, threads)
-                    s_acc_regs: int = _ceil_div(br * bc, threads)
-                    stat_regs: int = 2 * max(1, _ceil_div(br, max(1, nw * 8)))
-                    est_regs: int = min(
-                        512, o_acc_regs + s_acc_regs + stat_regs + policy.register_reserve
-                    )
-
-                    for ns in stage_opts:
-                        attempted += 1
-                        cfg_tag: dict[str, Any] = {
-                            "Br": br,
-                            "Bc": bc,
-                            "num_warps": nw,
-                            "num_stages": ns,
-                            "split_kv": split_kv,
-                            "gqa_packed_heads": gqa_packed,
-                        }
-                        reg_cap: int = min(max_regs_i, cap.max_regs_per_thread_hw)
-                        if est_regs > reg_cap:
-                            _rec_rej(
-                                "register_cap_exceeded",
-                                cfg_tag,
-                                f"Estimated {est_regs} regs/thread > cap {reg_cap}.",
-                            )
-                            continue
-
-                        # Exact SMEM including independent K and V layout padding bytes
-                        if mla_rank_i is not None:
-                            kv_tile_bytes: float = bc * (mla_rank_i + mla_rope_i + k_pad) * b_kv
-                        else:
-                            kv_tile_bytes = bc * ((d_qk + k_pad) + (d_v + v_pad)) * b_kv
-                        q_tile_bytes: float = br * d_qk * b_q
-                        p_tile_bytes: float = br * bc * b_q
-                        barrier_scratch_bytes: int = (
-                            policy.async_barrier_bytes
-                            if (cap.has_tma or cap.has_cp_async)
-                            else policy.sync_barrier_bytes
-                        )
-                        smem_bytes: int = int(
-                            math.ceil(
-                                q_tile_bytes
-                                + ns * kv_tile_bytes
-                                + p_tile_bytes
-                                + barrier_scratch_bytes
-                            )
-                        )
-                        smem_kb: float = smem_bytes / 1024.0
-                        if smem_kb > cap.max_smem_per_cta_kb:
-                            _rec_rej(
-                                "smem_cap_exceeded",
-                                cfg_tag,
-                                f"Staged SMEM {smem_kb:.1f} KiB > {cap.max_smem_per_cta_kb:.0f} KiB/CTA on {cap.arch}.",
-                            )
-                            continue
-
-                        admitted, active_ctas_sm, occ_pct_val, occ_lim, cliff = _admit(
-                            limits, cap.occupancy_model_supported, est_regs, threads, smem_bytes
-                        )
-                        if not admitted:
-                            _rec_rej(
-                                "occupancy_infeasible", cfg_tag, f"0 resident CTAs/SM ({occ_lim})."
-                            )
-                            continue
-
-                        # Staging and warp count affect admission, but admitted tiles share
-                        # work and traffic for each of the two SFU overlap regimes.
-                        overlap_mode: bool = can_overlap_sfu_hw and nw >= policy.overlap_min_warps
-                        allocation: dict[str, Any] = {
-                            "num_warps": nw,
-                            "num_stages": ns,
-                            "staged_smem_kb": round(smem_kb, 2),
-                            "est_regs_per_thread": est_regs,
-                            "occupancy_pct": round(occ_pct_val, 2)
-                            if occ_pct_val is not None
-                            else None,
-                            "active_ctas_per_sm": active_ctas_sm,
-                            "occupancy_limiter": occ_lim,
-                            "next_reg_cliff_down": cliff,
-                            "_raw_occ": occ_pct_val if occ_pct_val is not None else -1.0,
-                        }
-                        if overlap_mode not in estimates:
-                            estimates[overlap_mode] = tile.estimate(rates, overlap_mode) | {
-                                "m_tail_efficiency": round(m_tail_eff, 4),
-                                "smem_limit_per_cta_kb": round(cap.max_smem_per_cta_kb, 1),
-                                "smem_swizzle": swizzle_str,
-                                "smem_bank_conflict_free": both_conflict_free,
-                            }
-                        feasible.append(estimates[overlap_mode] | allocation)
-
-    feasible.sort(key=lambda c: (c["_raw_est_s"], c["_raw_ws"], -c["_raw_occ"]))
     top_candidates: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
-    for c in feasible:
-        sig: tuple[Any, ...] = (c["schedule_kind"], c["Br"], c["Bc"], c["split_kv"], c["num_warps"])
-        if sig in seen:
-            continue
-        seen.add(sig)
-        top_candidates.append(c)
-        if len(top_candidates) >= top_k_i:
-            break
+    for row in choices:
+        tile: Tile = describe(shapes[row["index"]])
+        top_candidates.append(
+            tile.render(
+                row,
+                batch,
+                base_exp2_ops,
+                bw,
+                mla_rank_i is not None,
+                k_bank_cache[tile.bc],
+                v_bank_cache[tile.bc],
+                cap.max_smem_per_cta_kb,
+            )
+        )
 
     best: dict[str, Any] | None = top_candidates[0] if top_candidates else None
     t_lb_us: float = t_lb_s * 1e6
@@ -566,7 +474,7 @@ def _solve_attention_schedule_impl(
             dev, best["num_stages"] if best else 2, op_family="attention"
         ),
         "n_candidates_evaluated": attempted,
-        "n_feasible": len(feasible),
+        "n_feasible": n_feasible,
         "rejection_histogram": rej_hist,
         "best_schedule": _strip_private(best) if best else None,
         "top_candidates": [_strip_private(c) for c in top_candidates],

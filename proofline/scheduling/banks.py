@@ -7,6 +7,7 @@ import math
 from functools import lru_cache
 from typing import Any
 
+from proofline._native import bank_repair
 from proofline._native import layout as _layout
 from proofline._utils import require_pos_int as _require_pos_int
 from proofline._utils import resolve_gpu
@@ -36,9 +37,10 @@ def _compact_tile(
     *,
     bank_cycle: int = 1,
     warp: int = 1,
+    extra_stride: int = 0,
 ) -> tuple[int, int, int, int, int]:
     """Reduce symbolic giant tiles by full signature periods, preserving both end residues."""
-    if (rows * stride * eb).bit_length() <= 64:
+    if (rows * (stride + extra_stride) * eb).bit_length() <= 64:
         return rows, cols, eb, stride, width
     bits, base, shift = swizzle
     period: int = math.lcm(bank_cycle, width, 1 << (base + bits + shift) if bits else 1)
@@ -149,20 +151,16 @@ def _simulate_smem_bank_conflict_way_cached(
     swizzle: tuple[int, int, int] | None,
     phase_lane_bytes: int,
 ) -> tuple[int, tuple[int, ...]]:
-    phase_lanes: int = max(1, ws // max(1, vb // phase_lane_bytes))
+    phase_lanes: int = bank_repair.phase_lanes(ws, vb, phase_lane_bytes)
     params: tuple[int, int, int] = swizzle or (0, 0, 0)
     tile: tuple[int, int, int, int, int] = _compact_tile(
         rows, cols, eb, row_stride_elems, vb, params, bank_cycle=nb * bw, warp=ws
     )
-    degree, preview = _layout.bank_conflicts(
-        tile, access_mode, (nb, bw, ws, phase_lanes), params
-    )
+    degree, preview = _layout.bank_conflicts(tile, access_mode, (nb, bw, ws, phase_lanes), params)
     return degree, tuple(preview)
 
 
-def _validate_vector_size(
-    width: int, element: int, cols: int, policy: LayoutPolicy
-) -> None:
+def _validate_vector_size(width: int, element: int, cols: int, policy: LayoutPolicy) -> None:
     if width & (width - 1) or width % element or width > policy.max_vector_bytes:
         raise ValueError(
             f"vec_bytes must be a power of two <= {policy.max_vector_bytes} "
@@ -200,9 +198,7 @@ def _simulate_smem_bank_conflict_way(
             f"row_stride_elems ({row_stride_elems}) must be >= cols ({cols}) to avoid overlapping rows"
         )
     if access_mode not in ("col", "row", "diag"):
-        raise ValueError(
-            f"access_mode must be 'col', 'row', or 'diag', got {access_mode!r}"
-        )
+        raise ValueError(f"access_mode must be 'col', 'row', or 'diag', got {access_mode!r}")
     way, prev = _simulate_smem_bank_conflict_way_cached(
         int(rows),
         int(cols),
@@ -249,13 +245,9 @@ def analyze_smem_bank_conflicts(
     policy: LayoutPolicy = LAYOUT["shared_memory"]
     _validate_vector_size(vb, eb, c_n, policy)
     if access_mode not in ("col", "row", "diag"):
-        raise ValueError(
-            f"access_mode must be 'col', 'row', or 'diag', got {access_mode!r}"
-        )
+        raise ValueError(f"access_mode must be 'col', 'row', or 'diag', got {access_mode!r}")
 
-    dev: GPU = resolve_gpu(
-        device or settings("analysis")["gpu"], single_only=True, caller="layout"
-    )
+    dev: GPU = resolve_gpu(device or settings("analysis")["gpu"], single_only=True, caller="layout")
     cap = get_arch_capability(dev)
     return copy.deepcopy(
         _analyze_smem_bank_conflicts_cached(
@@ -286,145 +278,65 @@ def _analyze_smem_bank_conflicts_cached(
     warp_size: int,
     policy: LayoutPolicy,
 ) -> dict[str, Any]:
-    aligned_ok = _check_access_alignment(
-        rows=r_n,
-        cols=c_n,
-        elem_bytes=eb,
-        row_stride_elems=stride_el,
-        access_mode=access_mode,
-        vec_bytes=vb,
+    # The catalog uses powers of two. Its largest address period includes
+    # every candidate's residue, so even symbolic tiles need just one search.
+    cycle: int = smem_banks * smem_bank_width_bytes
+    candidates: list[tuple[int, int, int]] = [spec for _, spec in policy.swizzles]
+    longest: tuple[int, int, int] = max(
+        (spec for spec in candidates if spec[0] and spec[1] + spec[2] < 64),
+        key=sum,
+        default=(0, 0, 0),
     )
-    if aligned_ok:
-        way: int | None
-        way, lane_banks = _simulate_smem_bank_conflict_way(
-            rows=r_n,
-            cols=c_n,
-            elem_bytes=eb,
-            row_stride_elems=stride_el,
-            access_mode=access_mode,
-            vec_bytes=vb,
-            banks=smem_banks,
-            bank_width_bytes=smem_bank_width_bytes,
-            warp_size=warp_size,
-            swizzle=None,
-        )
-    else:
-        way = None
-        lane_banks = []
-
-    # 1. Complete-period optimal row-padding search (early-breaks at after_w==1 since delta_b strictly increases with pad)
+    tile: tuple[int, int, int, int, int] = _compact_tile(
+        r_n,
+        c_n,
+        eb,
+        stride_el,
+        vb,
+        longest,
+        bank_cycle=cycle,
+        warp=warp_size,
+        extra_stride=cycle // math.gcd(eb, cycle),
+    )
+    way, lane_banks, padding, swizzle = bank_repair.repair(
+        tile,
+        access_mode,
+        (smem_banks, smem_bank_width_bytes, warp_size, policy.phase_lane_bytes),
+        candidates,
+    )
+    aligned_ok: bool = way is not None
     padding_fix: dict[str, Any] | None = None
-    if (not aligned_ok) or (way is not None and way > 1):
-        bank_cycle_bytes = smem_banks * smem_bank_width_bytes
-        period_elems = bank_cycle_bytes // math.gcd(eb, bank_cycle_bytes)
-        best_pad_tuple: tuple[int, int, int] | None = None
-        for pad in range(1, period_elems + 1):
-            new_stride = stride_el + pad
-            if not _check_access_alignment(
-                rows=r_n,
-                cols=c_n,
-                elem_bytes=eb,
-                row_stride_elems=new_stride,
-                access_mode=access_mode,
-                vec_bytes=vb,
-            ):
-                continue
-            after_w, _ = _simulate_smem_bank_conflict_way(
-                rows=r_n,
-                cols=c_n,
-                elem_bytes=eb,
-                row_stride_elems=new_stride,
-                access_mode=access_mode,
-                vec_bytes=vb,
-                banks=smem_banks,
-                bank_width_bytes=smem_bank_width_bytes,
-                warp_size=warp_size,
-                swizzle=None,
-            )
-            if (not aligned_ok) or (way is not None and after_w < way):
-                delta_b = r_n * pad * eb
-                score = (after_w, delta_b, pad)
-                if best_pad_tuple is None or score < best_pad_tuple:
-                    best_pad_tuple = score
-                if after_w == 1:
-                    break
-        if best_pad_tuple is not None:
-            after_w, delta_b, pad = best_pad_tuple
-            padding_fix = {
-                "strategy": "row_padding",
-                "pad_elems": pad,
-                "new_row_stride_elems": stride_el + pad,
-                "smem_delta_bytes": delta_b,
-                "after_conflict_way": after_w,
-                "conflict_free": bool(after_w == 1),
-                "verified_all_warps_and_columns": True,
-                "verified_all_columns": True,
-                "search_complete_over_bank_period": True,
-                "declaration_hint": f"tile[{r_n}][{stride_el + pad}] (+{delta_b} B)",
-            }
-
-    # 2. Zero-SMEM-overhead CuTe Swizzle<B, M, S> synthesis (only on naturally aligned input layouts!)
+    if padding is not None:
+        pad, after_w = padding
+        delta_b: int = r_n * pad * eb
+        padding_fix = {
+            "strategy": "row_padding",
+            "pad_elems": pad,
+            "new_row_stride_elems": stride_el + pad,
+            "smem_delta_bytes": delta_b,
+            "after_conflict_way": after_w,
+            "conflict_free": bool(after_w == 1),
+            "verified_all_warps_and_columns": True,
+            "verified_all_columns": True,
+            "search_complete_over_bank_period": True,
+            "declaration_hint": f"tile[{r_n}][{stride_el + pad}] (+{delta_b} B)",
+        }
     xor_swizzle_fix: dict[str, Any] | None = None
-    if aligned_ok and way is not None and way > 1:
-        best_sw: tuple[int, str, tuple[int, int, int]] | None = None
-        for label, sw_params in policy.swizzles:
-            ok_sw, _reason, _max_end = _validate_cute_swizzle_for_tile(
-                rows=r_n,
-                cols=c_n,
-                elem_bytes=eb,
-                row_stride_elems=stride_el,
-                vec_bytes=vb,
-                swizzle=sw_params,
-            )
-            if not ok_sw:
-                continue
-            after_w, _ = _simulate_smem_bank_conflict_way(
-                rows=r_n,
-                cols=c_n,
-                elem_bytes=eb,
-                row_stride_elems=stride_el,
-                access_mode=access_mode,
-                vec_bytes=vb,
-                banks=smem_banks,
-                bank_width_bytes=smem_bank_width_bytes,
-                warp_size=warp_size,
-                swizzle=sw_params,
-            )
-            if access_mode == "col" and after_w < way:
-                row_w, _ = _simulate_smem_bank_conflict_way(
-                    rows=r_n,
-                    cols=c_n,
-                    elem_bytes=eb,
-                    row_stride_elems=stride_el,
-                    access_mode="row",
-                    vec_bytes=vb,
-                    banks=smem_banks,
-                    bank_width_bytes=smem_bank_width_bytes,
-                    warp_size=warp_size,
-                    swizzle=sw_params,
-                )
-                joint_w = max(after_w, row_w)
-            else:
-                joint_w = after_w
-            if joint_w < way and (best_sw is None or joint_w < best_sw[0]):
-                best_sw = (joint_w, label, sw_params)
-                if joint_w == 1:
-                    break
-        if best_sw is not None:
-            after_w, label, (b_bits, m_base, s_shift) = best_sw
-            xor_swizzle_fix = {
-                "strategy": "xor_swizzle",
-                "mode": label,
-                "cute_params": {"B": b_bits, "M": m_base, "S": s_shift},
-                "formula": f"addr ^ ((addr >> {s_shift}) & {((1 << b_bits) - 1) << m_base:#x})",
-                "smem_delta_bytes": 0,
-                "after_conflict_way": after_w,
-                "conflict_free": bool(after_w == 1),
-                "verified_involution_and_bounds": True,
-                "verified_all_warps_and_columns": True,
-                "verified_all_columns": True,
-            }
-
+    if swizzle is not None:
+        index, after_w = swizzle
+        label, (b_bits, m_base, s_shift) = policy.swizzles[index]
+        xor_swizzle_fix = {
+            "strategy": "xor_swizzle",
+            "mode": label,
+            "cute_params": {"B": b_bits, "M": m_base, "S": s_shift},
+            "formula": f"addr ^ ((addr >> {s_shift}) & {((1 << b_bits) - 1) << m_base:#x})",
+            "smem_delta_bytes": 0,
+            "after_conflict_way": after_w,
+            "conflict_free": bool(after_w == 1),
+            "verified_involution_and_bounds": True,
+            "verified_all_warps_and_columns": True,
+            "verified_all_columns": True,
+        }
     return {
         "rows": r_n,
         "cols": c_n,

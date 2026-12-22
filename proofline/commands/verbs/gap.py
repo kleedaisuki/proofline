@@ -8,12 +8,12 @@ import json
 import sys
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import (
+from proofline.host.analysis import (
     _parse_single_gpu_spec,
     _suppress_faketensor_logs,
 )
 from proofline.commands.options import CommandParser
-from proofline.commands.targets import Target, resolve_target
+from proofline.host.targets import Target, resolve_target
 
 if TYPE_CHECKING:
     from proofline.hardware.devices import GPU
@@ -57,7 +57,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _cmd_gap(argv: list[str]) -> None:
     a: argparse.Namespace = _parse_args(argv)
-    from proofline.commands.models import _instantiate_model, parse_input_spec
+    from proofline.host.models import _instantiate_model, parse_input_spec
 
     gpu: GPU = _parse_single_gpu_spec(a.gpu, command="proofline gap")
     if a.target:

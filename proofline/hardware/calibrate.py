@@ -121,9 +121,15 @@ def save_profile(
 
 
 def load_profile(path: str | Path) -> tuple[GPU, float, dict[str, Any] | None]:
+    return decode_profile_bytes(Path(path).read_bytes(), path)
+
+
+def decode_profile_bytes(
+    contents: bytes, path: str | Path
+) -> tuple[GPU, float, dict[str, Any] | None]:
+    """Decode the exact byte snapshot used for the request's provenance."""
     try:
-        with open(path, encoding="utf-8") as f:
-            data: Any = json.load(f)
+        data: Any = json.loads(contents.decode("utf-8"))
     except ValueError as exc:
         raise ValueError(f"profile {path!r}: {exc}") from exc
     return decode_profile(data, source=str(path))

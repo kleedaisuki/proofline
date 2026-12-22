@@ -23,15 +23,16 @@ import math
 import os
 import re
 from dataclasses import MISSING, dataclass, field, fields, replace
-from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 from proofline._compat import publish_records
 from proofline._native import hardware
+from proofline._native.profile import ResourceProfile, usable_vram_bytes
 from proofline.config import Catalog, settings
 from proofline.hardware.formats import _dtype_key as _dtype_key
 from proofline.hardware.formats import dtype_bytes as dtype_bytes
-from proofline.hardware.formats import peak_flops
+from proofline.hardware.formats import peak_flops, resource_profile
 from proofline.hardware.profiles import decode_device, format_rates
 
 
@@ -102,17 +103,17 @@ class GPU:
     def __setstate__(self, state: dict[str, Any]) -> None:
         _restore_state(self, state)
 
+    def resource_profile(self) -> ResourceProfile:
+        """Pin the current physical profile, independent of the deployment tariff."""
+        return resource_profile(self)
+
     def vram_bytes(self) -> float:
         """Total device (or unified) memory capacity in bytes (`vram_gb` is binary GiB)."""
         return float(self.vram_gb) * float(1024**3)
 
     def usable_vram_bytes(self, reserve_gib: float = 0.0, frac_cap: float = 1.0) -> float:
         """Allocatable memory in bytes after OS/wired-memory cap (`usable_vram_gb`) and `reserve_gib`."""
-        gib = float(1024**3)
-        cap_b = self.vram_bytes() * float(frac_cap)
-        if self.usable_vram_gb is not None and self.usable_vram_gb > 0.0:
-            cap_b = min(cap_b, float(self.usable_vram_gb) * gib)
-        return max(0.0, cap_b - max(0.0, float(reserve_gib)) * gib)
+        return usable_vram_bytes(self.vram_gb, self.usable_vram_gb, float(reserve_gib), float(frac_cap))
 
     @property
     def l2_bytes(self) -> float:
@@ -129,9 +130,9 @@ class GPU:
         """Special-function peak, falling back to the ISA's share of FP32 throughput."""
         if self.F_sfu is not None:
             return float(self.F_sfu)
-        from proofline.hardware.arch_specs import get_arch_capability
+        from proofline.hardware.arch_specs import native_architecture
 
-        return self.peak_flops("fp32") * get_arch_capability(self).sfu_fp32_ratio
+        return resource_profile(self).sfu_flops(native_architecture(self).sfu_fp32_ratio)
 
     def peak_flops(self, dtype: Any = None, sparse_24: bool = False) -> float:
         """Resolve the current numeric format and the device's available issue rates."""
@@ -206,8 +207,7 @@ def validate_catalogs() -> None:
         raise ValueError(f"defaults.analysis.gpu ({name!r}): {exc}") from exc
 
 
-def parse_device_spec(spec: str | GPU) -> tuple[GPU, int]:
-    """Parse `'4xh100'`, `'2x rtx5090_measured'`, `'apple-m4-pro.json'`, or a `GPU` into `(GPU, count)`."""
+def _device_reference(spec: str | GPU) -> tuple[GPU | Path, int]:
     if isinstance(spec, GPU):
         return spec, 1
     raw: str = str(spec).strip()
@@ -224,18 +224,63 @@ def parse_device_spec(spec: str | GPU) -> tuple[GPU, int]:
         return GPU_PRESETS[key], count
     cand: str = raw
     if not os.path.isfile(cand) and os.path.basename(cand) == cand:
+        from importlib.resources import files
+
         leaf: str = cand if cand.endswith(".json") else f"{cand}.json"
         bundled = files("proofline") / "profiles" / leaf
         if bundled.is_file():
             cand = str(bundled)
     if cand.endswith(".json") or os.path.isfile(cand):
-        from proofline.hardware.calibrate import load_profile
-
-        gpu_obj, _, _ = load_profile(cand)
-        return gpu_obj, count
+        return Path(cand), count
     raise KeyError(
         f"unknown GPU/profile {spec!r}; use one of {sorted(GPU_PRESETS)} or a calibrated .json path (optional Nx prefix like 4xh100)"
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceSelection:
+    """A pinned host target. One profile read supplies both rates and identity."""
+
+    gpu: GPU
+    count: int
+    selector: str
+    profile_sha256: str | None = None
+
+    @classmethod
+    def resolve(cls, spec: str | GPU | DeviceSelection) -> DeviceSelection:
+        if isinstance(spec, cls):
+            return spec
+        reference: GPU | Path
+        count: int
+        reference, count = _device_reference(spec)
+        selector: str = spec.name if isinstance(spec, GPU) else str(spec)
+        if isinstance(reference, GPU):
+            return cls(reference, count, selector)
+        from hashlib import sha256
+
+        from proofline.hardware.calibrate import decode_profile_bytes
+
+        contents: bytes = reference.read_bytes()
+        gpu: GPU = decode_profile_bytes(contents, reference)[0]
+        return cls(gpu, count, selector, sha256(contents).hexdigest())
+
+    @property
+    def label(self) -> str:
+        return Path(self.selector).name if self.profile_sha256 else self.selector
+
+
+def parse_device_spec(spec: str | GPU | DeviceSelection) -> tuple[GPU, int]:
+    """Parse a preset, a calibrated profile, an optional fleet count or an existing target."""
+    if isinstance(spec, DeviceSelection):
+        return spec.gpu, spec.count
+    reference: GPU | Path
+    count: int
+    reference, count = _device_reference(spec)
+    if isinstance(reference, GPU):
+        return reference, count
+    from proofline.hardware.calibrate import load_profile
+
+    return load_profile(reference)[0], count
 
 
 @dataclass(frozen=True)

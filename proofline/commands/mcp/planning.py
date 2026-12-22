@@ -49,7 +49,7 @@ class GraphPlan:
 def graph_plan(args: dict[str, Any], policy: dict[str, Any], command: str) -> GraphPlan:
     """Validate all policy dependencies before importing the user model."""
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.graph.meter import _parse_dtype
 
     target: str = _req_nonempty_str(args, "target")

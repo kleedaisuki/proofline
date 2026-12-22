@@ -14,7 +14,7 @@ from proofline.commands.mcp.schema import _b, _s
 from proofline.config import effective_settings
 
 if TYPE_CHECKING:
-    from proofline.commands.application import CheckRequest
+    from proofline.host.analysis import CheckRequest
 
 
 _WORKLOADS: dict[str, NumericFields] = {
@@ -69,7 +69,7 @@ def request_for(
     gpu: str,
     formal_z3: bool = False,
 ) -> CheckRequest:
-    from proofline.commands.application import CheckRequest
+    from proofline.host.analysis import CheckRequest
 
     return CheckRequest(
         target=_req_nonempty_str(args, target),
@@ -83,7 +83,7 @@ def request_for(
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import check
+    from proofline.host.analysis import check
 
     request: CheckRequest = request_for(
         args,

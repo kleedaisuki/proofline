@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import ast
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from proofline.compiler.forge.policy import harness_parameters
 from proofline.config import effective_settings
@@ -28,12 +29,16 @@ def emit_operator_bench_harness(
     """
     options: dict[str, Any] = effective_settings("autoopt")
     dtype = options["dtype"] if dtype is None else dtype
-    wu, it, l2_mb, rtol, atol = harness_parameters(warmup, iters, l2_flush_mb, rtol, atol)
-    cand_ids = [str(c.get("candidate_id", f"cand_{i}")) for i, c in enumerate(candidates)]
+    wu, it, l2_mb, rtol, atol = harness_parameters(
+        warmup, iters, l2_flush_mb, rtol, atol
+    )
+    cand_ids = [
+        str(c.get("candidate_id", f"cand_{i}")) for i, c in enumerate(candidates)
+    ]
 
     code = (
         '"""Proofline AutoOpt Paired Benchmark & FP32 Parity Harness (L2-flushed, interleaved, 95% CI).\n'
-        'Feed each JSON trial entry directly into `proofline autoopt record --state <session.json>`.\n'
+        "Feed each JSON trial entry directly into `proofline autoopt record --state <session.json>`.\n"
         '"""\n'
         "import json\n"
         "import math\n"
@@ -53,8 +58,8 @@ def emit_operator_bench_harness(
         "    meds = sorted(statistics.median(samples[rng.randrange(n)] for _ in range(n)) for _ in range(n_boot))\n"
         "    return [round(meds[int(0.025 * n_boot)], 4), round(meds[int(0.975 * n_boot)], 4)]\n\n"
         "def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup="
-        f"{wu}, iters={it}, l2_flush_mb={l2_mb}, rtol={rtol}, atol={atol}):\n"
-        "    \"\"\"Run FP32 parity check + L2-flushed interleaved timing for one candidate.\"\"\"\n"
+        f"{wu}, iters={it}, l2_flush_mb={l2_mb}, rtol={rtol}, atol={atol}, trial_key=None):\n"
+        '    """Run FP32 parity check + L2-flushed interleaved timing for one candidate."""\n'
         "    use_cuda = torch.cuda.is_available() and any(torch.is_tensor(x) and x.is_cuda for x in inputs)\n"
         "    cuda_dev = next((x.device for x in inputs if torch.is_tensor(x) and x.is_cuda), None)\n"
         "    with torch.no_grad():\n"
@@ -94,6 +99,7 @@ def emit_operator_bench_harness(
         "    med_ref = float(statistics.median(ref_us))\n"
         "    med_cand = float(statistics.median(cand_us))\n"
         "    return {\n"
+        "        **({'trial_key': trial_key} if trial_key is not None else {}),\n"
         "        'ref_median_us': round(med_ref, 4),\n"
         "        'measured_us': round(med_cand, 4),\n"
         "        'measured_ci95_us': _bootstrap_ci95(cand_us),\n"

@@ -28,21 +28,21 @@ Epistemic provenance is strictly separated on every result:
 
 from __future__ import annotations
 
-import math
 import re
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
-from proofline._native import precision as _native
-from proofline._native.pareto import frontier as _frontier
+from proofline._native import precision_selection as _selection
 from proofline._utils import sanitize_json as _sanitize_json
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.config import effective_settings, settings
 from proofline.discovery.accuracy_model import (
+    RecipeError,
     _evaluate_latencies,
-    _evaluate_recipe_error_analytical,
     _sqnr_db_from_rel_err,
+    evaluate_recipe_errors,
 )
 from proofline.discovery.layer_probe import CalibratedLayer, Option, calibrate_layers
 from proofline.discovery.precision_cpu import (
@@ -186,18 +186,6 @@ def _select_recipes_for_family(
     return recipes
 
 
-def _extract_pareto_frontier(points: Sequence[dict[str, Any]], err_key: str) -> list[dict[str, Any]]:
-    """Return 2D non-dominated frontier minimizing `(error, t_total_us)` sorted by ascending error."""
-    # Report the first candidate for an identical objective pair. Display
-    # latencies are quantized to 1e-4 us, so ties are exact in this domain.
-    unique: dict[tuple[float, float], dict[str, Any]] = {}
-    for point in points:
-        if not point["overflow_risk"] and point.get(err_key) is not None:
-            unique.setdefault((point[err_key], point["t_total_us"]), point)
-    rows: list[tuple[float, float]] = list(unique)
-    return [unique[row] for row in sorted(rows[i] for i in _frontier(rows))]
-
-
 def analyze_operator_pareto(
     op_family: str,
     gpu: str | GPU | None = None,
@@ -297,36 +285,36 @@ def analyze_operator_pareto(
 
     evaluated: list[dict[str, Any]] = []
     latencies: list[dict[str, Any]] = _evaluate_latencies(recipes, cost, dev, spec)
-    for rec, lat in zip(recipes, latencies, strict=True):
-        err = _evaluate_recipe_error_analytical(
-            rec,
-            cost,
-            reduction_len=red_len,
-            input_bound=in_bnd,
-            outlier_ratio=out_r,
-            condition_number=cond,
-            sparsity_calibrated=sparsity_calibrated,
-            head_dim=head_dim,
-        )
+    estimates: list[RecipeError] = evaluate_recipe_errors(
+        recipes,
+        cost,
+        reduction_len=red_len,
+        input_bound=in_bnd,
+        outlier_ratio=out_r,
+        condition_number=cond,
+        sparsity_calibrated=sparsity_calibrated,
+        head_dim=head_dim,
+    )
+    for rec, lat, err in zip(recipes, latencies, estimates, strict=True):
         emp = (
             _simulate_operator_cpu(rec, fam, spec, input_bound=in_bnd, outlier_ratio=out_r, seed=seed_i)
             if verify_cpu
             else None
         )
-        ovf = bool(err["overflow_risk"]) or bool(emp and emp.get("overflow_detected"))
-        reasons = list(err["cliff_reasons"])
-        if emp and emp.get("overflow_detected") and not err["overflow_risk"]:
+        ovf = bool(err.overflow_risk) or bool(emp and emp.get("overflow_detected"))
+        reasons = list(err.cliff_reasons)
+        if emp and emp.get("overflow_detected") and not err.overflow_risk:
             reasons.append("CPU_EMPIRICAL_NAN_OR_INF")
 
         active_err: float | None
         if ovf:
             active_err = None
         elif mode == "worst_case":
-            active_err = err["worst_case_rel_err"]
+            active_err = err.worst_case
         elif mode == "empirical_rms" and emp is not None:
             active_err = emp["rms_rel_err"]
         else:
-            active_err = err["typical_rms_rel_err"]
+            active_err = err.rms
 
         evaluated.append(
             {
@@ -353,9 +341,9 @@ def analyze_operator_pareto(
                 "q_mb": lat["q_mb"],
                 "overflow_risk": ovf,
                 "cliff_reasons": reasons,
-                "typical_rms_rel_err": err["typical_rms_rel_err"],
-                "worst_case_rel_err": err["worst_case_rel_err"],
-                "est_sqnr_db": err["est_sqnr_db"],
+                "typical_rms_rel_err": err.rms,
+                "worst_case_rel_err": err.worst_case,
+                "est_sqnr_db": err.sqnr_db,
                 "empirical_cpu": emp,
                 "active_error": active_err,
                 "active_sqnr_db": _sqnr_db_from_rel_err(active_err),
@@ -376,19 +364,19 @@ def analyze_operator_pareto(
         p["speedup_vs_fp32_x"] = round(fp32_us / t_u, 4)
         p["speedup_vs_bf16_x"] = round(bf16_us / t_u, 4)
 
-    frontier = _extract_pareto_frontier(evaluated, "active_error")
+    queries: list[float] = budgets if query_budget is None else [*budgets, query_budget]
+    selection: _selection.RecipeSelection = _selection.select_recipes(
+        [(row["active_error"], row["t_total_us"]) for row in evaluated], queries
+    )
+    frontier: list[dict[str, Any]] = [evaluated[i] for i in selection.frontier]
     frontier_ids = {p["recipe_id"] for p in frontier}
     for p in evaluated:
         p["on_pareto_frontier"] = p["recipe_id"] in frontier_ids
 
     cliff_rejected = [p for p in evaluated if p["overflow_risk"]]
 
-    def _pick_for_budget(eps: float) -> dict[str, Any]:
-        feasible = [
-            p for p in evaluated
-            if (not p["overflow_risk"]) and p["active_error"] is not None and float(p["active_error"]) <= eps
-        ]
-        if not feasible:
+    def _recommendation(eps: float, index: int | None) -> dict[str, Any]:
+        if index is None:
             return {
                 "max_rel_error": eps,
                 "min_sqnr_db": _sqnr_db_from_rel_err(eps),
@@ -402,7 +390,7 @@ def analyze_operator_pareto(
                 "binding": None,
                 "autoopt_override": None,
             }
-        best = min(feasible, key=lambda p: (float(p["t_total_us"]), float(p["active_error"])))
+        best: dict[str, Any] = evaluated[index]
         return {
             "max_rel_error": eps,
             "min_sqnr_db": _sqnr_db_from_rel_err(eps),
@@ -420,8 +408,11 @@ def analyze_operator_pareto(
             "autoopt_override": best["autoopt_override"],
         }
 
-    regime_table = [_pick_for_budget(b) for b in budgets]
-    requested = _pick_for_budget(query_budget) if query_budget is not None else None
+    regime_table: list[dict[str, Any]] = [
+        _recommendation(eps, index)
+        for eps, index in zip(queries, selection.recommendations, strict=True)
+    ]
+    requested: dict[str, Any] | None = regime_table.pop() if query_budget is not None else None
 
     return _sanitize_json({
         "kind": "operator_accuracy_pareto",
@@ -450,19 +441,6 @@ def analyze_operator_pareto(
 # ---------------------------------------------------------------------------
 # 6. Whole-Model Per-Layer Mixed-Precision Knapsack Solver (CPU Ref Verified)
 # ---------------------------------------------------------------------------
-
-
-def _allocate(
-    layer_options: Sequence[Sequence[Option]],
-    budgets: Sequence[float],
-    buckets: int,
-) -> list[list[int] | None]:
-    """Cross the native boundary once for all requested accuracy budgets."""
-    return _native.allocate(
-        [[(o["weighted_err"], o["t_total_us"]) for o in layer] for layer in layer_options],
-        budgets,
-        buckets,
-    )
 
 
 def solve_mixed_precision_pareto(
@@ -529,164 +507,113 @@ def solve_mixed_precision_pareto(
         layer_options: list[list[Option]] = [layer.options for layer in captured]
         layer_summaries: list[dict[str, Any]] = [layer.summary for layer in captured]
 
-        def _cast_boundary_us(chosen_opts: Sequence[Option]) -> float:
-            if not include_cast_boundary_cost or len(chosen_opts) < 2:
-                return 0.0
-            extra_us = 0.0
-            for i in range(len(chosen_opts) - 1):
-                if chosen_opts[i]["recipe_id"] != chosen_opts[i + 1]["recipe_id"]:
-                    # Fused epilogue cast/quant cost modeled as a fraction of activation byte traffic at HBM BW (or minimal register tax)
-                    act_b = float(captured[i].out_elems) * max(float(chosen_opts[i]["act_bytes"]), float(chosen_opts[i + 1]["act_bytes"]))
-                    extra_us += (search.cast_traffic_ratio * act_b / max(dev.BW, 1.0)) * 1e6
-            return extra_us
+        recipe_indices: dict[str, int] = {
+            recipe.recipe_id: i for i, recipe in enumerate(layer_recipes)
+        }
+        session: _selection.PrecisionSession = _selection.start(
+            [
+                (
+                    layer.out_elems,
+                    [
+                        (
+                            recipe_indices[option["recipe_id"]],
+                            option["weighted_err"],
+                            option["t_total_us"],
+                            option["act_bytes"],
+                        )
+                        for option in layer.options
+                    ],
+                )
+                for layer in captured
+            ],
+            recipe_count=len(layer_recipes),
+            budgets=budgets,
+            buckets=search.buckets,
+            bandwidth=dev.BW,
+            cast_traffic_ratio=search.cast_traffic_ratio if include_cast_boundary_cost else 0.0,
+            verify=verify_end_to_end_cpu,
+            tighten=auto_tighten,
+        )
 
-        fp32_total_us = sum(ls["fp32_us"] for ls in layer_summaries)
+        # Only the host knows how to execute a live PyTorch model. All trial
+        # choices and transitions, including the final replay, belong to C++.
+        observations: dict[int, dict[str, Any]] = {}
+        trial: _selection.PrecisionTrial | None
+        while (trial := session.pending()) is not None:
+            rmap: dict[str, AccuracyRecipe] = {
+                layer.name: recipe_by_id[layer.options[choice]["recipe_id"]]
+                for layer, choice in zip(captured, trial.assignment, strict=True)
+            }
+            output: Any = _extract_primary_tensor(
+                _run_module_with_layer_recipes_cpu(model, sample_input, rmap)
+            )
+            metrics: dict[str, Any] = _compute_empirical_metrics_torch(y_ref, output)
+            observations[trial.id] = metrics
+            session.observe(
+                trial.id,
+                None if metrics["overflow_detected"] else metrics["rms_rel_err"],
+            )
 
-        # Step 4: Evaluate Uniform-Precision Baselines (same recipe on every layer)
+        fp32_total_us: float = sum(ls["fp32_us"] for ls in layer_summaries)
         uniform_results: list[dict[str, Any]] = []
-        for rec in layer_recipes:
-            rid = rec.recipe_id
-            per_l = [next((o for o in opts if o["recipe_id"] == rid), None) for opts in layer_options]
-            if any(o is None for o in per_l):
-                continue
-            t_u = sum(float(o["t_total_us"]) for o in per_l if o is not None)
-            est_e = sum(float(o["weighted_err"]) for o in per_l if o is not None)
-            emp_e2e: dict[str, Any] | None = None
-            if verify_end_to_end_cpu:
-                rmap = {captured[i].name: rec for i in range(len(captured))}
-                y_u = _extract_primary_tensor(_run_module_with_layer_recipes_cpu(model, sample_input, rmap))
-                emp_e2e = _compute_empirical_metrics_torch(y_ref, y_u)
-                u_rms = emp_e2e.get("rms_rel_err")
-                if emp_e2e.get("overflow_detected") or u_rms is None or not math.isfinite(float(u_rms)):
-                    continue
-            eff_e = float(emp_e2e["rms_rel_err"]) if emp_e2e is not None else est_e
+        for uniform in session.uniforms:
+            rec: AccuracyRecipe = layer_recipes[uniform.recipe]
+            empirical: dict[str, Any] | None = (
+                observations[uniform.trial] if uniform.trial is not None else None
+            )
             uniform_results.append(
                 {
-                    "recipe_id": rid,
+                    "recipe_id": rec.recipe_id,
                     "label": rec.label,
-                    "t_total_us": round(t_u, 4),
-                    "speedup_vs_fp32_x": round(fp32_total_us / max(t_u, 1e-12), 4),
-                    "predicted_err": float(f"{est_e:.6g}"),
-                    "measured_e2e_rms_rel_err": emp_e2e["rms_rel_err"] if emp_e2e else None,
-                    "measured_e2e_sqnr_db": emp_e2e["sqnr_db"] if emp_e2e else None,
-                    "effective_err": float(f"{eff_e:.6g}"),
+                    "t_total_us": uniform.latency_us,
+                    "speedup_vs_fp32_x": round(fp32_total_us / max(uniform.latency_us, 1e-12), 4),
+                    "predicted_err": uniform.predicted_error,
+                    "measured_e2e_rms_rel_err": empirical["rms_rel_err"] if empirical else None,
+                    "measured_e2e_sqnr_db": empirical["sqnr_db"] if empirical else None,
+                    "effective_err": uniform.effective_error,
                 }
             )
-
-        # Step 5: Solve Mixed-Precision MCKP for each budget + CPU E2E verification & auto-tightening
         mixed_solutions: list[dict[str, Any]] = []
-        assignments: list[list[int] | None] = _allocate(layer_options, budgets, search.buckets)
-        for eps, choice_idx in zip(budgets, assignments, strict=True):
-            # Best feasible uniform recipe at this budget
-            feas_u = [u for u in uniform_results if float(u["effective_err"]) <= eps]
-            best_u = min(feas_u, key=lambda u: float(u["t_total_us"])) if feas_u else None
-
+        for allocation in session.allocations:
+            eps: float = allocation.budget
+            choice_idx: list[int] | None = allocation.assignment
             if choice_idx is None:
-                if best_u is not None:
-                    u_rid = best_u["recipe_id"]
-                    choice_idx = [
-                        next(k for k, o in enumerate(layer_options[i]) if o["recipe_id"] == u_rid)
-                        for i in range(len(captured))
-                    ]
-                else:
-                    mixed_solutions.append(
-                        {
-                            "max_rel_error": eps,
-                            "min_sqnr_db": _sqnr_db_from_rel_err(eps),
-                            "feasible": False,
-                            "t_total_us": None,
-                            "speedup_vs_fp32_x": None,
-                            "best_uniform_recipe_id": None,
-                            "best_uniform_us": None,
-                            "mixed_vs_uniform_speedup_x": None,
-                            "layer_assignments": [],
-                        }
-                    )
-                    continue
-
-            tighten_steps = 0
-            e2e_metrics: dict[str, Any] | None = None
-            if verify_end_to_end_cpu:
-                while True:
-                    rmap = {captured[i].name: recipe_by_id[layer_options[i][choice_idx[i]]["recipe_id"]] for i in range(len(captured))}
-                    y_m = _extract_primary_tensor(_run_module_with_layer_recipes_cpu(model, sample_input, rmap))
-                    e2e_metrics = _compute_empirical_metrics_torch(y_ref, y_m)
-                    m_err = e2e_metrics.get("rms_rel_err")
-                    if (
-                        (not auto_tighten)
-                        or (
-                            (not e2e_metrics.get("overflow_detected"))
-                            and m_err is not None
-                            and math.isfinite(float(m_err))
-                            and float(m_err) <= eps
-                        )
-                    ):
-                        break
-                    # Upgrade the layer with highest error reduction per microsecond of latency cost
-                    best_upgrade: tuple[float, int, int] | None = None
-                    for i in range(len(captured)):
-                        ci = choice_idx[i]
-                        if ci <= 0:
-                            continue
-                        cur_o = layer_options[i][ci]
-                        for ni in range(ci - 1, -1, -1):
-                            new_o = layer_options[i][ni]
-                            err_drop = cur_o["weighted_err"] - new_o["weighted_err"]
-                            lat_inc = max(1e-6, new_o["t_total_us"] - cur_o["t_total_us"])
-                            if err_drop > 1e-12:
-                                score = err_drop / lat_inc
-                                if best_upgrade is None or score > best_upgrade[0]:
-                                    best_upgrade = (score, i, ni)
-                                break
-                    if best_upgrade is None:
-                        break
-                    _, up_l, up_idx = best_upgrade
-                    choice_idx[up_l] = up_idx
-                    tighten_steps += 1
-
-            chosen_opts = [layer_options[i][choice_idx[i]] for i in range(len(captured))]
-            cast_us = _cast_boundary_us(chosen_opts)
-            t_mix = sum(float(o["t_total_us"]) for o in chosen_opts) + cast_us
-            pred_err = sum(float(o["weighted_err"]) for o in chosen_opts)
-
-            # Ensure mixed solution never loses to a valid uniform baseline (monotone optimality guarantee!)
-            mix_failed_e2e = verify_end_to_end_cpu and (
-                e2e_metrics is None
-                or bool(e2e_metrics.get("overflow_detected"))
-                or e2e_metrics.get("rms_rel_err") is None
-                or not math.isfinite(float(e2e_metrics["rms_rel_err"]))
-                or float(e2e_metrics["rms_rel_err"]) > eps
+                mixed_solutions.append(
+                    {
+                        "max_rel_error": eps,
+                        "min_sqnr_db": _sqnr_db_from_rel_err(eps),
+                        "feasible": False,
+                        "t_total_us": None,
+                        "speedup_vs_fp32_x": None,
+                        "best_uniform_recipe_id": None,
+                        "best_uniform_us": None,
+                        "mixed_vs_uniform_speedup_x": None,
+                        "layer_assignments": [],
+                    }
+                )
+                continue
+            best_u: dict[str, Any] | None = (
+                uniform_results[allocation.best_uniform]
+                if allocation.best_uniform is not None else None
             )
-            if best_u is not None and (t_mix > float(best_u["t_total_us"]) + 1e-9 or (auto_tighten and mix_failed_e2e)):
-                u_rid = best_u["recipe_id"]
-                u_idx = [next(k for k, o in enumerate(layer_options[i]) if o["recipe_id"] == u_rid) for i in range(len(captured))]
-                chosen_opts = [layer_options[i][u_idx[i]] for i in range(len(captured))]
-                cast_us = 0.0
-                t_mix = float(best_u["t_total_us"])
-                pred_err = float(best_u["predicted_err"])
-                if verify_end_to_end_cpu:
-                    rmap = {captured[i].name: recipe_by_id[u_rid] for i in range(len(captured))}
-                    y_m = _extract_primary_tensor(_run_module_with_layer_recipes_cpu(model, sample_input, rmap))
-                    e2e_metrics = _compute_empirical_metrics_torch(y_ref, y_m)
-
-            verified_pass = True if not verify_end_to_end_cpu else (
-                e2e_metrics is not None
-                and (not e2e_metrics.get("overflow_detected"))
-                and e2e_metrics.get("rms_rel_err") is not None
-                and math.isfinite(float(e2e_metrics["rms_rel_err"]))
-                and float(e2e_metrics["rms_rel_err"]) <= eps
+            chosen_opts: list[Option] = [
+                options[choice] for options, choice in zip(layer_options, choice_idx, strict=True)
+            ]
+            t_mix: float = allocation.latency_us
+            e2e_metrics: dict[str, Any] | None = (
+                observations[allocation.trial] if allocation.trial is not None else None
             )
             mixed_solutions.append(
                 {
                     "max_rel_error": eps,
                     "min_sqnr_db": _sqnr_db_from_rel_err(eps),
-                    "feasible": bool(verified_pass),
+                    "feasible": allocation.feasible,
                     "t_total_us": round(t_mix, 4),
-                    "cast_boundary_us": round(cast_us, 4),
+                    "cast_boundary_us": round(allocation.cast_us, 4),
                     "speedup_vs_fp32_x": round(fp32_total_us / max(t_mix, 1e-12), 4),
-                    "predicted_linear_err": float(f"{pred_err:.6g}"),
+                    "predicted_linear_err": float(f"{allocation.predicted_error:.6g}"),
                     "measured_e2e_cpu": e2e_metrics,
-                    "tighten_steps": tighten_steps,
+                    "tighten_steps": allocation.tighten_steps,
                     "best_uniform_recipe_id": best_u["recipe_id"] if best_u else None,
                     "best_uniform_us": best_u["t_total_us"] if best_u else None,
                     "mixed_vs_uniform_speedup_x": round(float(best_u["t_total_us"]) / max(t_mix, 1e-12), 4) if best_u else None,

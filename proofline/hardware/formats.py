@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from proofline._native.profile import FormatPolicy, ResourceProfile
 from proofline.config import Catalog, current_config, settings
 
 if TYPE_CHECKING:
@@ -20,7 +21,11 @@ if TYPE_CHECKING:
 
 _RATE_FIELDS = ("F", "F_fp32", "F_tf32", "F_fp8", "F_fp4", "F_int8", "F_sfu")
 _FLAGS = ("supports_bf16", "supports_fp8", "supports_fp4")
-_MULTIPLIERS = ("fp16_accum_multiplier", "sfu_approx_multiplier", "sparse_24_multiplier")
+_MULTIPLIERS = (
+    "fp16_accum_multiplier",
+    "sfu_approx_multiplier",
+    "sparse_24_multiplier",
+)
 
 
 @dataclass(frozen=True)
@@ -154,8 +159,17 @@ def validate_catalogs() -> None:
         raise ValueError(f"defaults.analysis.dtype: unknown format {dtype!r}")
 
 
-def _compile_rates() -> Callable[[GPU, Any, bool], float]:
-    """Lower the policy once and scope all accelerators to its owning configuration."""
+@dataclass(frozen=True, slots=True)
+class _Rates:
+    # Freeze references as one entry so concurrent lookups never see mixed profiles.
+    device: GPU
+    profile: ResourceProfile
+    dense: dict[str, float]
+    sparse: dict[str, float]
+
+
+def _compile_rates() -> Callable[[GPU], _Rates]:
+    """Pin one format policy per configuration; resolve each physical device once."""
     from proofline._native import hardware
 
     policies: dict[str, list[hardware.RateRule]] = {
@@ -165,49 +179,43 @@ def _compile_rates() -> Callable[[GPU, Any, bool], float]:
         ]
         for spec in FORMATS.values()
     }
-    sparse_formats: set[str] = {spec.name for spec in FORMATS.values() if spec.sparse}
-    plan: hardware.RatePlan = hardware.RatePlan(policies)
-
-    aliases: dict[str, NumericFormat] = current_config().memoize(_aliases)
+    policy: FormatPolicy = FormatPolicy(
+        hardware.RatePlan(policies),
+        {spec.name: (spec.storage_bytes, spec.sparse) for spec in FORMATS.values()},
+        {key: spec.name for key, spec in current_config().memoize(_aliases).items()},
+    )
 
     @lru_cache(maxsize=256)
-    def resolve(device: GPU) -> tuple[GPU, dict[str, float], dict[str, float]]:
+    def resolve(device: GPU, source: str) -> _Rates:
         channels: dict[str, float] = {
             k: getattr(device, k)
             for k in (*_RATE_FIELDS, *_FLAGS, *_MULTIPLIERS)
             if getattr(device, k) is not None
         }
-        dense: dict[str, float] = plan.evaluate(channels, device.F)
-        for key, rate in device.format_rates:
-            dense[aliases[key].name if key in aliases else key] = rate
-        for key, spec in aliases.items():
-            dense[key] = dense[spec.name]
-        sparse_factor: float = max(1.0, device.sparse_24_multiplier)
-        sparse: dict[str, float] = {
-            name: value * sparse_factor
-            if name not in aliases or aliases[name].name in sparse_formats
-            else value
-            for name, value in dense.items()
-        }
-        return device, dense, sparse
+        profile: ResourceProfile = policy.resolve(device, source, channels)
+        return _Rates(device, profile, *profile.rate_tables())
 
-    # A graph queries the same frozen device repeatedly. Keep its identity and
-    # both tables in a single tuple to avoid hashing all fields at every node.
-    recent: tuple[GPU, dict[str, float], dict[str, float]] | None = None
+    # Avoid hashing a large device record at every occurrence of an operator.
+    recent: _Rates | None = None
 
-    def lookup(device: GPU, dtype: Any, sparse: bool) -> float:
+    def lookup(device: GPU) -> _Rates:
         nonlocal recent
-        entry: tuple[GPU, dict[str, float], dict[str, float]] | None = recent
-        if entry is None or entry[0] is not device:
-            entry = recent = resolve(device)
-        rates: dict[str, float] = entry[2 if sparse else 1]
-        if isinstance(dtype, str) and dtype in rates:
-            return rates[dtype]
-        fallback: float = device.F * max(1.0, device.sparse_24_multiplier) if sparse else device.F
-        return rates.get(_token(dtype), fallback)
+        entry: _Rates | None = recent
+        if entry is None or entry.device is not device:
+            entry = recent = resolve(device, getattr(device, "_resource_source", "supplied"))
+        return entry
 
     return lookup
 
 
+def resource_profile(device: GPU) -> ResourceProfile:
+    """Snapshot effective rates and capacities under the current format policy."""
+    return current_config().memoize(_compile_rates)(device).profile
+
+
 def peak_flops(device: GPU, dtype: Any, sparse_24: bool) -> float:
-    return current_config().memoize(_compile_rates)(device, dtype, sparse_24)
+    entry: _Rates = current_config().memoize(_compile_rates)(device)
+    rates: dict[str, float] = entry.sparse if sparse_24 else entry.dense
+    if isinstance(dtype, str) and dtype in rates:
+        return rates[dtype]
+    return entry.profile.peak_flops(_token(dtype), sparse_24)

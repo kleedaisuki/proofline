@@ -1,34 +1,31 @@
 """Fusion planning: attention backward."""
+
 from __future__ import annotations
 
 import math
 from dataclasses import asdict
 from typing import Any
 
+from proofline._native import attention_backward as native
+from proofline.compiler.fusion.attention_contract import (
+    AttentionTrace,
+    FlashTarget,
+    attention_trace,
+    flash_target,
+)
 from proofline.compiler.fusion.contracts import (
     KernelContract,
     _fmt_mb,
     _fmt_shape,
-    _max_warps_per_sm,
 )
 from proofline.compiler.fusion.partial_reductions import (
     GradientReductions,
     PartialGradient,
 )
-from proofline.compiler.fusion.policy import (
-    AttentionSearch,
-    attention_search,
-    fits_l2,
-    register_risk,
-)
+from proofline.compiler.fusion.policy import AttentionPolicy, fits_l2
 from proofline.config import settings
-from proofline.graph.autodiff_bounds import (
-    OpNode,
-    _hong_kung_sdpa_io,
-)
-from proofline.graph.custom_ops import _windowed_valid_pairs
-from proofline.graph.operator_policy import work
-from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
+from proofline.graph.ir import OpNode
+from proofline.hardware.arch_specs import ArchCapability
 from proofline.hardware.devices import GPU
 
 
@@ -41,7 +38,12 @@ def _solve_flash_attention_backward_contracts(
     knodes: list[OpNode],
     *,
     max_regs_per_thread: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, float]], dict[str, str]]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, dict[str, float]],
+    dict[str, str],
+]:
     """Synthesize FlashAttention backward contracts: explicit `B_K*_prep` (D=rowsum(dO*O)), `B_K*_bwd`,
     and deterministic partial-reduction kernels (`B_K*_dq_reduce`, `B_K*_kv_reduce`, `B_K*_mask_reduce`).
 
@@ -56,113 +58,82 @@ def _solve_flash_attention_backward_contracts(
     kv_red_id = f"B_{kid_f}_kv_reduce"
     mask_red_id = f"B_{kid_f}_mask_reduce"
 
-    batch_prod = max(0, int(attn.get("batch", 1)))
-    b_h = max(0, int(attn.get("b_heads", 0)))
-    h_q = max(0, int(attn.get("h_q", 0)))
-    h_kv = max(0, int(attn.get("h_kv", h_q)))
-    h_k = max(0, int(attn.get("h_k", h_kv)))
-    h_v = max(0, int(attn.get("h_v", h_kv)))
-    kv_heads_total = max(0, int(attn.get("kv_heads_total", batch_prod * h_kv if h_kv > 0 else b_h)))
-    k_heads_total = max(0, int(attn.get("k_heads_total", kv_heads_total)))
-    v_heads_total = max(0, int(attn.get("v_heads_total", kv_heads_total)))
-    n_q = max(0, int(attn.get("n_q", 0)))
-    n_kv = max(0, int(attn.get("n_kv", 0)))
-    d_qk = max(0, int(attn.get("d_qk", 0)))
-    d_v = max(0, int(attn.get("d_v", 0)))
-    is_causal = bool(attn.get("is_causal", False))
-    causal_alignment = str(attn.get("causal_alignment", "top_left"))
-    ws_raw = attn.get("window_size")
-    window_size = (
-        (int(ws_raw[0]), int(ws_raw[1]))
-        if isinstance(ws_raw, (tuple, list)) and len(ws_raw) == 2
-        else (-1, -1)
+    target: FlashTarget = flash_target(device, dtype)
+    trace: AttentionTrace = attention_trace(attn, b_elem, backward=True)
+    cap: ArchCapability = target.capability
+    selection: AttentionPolicy = target.policy
+    dims, storage, mods, window_size = trace.inputs
+    batch_prod, b_h, h_q, h_k, h_v, n_q, n_kv, d_qk, d_v, _, _ = dims
+    q_shape_str, k_shape_str, v_shape_str, o_shape_str = trace.labels
+    h_kv, layout, causal_alignment, dropout_p = (
+        trace.h_kv,
+        trace.layout,
+        trace.alignment,
+        trace.dropout,
     )
-    has_bias = bool(attn.get("has_bias", False))
-    has_attn_mask = bool(attn.get("has_attn_mask", False))
-    attn_mask_bytes = float(attn.get("attn_mask_bytes", 0.0))
-    attn_mask_is_float = bool(attn.get("attn_mask_is_float", has_bias))
-    attn_mask_is_bool = bool(attn.get("attn_mask_is_bool", False))
-    attn_mask_carries_grad = bool(attn.get("attn_mask_carries_grad", False))
-    attn_mask_shape = attn.get("attn_mask_shape")
-    dropout_p = float(attn.get("dropout_p", 0.0))
-    scale_val = attn.get("scale", None)
-    softcap_val = attn.get("softcap", None)
-    has_softcap = bool(attn.get("has_softcap", False) or softcap_val is not None)
-    score_ops = list(attn.get("score_ops") or ())
-    layout = str(attn.get("layout", "bhsd"))
+    is_causal, has_bias, has_attn_mask = mods.causal, mods.bias, mods.mask
+    attn_mask_bytes: float = storage.mask
+    scale_val: Any = attn.get("scale")
+    softcap_val: Any = attn.get("softcap")
+    score_ops: list[Any] = list(attn.get("score_ops") or ())
+    register_limit: int = cap.max_regs_per_thread_hw
+    l2_b: float = float(device.l2_bytes)
+    unequal_kv_heads: bool = h_k != h_v
+    has_softcap: bool = mods.softcap
+    attn_mask_shape: Any = attn.get("attn_mask_shape")
     q_sh: tuple[int, ...] = tuple(attn.get("q_shape") or ())
-    k_sh = attn.get("k_shape")
-    v_sh = attn.get("v_shape")
-    o_sh = attn.get("out_shape")
-    source = str(attn.get("source", "manual_unfused_attention"))
-
-    q_needs_grad = bool(attn.get("q_carries_grad", True))
-    k_needs_grad = bool(attn.get("k_carries_grad", True))
-    v_needs_grad = bool(attn.get("v_carries_grad", True))
-    if layout == "qkvpacked":
-        k_needs_grad = q_needs_grad
-        v_needs_grad = q_needs_grad
-    has_trainable_bias = bool(has_bias and attn_mask_carries_grad)
-    has_mask_grad = bool(
-        (has_attn_mask and attn_mask_is_float and (not attn_mask_is_bool) and attn_mask_carries_grad)
-        or has_trainable_bias
+    lse_shape = (
+        [max(1, batch_prod), max(1, h_q), n_q]
+        if (batch_prod * h_q == b_h and b_h > 0)
+        else [b_h, n_q]
     )
-    mask_grad_b = attn_mask_bytes if has_mask_grad else 0.0
-    mask_lbl_base = "dBias" if has_trainable_bias else "dMask"
-
-    gqa_k = (h_q // h_k) if (h_q > 0 and h_k > 0 and h_q % h_k == 0) else 1
-    gqa_v = (h_q // h_v) if (h_q > 0 and h_v > 0 and h_q % h_v == 0) else 1
-    gqa_group = gqa_k if h_k == h_v else max(gqa_k, gqa_v)
-    unequal_kv_heads = bool(h_k != h_v)
-
-    f_tc = float(device.peak_flops(dtype))
-    f_alu = float(device.peak_flops("fp32"))
-    f_sfu = float(device.sfu_flops())
-    bw = float(device.BW)
-    tau_g = float(device.tau_graph)
-    l2_b = float(device.l2_bytes)
-    n_sm = max(1, int(device.sm_count))
-    max_warps_sm = float(_max_warps_per_sm(device))
-    smem_limit_b = float(device.smem_per_sm_kb) * 1024.0
-    reg_file_words = int(float(device.regfile_per_sm_kb) * 1024.0 / 4.0)
-    hbm_fast_bytes = max(float(device.sram_bytes), float(device.sm_sram_bytes))
-
-    q_shape_str = _fmt_shape(q_sh) if q_sh else _fmt_shape((batch_prod, h_q, n_q, d_qk))
-    k_shape_str = _fmt_shape(k_sh) if k_sh else _fmt_shape((batch_prod, h_k, n_kv, d_qk))
-    v_shape_str = _fmt_shape(v_sh) if v_sh else _fmt_shape((batch_prod, h_v, n_kv, d_v))
-    o_shape_str = _fmt_shape(o_sh) if o_sh else _fmt_shape((batch_prod, h_q, n_q, d_v))
-    lse_shape = [max(1, batch_prod), max(1, h_q), n_q] if (batch_prod * h_q == b_h and b_h > 0) else [b_h, n_q]
     lse_shape_str = _fmt_shape(lse_shape)
-    lse_bytes = float(b_h * n_q) * 4.0
 
-    q_bytes = float(math.prod(int(s) for s in q_sh)) * b_elem if q_sh else float(b_h * n_q * d_qk) * b_elem
-    k_bytes = float(math.prod(int(s) for s in k_sh)) * b_elem if k_sh else float(k_heads_total * n_kv * d_qk) * b_elem
-    v_bytes = float(math.prod(int(s) for s in v_sh)) * b_elem if v_sh else float(v_heads_total * n_kv * d_v) * b_elem
-    o_bytes = float(math.prod(int(s) for s in o_sh)) * b_elem if o_sh else float(b_h * n_q * d_v) * b_elem
+    plan: native.BackwardPlan = native.plan(
+        target.native,
+        trace.inputs,
+        mask_shape=tuple(int(s) for s in (attn_mask_shape or ())),
+        grad=(
+            bool(attn.get("q_carries_grad", True)),
+            bool(attn.get("k_carries_grad", True)),
+            bool(attn.get("v_carries_grad", True)),
+            bool(attn.get("attn_mask_carries_grad", False)),
+        ),
+        baseline_bytes=sum(nd.Q_bwd_store for nd in knodes),
+        baseline_kernels=len(knodes),
+        max_registers=max_regs_per_thread,
+        backward_ratio=settings("graph")["sdpa_backward_ratio"],
+    )
+    q_needs_grad, k_needs_grad, v_needs_grad = (
+        plan.active.query,
+        plan.active.key,
+        plan.active.value,
+    )
+    has_mask_grad: bool = plan.active.mask
+    mask_grad_b: float = attn_mask_bytes if has_mask_grad else 0.0
+    mask_lbl_base: str = "dBias" if has_bias and has_mask_grad else "dMask"
+    gqa_k, gqa_v = plan.key_group, plan.value_group
+    gqa_group: int = max(gqa_k, gqa_v)
 
-    # Empty attention zero-dim guard: charge zero-init writes for every nonempty trainable gradient destination (including mask/bias)!
-    if b_h == 0 or n_q == 0 or n_kv == 0 or d_v == 0:
-        empty_write_b = 0.0
+    if plan.empty:
+        empty_write_b: float = plan.empty_write_bytes
+        t_empty_us: float = plan.empty_us
         empty_outs: list[str] = []
         if layout == "qkvpacked":
             if q_needs_grad:
-                empty_write_b += q_bytes if q_bytes > 0.0 else 0.0
                 empty_outs.append(f"dQKV {q_shape_str}")
         else:
             if q_needs_grad:
-                empty_write_b += q_bytes if q_bytes > 0.0 else 0.0
                 empty_outs.append(f"dQ {q_shape_str}")
             if k_needs_grad:
-                empty_write_b += k_bytes if k_bytes > 0.0 else 0.0
                 empty_outs.append(f"dK {k_shape_str}")
             if v_needs_grad:
-                empty_write_b += v_bytes if v_bytes > 0.0 else 0.0
                 empty_outs.append(f"dV {v_shape_str}")
         if has_mask_grad:
-            empty_write_b += mask_grad_b if mask_grad_b > 0.0 else 0.0
             m_sh_e = _fmt_shape(attn_mask_shape) if attn_mask_shape else ""
-            empty_outs.append(f"{mask_lbl_base} {m_sh_e} ({_fmt_mb(mask_grad_b)})".replace("  ", " "))
-        t_empty_us = max(empty_write_b / bw, tau_g) * 1e6
+            empty_outs.append(
+                f"{mask_lbl_base} {m_sh_e} ({_fmt_mb(mask_grad_b)})".replace("  ", " ")
+            )
         empty_note = (
             f"Empty attention tensor (zero-length dimension): zero FLOPs; zero-initializes nonempty gradient "
             f"destinations ({_fmt_mb(empty_write_b)} HBM writes)."
@@ -171,15 +142,23 @@ def _solve_flash_attention_backward_contracts(
         )
         empty_bwd = KernelContract(
             kernel_id=bwd_id,
-            title="FlashAttention Backward (Empty Zero-Init)" if empty_write_b > 0.0 else "FlashAttention Backward (Empty Tensor No-Op)",
+            title="FlashAttention Backward (Empty Zero-Init)"
+            if empty_write_b > 0.0
+            else "FlashAttention Backward (Empty Tensor No-Op)",
             backend="triton_flash_attn_bwd",
             op_ids=list(fkc.op_ids),
             op_names=["flash_attention_bwd"],
             inputs=[f"dO {o_shape_str}"],
             outputs=empty_outs,
             tile_config={
-                "B_r": 0, "B_c": 0, "d_qk": d_qk, "d_v": d_v, "n_q": n_q, "n_kv": n_kv,
-                "gqa_group": gqa_group, "has_mask_grad": has_mask_grad,
+                "B_r": 0,
+                "B_c": 0,
+                "d_qk": d_qk,
+                "d_v": d_v,
+                "n_q": n_q,
+                "n_kv": n_kv,
+                "gqa_group": gqa_group,
+                "has_mask_grad": has_mask_grad,
                 "emitted_cotangent_tids": [],
             },
             est_smem_kb=0.0,
@@ -194,14 +173,24 @@ def _solve_flash_attention_backward_contracts(
             T_unfused_us=round(t_empty_us, 3),
             T_fused_us=round(t_empty_us, 3),
             notes=[empty_note],
-            fp_error_bound={"status": "unavailable", "reason": "empty attention tensor", "dtype": str(dtype)},
+            fp_error_bound={
+                "status": "unavailable",
+                "reason": "empty attention tensor",
+                "dtype": str(dtype),
+            },
         )
         raw_w_empty = {
             bwd_id: {
-                "w_tc": 0.0, "w_alu": 0.0, "w_sfu": 0.0,
-                "w_tc_unfused": 0.0, "w_alu_unfused": 0.0, "w_sfu_unfused": 0.0,
-                "hbm_fused": empty_write_b, "hbm_unfused": empty_write_b,
-                "t_fused_us": t_empty_us, "t_unfused_us": t_empty_us,
+                "w_tc": 0.0,
+                "w_alu": 0.0,
+                "w_sfu": 0.0,
+                "w_tc_unfused": 0.0,
+                "w_alu_unfused": 0.0,
+                "w_sfu_unfused": 0.0,
+                "hbm_fused": empty_write_b,
+                "hbm_unfused": empty_write_b,
+                "t_fused_us": t_empty_us,
+                "t_unfused_us": t_empty_us,
             }
         }
         empty_prods = {
@@ -211,59 +200,37 @@ def _solve_flash_attention_backward_contracts(
             "mask": bwd_id if has_mask_grad else "",
             "terminal": bwd_id,
         }
-        return [
-            {
-                **asdict(empty_bwd),
-                "pass_type": "backward",
-                "bwd_role": "attn_bwd",
-                "critical_path": True,
-                "overlappable_with": None,
-                "fwd_kernel_id": kid_f,
-            }
-        ], [], raw_w_empty, empty_prods
+        return (
+            [
+                {
+                    **asdict(empty_bwd),
+                    "pass_type": "backward",
+                    "bwd_role": "attn_bwd",
+                    "critical_path": True,
+                    "overlappable_with": None,
+                    "fwd_kernel_id": kid_f,
+                }
+            ],
+            [],
+            raw_w_empty,
+            empty_prods,
+        )
 
-    score_bytes = float(b_h * n_q * n_kv) * b_elem
-
-    # Independent FlashAttention backward SMEM + unclamped register pressure solver
-    # Match P and dS tile storage precision to b_elem (never pretend FP32 uses 2-byte P/dS!)
-    num_stages = 2
-    p_ds_elem = max(2.0, float(b_elem))
-
-    cap: ArchCapability = get_arch_capability(device)
-    search: AttentionSearch = attention_search(cap.warp_size, cap.max_threads_per_cta)
-    register_limit: int = cap.max_regs_per_thread_hw
-    # Double-buffer Q and dO. P and dS each occupy one Br*Bc tile.
-    # Keep both dK and dV in registers, plus index/MMA registers.
-    best_br, best_bc, best_threads, best_smem_b, raw_regs, found_feasible = search.backward.allocate(
-        ((num_stages * (d_qk + d_v) + d_qk) * b_elem + 8, (d_qk + d_v) * b_elem,
-         2 * p_ds_elem, 0, d_qk + d_v, 1, search.policy.backward_reg_base, search.policy.backward_reg_floor),
-        max(search.policy.rows),
-        (smem_limit_b * search.policy.preferred_smem_fraction, smem_limit_b),
-        reg_file_words,
-        register_limit,
+    valid_pairs: int = plan.pairs
+    tile = plan.allocation
+    best_br, best_bc, best_threads = tile.rows, tile.columns, tile.threads
+    best_smem_b: float = tile.shared
+    best_raw_regs, resident_ctas = int(tile.registers), int(tile.resident)
+    est_occ, spill_risk = tile.occupancy, tile.risk
+    infeasible: bool = not tile.feasible
+    prep_regs: int = selection.reduction_registers
+    prep_threads: int = selection.reduction_threads
+    lse_bytes: float = plan.lse_bytes
+    w_prep, hbm_prep, t_prep_us = (
+        plan.preprocess.adds,
+        plan.preprocess.traffic,
+        plan.preprocess.duration_us,
     )
-    best_raw_regs: int = int(raw_regs)
-    infeasible: bool = not found_feasible
-
-    max_ctas_by_reg = 0 if best_raw_regs > register_limit else (reg_file_words // max(1, best_raw_regs * best_threads))
-    max_ctas_by_smem = int(smem_limit_b // max(1.0, best_smem_b))
-    resident_ctas = min(max_ctas_by_reg, max_ctas_by_smem)
-    if resident_ctas <= 0 or best_smem_b > smem_limit_b or best_raw_regs > register_limit:
-        infeasible = True
-        est_occ = 0.0
-    else:
-        active_warps = resident_ctas * (best_threads // cap.warp_size)
-        est_occ = min(100.0, 100.0 * float(active_warps) / max_warps_sm)
-    spill_risk = register_risk(best_raw_regs, max_regs_per_thread, search.policy)
-
-    # 1. Explicit Preprocess Kernel: D = rowsum(dO * O)
-    w_prep = 2.0 * float(b_h * n_q * d_v)
-    hbm_prep = 2.0 * o_bytes + lse_bytes
-    t_prep_us = max(w_prep / f_alu, hbm_prep / bw, tau_g) * 1e6
-    prep_regs: int = search.policy.reduction_registers
-    prep_threads: int = search.policy.reduction_threads
-    prep_ctas_reg = reg_file_words // max(1, prep_regs * prep_threads)
-    prep_occ = min(100.0, 100.0 * float(prep_ctas_reg * (prep_threads // cap.warp_size)) / max_warps_sm) if prep_ctas_reg > 0 else 0.0
     dt_key = str(dtype).lower().strip()
     safe_dt = _CANON_DTYPE.get(dt_key, "bf16")
 
@@ -293,13 +260,13 @@ def _solve_flash_attention_backward_contracts(
             "d_v": d_v,
             "n_q": n_q,
             "num_warps": prep_threads // cap.warp_size,
-            "ctas": max(1, b_h * math.ceil(n_q / float(max(1, best_br)))),
+            "ctas": plan.row_ctas,
             "reduction_len": max(1, d_v),
         },
         est_smem_kb=0.0,
         smem_limit_kb=float(device.smem_per_sm_kb),
         est_regs_per_thread=prep_regs,
-        est_occupancy_pct=round(prep_occ, 1),
+        est_occupancy_pct=round(plan.reduction_occupancy, 1),
         register_spill_risk="high" if prep_regs > int(max_regs_per_thread) else "low",
         infeasible=False,
         hbm_bytes_unfused=hbm_prep,
@@ -307,165 +274,48 @@ def _solve_flash_attention_backward_contracts(
         W_GFLOP=round(w_prep / 1e9, 4),
         T_unfused_us=round(t_prep_us, 3),
         T_fused_us=round(t_prep_us, 3),
-        notes=[f"Computes per-row softmax backward correction D = rowsum(dO * O) in FP32 ({_fmt_mb(lse_bytes)})."],
+        notes=[
+            f"Computes per-row softmax backward correction D = rowsum(dO * O) in FP32 ({_fmt_mb(lse_bytes)})."
+        ],
         fp_error_bound=prep_fp_bnd,
     )
 
-    # 2. Main FlashAttention Backward Kernel (~2.5x matmul FLOPs scaled by exact windowed+causal valid_pairs & operand liveness)
-    valid_pairs = _windowed_valid_pairs(
-        n_q, n_kv, causal=is_causal, window_size=window_size, alignment=causal_alignment
+    needs_dq_reduce: bool = plan.partial.query
+    needs_k_head_reduce: bool = plan.partial.key
+    needs_v_head_reduce: bool = plan.partial.value
+    needs_mask_reduce: bool = plan.partial.mask
+    needs_kv_reduce: bool = needs_k_head_reduce or needs_v_head_reduce
+    n_kv_blocks: int = plan.blocks
+    broadcast_reduce_axes: list[str] = [
+        ("batch", "head", "query", "key")[axis] for axis in plan.broadcast_axes
+    ]
+    mask_cta_writers: int = plan.mask_writers
+    dq_sched_mode: str = (
+        "deterministic_dq_buffer"
+        if needs_dq_reduce
+        else ("single_kv_tile_direct" if q_needs_grad else "skipped_detached_q")
     )
-    # Matmuls: S=QK^T (d_qk), dP=dOV^T (d_v) always; dQ=dSK (d_qk), dK=dS^TQ (d_qk), dV=P^TdO (d_v) iff operand needs grad!
-    w_tc_bwd: float = work(
-        "attention_dot",
-        pairs=b_h * valid_pairs,
-        qk=(1 + int(q_needs_grad) + int(k_needs_grad)) * d_qk,
-        value=(1 + int(v_needs_grad)) * d_v,
+    dq_part_bytes, dk_part_bytes, dv_part_bytes = (
+        plan.query_part,
+        plan.key_part,
+        plan.value_part,
     )
-    w_sm_bwd = 8.0 * float(b_h * valid_pairs)
-    w_alu_extra_bwd = 0.0
-    if has_attn_mask or has_bias:
-        w_alu_extra_bwd += 2.0 * float(b_h * valid_pairs)
-    if has_softcap:
-        # Softcap VJP: recompute t = tanh(S / c) + dS_raw = dS_cap * (1 - t^2)
-        w_sm_bwd += 2.0 * float(b_h * valid_pairs)
-        w_alu_extra_bwd += 3.0 * float(b_h * valid_pairs)
-    if dropout_p > 0.0:
-        # Philox RNG replay + mask apply in backward
-        w_alu_extra_bwd += 2.0 * float(b_h * valid_pairs)
-    w_bwd_tot = w_tc_bwd + w_sm_bwd + w_alu_extra_bwd
-
-    n_kv_blocks = max(1, math.ceil(n_kv / float(max(1, best_bc))))
-    if unequal_kv_heads:
-        cta_kv_groups = max(1, b_h)
-    else:
-        cta_kv_groups = max(1, b_h // max(1, gqa_k))
-    bwd_ctas = cta_kv_groups * n_kv_blocks
-    waves = max(1, math.ceil(bwd_ctas / float(n_sm)))
-    wave_eff = float(bwd_ctas) / float(waves * n_sm)
-
-    # Deterministic partial reductions: never allow cross-CTA atomic races on dQ, unequal-GQA dK/dV, or broadcast dMask!
-    needs_dq_reduce = bool(q_needs_grad and n_kv_blocks > 1)
-    needs_k_head_reduce = bool(unequal_kv_heads and k_needs_grad and gqa_k > 1)
-    needs_v_head_reduce = bool(unequal_kv_heads and v_needs_grad and gqa_v > 1)
-    needs_kv_reduce = bool(needs_k_head_reduce or needs_v_head_reduce)
-
-    # Broadcast reduction analysis for dMask / dBias across CTA-partitioned axes
-    broadcast_reduce_axes: list[str] = []
-    mask_cta_writers = 1
-    mask_numel = 0
-    if has_mask_grad:
-        score_4d = (max(1, batch_prod), max(1, h_q), max(1, n_q), max(1, n_kv))
-        if attn_mask_shape and len(attn_mask_shape) > 0:
-            m_sh_t = tuple(int(s) for s in attn_mask_shape)
-            mask_numel = int(math.prod(m_sh_t))
-            padded_m = (1,) * max(0, 4 - len(m_sh_t)) + m_sh_t[-4:]
-        else:
-            mask_numel = int(max(1, round(attn_mask_bytes / max(b_elem, 1.0))))
-            padded_m = score_4d
-        ax_names = ("batch", "head", "query", "key")
-        for ax_i in range(4):
-            if padded_m[ax_i] == 1 and score_4d[ax_i] > 1:
-                broadcast_reduce_axes.append(ax_names[ax_i])
-        head_ctas_per_b = max(1, cta_kv_groups // max(1, batch_prod))
-        b_writers = max(1, batch_prod) if (padded_m[0] == 1 and batch_prod > 1) else 1
-        h_writers = head_ctas_per_b if (padded_m[1] == 1 and head_ctas_per_b > 1) else 1
-        kv_writers = n_kv_blocks if (padded_m[3] == 1 and n_kv_blocks > 1) else 1
-        mask_cta_writers = b_writers * h_writers * kv_writers
-    needs_mask_reduce = bool(has_mask_grad and mask_cta_writers > 1 and attn_mask_bytes > 0.0)
-    dmask_part_bytes = float(mask_cta_writers * mask_numel) * 4.0 if needs_mask_reduce else 0.0
-    mask_write_in_bwd = dmask_part_bytes if needs_mask_reduce else mask_grad_b
-
-    dq_sched_mode = (
-        "deterministic_dq_buffer" if needs_dq_reduce else ("single_kv_tile_direct" if q_needs_grad else "skipped_detached_q")
-    )
-    rng_b = 16.0 if dropout_p > 0.0 else 0.0
-
-    # Partial FP32 buffers written by B_K*_bwd and deterministically merged by explicit reducer kernels
-    q_single_bytes = float(b_h * n_q * d_qk) * b_elem
-    dq_part_bytes = float(n_kv_blocks) * float(b_h * n_q * d_qk) * 4.0 if needs_dq_reduce else 0.0
-    dq_write_in_bwd = dq_part_bytes if needs_dq_reduce else (q_single_bytes if q_needs_grad else 0.0)
-    dk_part_bytes = float(b_h * n_kv * d_qk) * 4.0 if needs_k_head_reduce else 0.0
-    dv_part_bytes = float(b_h * n_kv * d_v) * 4.0 if needs_v_head_reduce else 0.0
-    k_write_in_bwd = dk_part_bytes if needs_k_head_reduce else (k_bytes if k_needs_grad else 0.0)
-    v_write_in_bwd = dv_part_bytes if needs_v_head_reduce else (v_bytes if v_needs_grad else 0.0)
-
-    # KV-outer loop rereads active (Q, dO) across (n_kv_blocks - 1) extra KV tiles whenever exceeding fast/L2 reuse capacity!
-    active_q_do_bytes = (q_single_bytes + o_bytes) * (float(valid_pairs) / float(max(1, n_q * n_kv)))
-    fast_reuse_cap = max(l2_b, hbm_fast_bytes)
-    kv_outer_reread_b = float(n_kv_blocks - 1) * max(0.0, active_q_do_bytes - fast_reuse_cap) if n_kv_blocks > 1 else 0.0
-
-    if layout == "qkvpacked":
-        # QKV input read once (q_bytes = 3*B*S*H*D*b_elem); writes K,V slices + dQ (or dQ_part)
-        kv_write_b = ((2.0 / 3.0) * q_bytes) if (k_needs_grad or v_needs_grad) else 0.0
-        compulsory_bwd_hbm = (
-            q_bytes + kv_write_b + dq_write_in_bwd + 2.0 * o_bytes + 2.0 * lse_bytes
-            + attn_mask_bytes + mask_write_in_bwd + rng_b + kv_outer_reread_b
-        )
-    else:
-        compulsory_bwd_hbm = (
-            q_bytes + dq_write_in_bwd
-            + k_bytes + k_write_in_bwd
-            + v_bytes + v_write_in_bwd
-            + 2.0 * o_bytes
-            + 2.0 * lse_bytes
-            + attn_mask_bytes
-            + mask_write_in_bwd
-            + rng_b
-            + kv_outer_reread_b
-        )
-
-    # Enforce Hong-Kung / Dao Thm 2 fast-memory I/O lower bound on backward SDPA
-    q_hk_fwd_ref = _hong_kung_sdpa_io(
-        b_h, n_q, n_kv, max(1, max(d_qk, d_v)), int(max(1, round(b_elem))),
-        q_single_bytes + k_bytes + v_bytes + o_bytes,
-        hbm_fast_bytes,
-        is_causal=is_causal,
-    )
-    q_hk_bwd_floor = settings("graph")["sdpa_backward_ratio"] * q_hk_fwd_ref
-    hbm_bwd_fused = max(compulsory_bwd_hbm, q_hk_bwd_floor)
-
-    if source == "native_sdpa":
-        hbm_bwd_unfused = max(float(sum(nd.Q_bwd_store for nd in knodes)) if knodes else hbm_bwd_fused, hbm_bwd_fused)
-    else:
-        # Unfused manual attention backward materializes S, P, dP, dS in HBM (~5x N^2 score matrix!)
-        hbm_bwd_unfused = max(hbm_bwd_fused, hbm_bwd_fused + 5.0 * score_bytes)
-
-    if source == "native_sdpa":
-        # Apples-to-apples wave_eff for already-fused native SDPA baseline
-        t_bwd_unfused_us = max(
-            (w_tc_bwd / f_tc) / max(wave_eff, search.policy.min_wave_fraction),
-            (w_sm_bwd / f_sfu) / max(wave_eff, search.policy.min_wave_fraction),
-            (w_alu_extra_bwd / f_alu) / max(wave_eff, search.policy.min_wave_fraction),
-            hbm_bwd_unfused / bw,
-            float(max(1, len(knodes))) * tau_g,
-        ) * 1e6
-    else:
-        t_bwd_unfused_us = max(
-            w_tc_bwd / f_tc,
-            w_sm_bwd / f_sfu,
-            w_alu_extra_bwd / f_alu,
-            hbm_bwd_unfused / bw,
-            float(max(1, len(knodes))) * tau_g,
-        ) * 1e6
-    t_bwd_fused_us = max(
-        (w_tc_bwd / f_tc) / max(wave_eff, search.policy.min_wave_fraction),
-        (w_sm_bwd / f_sfu) / max(wave_eff, search.policy.min_wave_fraction),
-        (w_alu_extra_bwd / f_alu) / max(wave_eff, search.policy.min_wave_fraction),
-        hbm_bwd_fused / bw,
-        tau_g,
-    ) * 1e6
+    dmask_part_bytes: float = plan.mask_part
+    q_single_bytes: float = plan.query_bytes
+    w_tc_bwd, w_sm_bwd, w_alu_extra_bwd = plan.tensor, plan.sfu, plan.alu
+    hbm_bwd_fused, hbm_bwd_unfused = plan.traffic, plan.baseline_traffic
+    t_bwd_fused_us, t_bwd_unfused_us = plan.duration_us, plan.baseline_us
 
     # Soundness gate: backward FlashAttention adjoints (dQ, dK, dV) lack a verified bilinear/adjoint FP template
     # (never attach forward FlashAttention intervals as backward bounds!)
-    bwd_domain_valid = True
+    bwd_domain_valid: bool = plan.row_domain == "valid"
     bwd_domain_issue: str | None = None
-    if has_attn_mask:
-        bwd_domain_valid = False
+    if plan.row_domain == "mask":
         bwd_domain_issue = "arbitrary attn_mask may mask all keys in a query row (LSE = -inf; P = exp(S - LSE) risks -inf - (-inf) = NaN unless guarded)"
-    elif is_causal and causal_alignment == "bottom_right" and n_q > n_kv:
-        bwd_domain_valid = False
-        bwd_domain_issue = "bottom_right causal alignment leaves leading query rows empty (LSE = -inf)"
+    elif plan.row_domain == "leading_rows":
+        bwd_domain_issue = (
+            "bottom_right causal alignment leaves leading query rows empty (LSE = -inf)"
+        )
 
     bwd_fp_bnd: dict[str, Any] = {
         "status": "unavailable",
@@ -534,11 +384,11 @@ def _solve_flash_attention_backward_contracts(
     else:
         bwd_notes.append(
             f"SRAM-recomputes S=QK^T and P=exp(S-LSE) from compact fp32 LSE ({_fmt_mb(lse_bytes)}) "
-            f"with tile (Br={best_br}, Bc={best_bc}, P/dS={int(p_ds_elem)}B, valid_pairs={valid_pairs})."
+            f"with tile (Br={best_br}, Bc={best_bc}, P/dS={int(plan.packed_score_width)}B, valid_pairs={valid_pairs})."
         )
-    if kv_outer_reread_b > 0.0:
+    if plan.reread_bytes > 0.0:
         bwd_notes.append(
-            f"KV-outer loop across {n_kv_blocks} KV blocks charges {_fmt_mb(kv_outer_reread_b)} HBM reread of Q and dO exceeding fast/L2 reuse capacity."
+            f"KV-outer loop across {n_kv_blocks} KV blocks charges {_fmt_mb(plan.reread_bytes)} HBM reread of Q and dO exceeding fast/L2 reuse capacity."
         )
     if needs_kv_reduce:
         bwd_notes.append(
@@ -560,9 +410,13 @@ def _solve_flash_attention_backward_contracts(
             f"({_fmt_mb(dmask_part_bytes)}) merged deterministically in {mask_red_id}."
         )
     if has_softcap:
-        bwd_notes.append("Includes softcap VJP (tanh replay + 1 - tanh^2 chain-rule scaling) in backward compute.")
+        bwd_notes.append(
+            "Includes softcap VJP (tanh replay + 1 - tanh^2 chain-rule scaling) in backward compute."
+        )
     if dropout_p > 0.0:
-        bwd_notes.append("Consumes saved 16-byte Philox RNG (seed, offset) state to replay the exact forward dropout mask.")
+        bwd_notes.append(
+            "Consumes saved 16-byte Philox RNG (seed, offset) state to replay the exact forward dropout mask."
+        )
     if best_raw_regs > int(max_regs_per_thread):
         bwd_notes.append(
             f"Backward register pressure exceeds max_regs_per_thread={max_regs_per_thread} (est {best_raw_regs} regs/thread)."
@@ -603,33 +457,49 @@ def _solve_flash_attention_backward_contracts(
     if layout == "qkvpacked":
         if q_needs_grad:
             if needs_dq_reduce:
-                bwd_outputs.append(f"dQ_part {dq_part_shape_str} fp32 ({_fmt_mb(dq_part_bytes)})")
-                bwd_outputs.append(f"dQKV[:,:,1:3,:,:] (KV slice of {dqkv_alloc_name} {q_shape_str})")
+                bwd_outputs.append(
+                    f"dQ_part {dq_part_shape_str} fp32 ({_fmt_mb(dq_part_bytes)})"
+                )
+                bwd_outputs.append(
+                    f"dQKV[:,:,1:3,:,:] (KV slice of {dqkv_alloc_name} {q_shape_str})"
+                )
             else:
                 bwd_outputs.append(f"dQKV {q_shape_str}")
     else:
         if q_needs_grad:
             if needs_dq_reduce:
-                bwd_outputs.append(f"dQ_part {dq_part_shape_str} fp32 ({_fmt_mb(dq_part_bytes)})")
+                bwd_outputs.append(
+                    f"dQ_part {dq_part_shape_str} fp32 ({_fmt_mb(dq_part_bytes)})"
+                )
             else:
                 bwd_outputs.append(f"dQ {q_shape_str}")
         if k_needs_grad:
             if needs_k_head_reduce:
-                bwd_outputs.append(f"dK_part {dk_part_shape_str} fp32 ({_fmt_mb(dk_part_bytes)})")
+                bwd_outputs.append(
+                    f"dK_part {dk_part_shape_str} fp32 ({_fmt_mb(dk_part_bytes)})"
+                )
             else:
                 bwd_outputs.append(f"dK {k_shape_str}")
         if v_needs_grad:
             if needs_v_head_reduce:
-                bwd_outputs.append(f"dV_part {dv_part_shape_str} fp32 ({_fmt_mb(dv_part_bytes)})")
+                bwd_outputs.append(
+                    f"dV_part {dv_part_shape_str} fp32 ({_fmt_mb(dv_part_bytes)})"
+                )
             else:
                 bwd_outputs.append(f"dV {v_shape_str}")
     if has_mask_grad:
         m_sh_str = _fmt_shape(attn_mask_shape) if attn_mask_shape else ""
         if needs_mask_reduce:
             mp_sh = [mask_cta_writers, *(int(s) for s in (attn_mask_shape or ()))]
-            bwd_outputs.append(f"{mask_lbl_base}_part {_fmt_shape(mp_sh)} fp32 ({_fmt_mb(dmask_part_bytes)})")
+            bwd_outputs.append(
+                f"{mask_lbl_base}_part {_fmt_shape(mp_sh)} fp32 ({_fmt_mb(dmask_part_bytes)})"
+            )
         else:
-            bwd_outputs.append(f"{mask_lbl_base} {m_sh_str} ({_fmt_mb(mask_grad_b)})".replace("  ", " "))
+            bwd_outputs.append(
+                f"{mask_lbl_base} {m_sh_str} ({_fmt_mb(mask_grad_b)})".replace(
+                    "  ", " "
+                )
+            )
 
     bwd_tile_cfg: dict[str, Any] = {
         "B_r": best_br,
@@ -639,20 +509,22 @@ def _solve_flash_attention_backward_contracts(
         "n_q": n_q,
         "n_kv": n_kv,
         "valid_pairs": int(valid_pairs),
-        "p_ds_storage_bytes": int(p_ds_elem),
+        "p_ds_storage_bytes": int(plan.packed_score_width),
         "gqa_group": gqa_group,
         "gqa_group_k": gqa_k,
         "gqa_group_v": gqa_v,
         "gqa_dk_head_group_reduce": bool(gqa_k >= 2 and k_needs_grad),
         "gqa_dv_head_group_reduce": bool(gqa_v >= 2 and v_needs_grad),
-        "gqa_dk_dv_head_group_reduce": bool((gqa_k >= 2 and k_needs_grad) or (gqa_v >= 2 and v_needs_grad)),
+        "gqa_dk_dv_head_group_reduce": bool(
+            (gqa_k >= 2 and k_needs_grad) or (gqa_v >= 2 and v_needs_grad)
+        ),
         "n_kv_blocks": n_kv_blocks,
         "dq_accum_mode": dq_sched_mode,
         "uses_global_atomic_add": False,
         "num_warps": best_threads // cap.warp_size,
-        "num_stages": num_stages,
-        "ctas": bwd_ctas,
-        "wave_efficiency": round(wave_eff, 4),
+        "num_stages": 2,
+        "ctas": plan.ctas,
+        "wave_efficiency": round(plan.wave_efficiency, 4),
         "has_attn_mask": has_attn_mask,
         "has_mask_grad": has_mask_grad,
         "is_causal": is_causal,
@@ -707,7 +579,7 @@ def _solve_flash_attention_backward_contracts(
         infeasible=infeasible,
         hbm_bytes_unfused=hbm_bwd_unfused,
         hbm_bytes_fused=hbm_bwd_fused,
-        W_GFLOP=round(w_bwd_tot / 1e9, 4),
+        W_GFLOP=round((w_tc_bwd + w_sm_bwd + w_alu_extra_bwd) / 1e9, 4),
         T_unfused_us=round(t_bwd_unfused_us, 3),
         T_fused_us=round(t_bwd_fused_us, 3),
         notes=bwd_notes,
@@ -736,7 +608,7 @@ def _solve_flash_attention_backward_contracts(
         "tensor_id": f"D_{kid_f}",
         "fwd_tensor_id": f"{kid_f}_O",
         "shape": lse_shape,
-        "bytes": int(round(lse_bytes)),
+        "bytes": round(lse_bytes),
         "bytes_MB": round(lse_bytes / 1e6, 4),
         "l2_resident": fits_l2(lse_bytes, l2_b),
         "is_skip_bypass": False,
@@ -749,16 +621,28 @@ def _solve_flash_attention_backward_contracts(
     out_edges: list[dict[str, Any]] = [prep_to_bwd_edge]
     raw_work: dict[str, dict[str, float]] = {
         prep_id: {
-            "w_tc": 0.0, "w_alu": w_prep, "w_sfu": 0.0,
-            "w_tc_unfused": 0.0, "w_alu_unfused": w_prep, "w_sfu_unfused": 0.0,
-            "hbm_fused": hbm_prep, "hbm_unfused": hbm_prep,
-            "t_fused_us": t_prep_us, "t_unfused_us": t_prep_us,
+            "w_tc": 0.0,
+            "w_alu": w_prep,
+            "w_sfu": 0.0,
+            "w_tc_unfused": 0.0,
+            "w_alu_unfused": w_prep,
+            "w_sfu_unfused": 0.0,
+            "hbm_fused": hbm_prep,
+            "hbm_unfused": hbm_prep,
+            "t_fused_us": t_prep_us,
+            "t_unfused_us": t_prep_us,
         },
         bwd_id: {
-            "w_tc": w_tc_bwd, "w_alu": w_alu_extra_bwd, "w_sfu": w_sm_bwd,
-            "w_tc_unfused": w_tc_bwd, "w_alu_unfused": w_alu_extra_bwd, "w_sfu_unfused": w_sm_bwd,
-            "hbm_fused": hbm_bwd_fused, "hbm_unfused": hbm_bwd_unfused,
-            "t_fused_us": t_bwd_fused_us, "t_unfused_us": t_bwd_unfused_us,
+            "w_tc": w_tc_bwd,
+            "w_alu": w_alu_extra_bwd,
+            "w_sfu": w_sm_bwd,
+            "w_tc_unfused": w_tc_bwd,
+            "w_alu_unfused": w_alu_extra_bwd,
+            "w_sfu_unfused": w_sm_bwd,
+            "hbm_fused": hbm_bwd_fused,
+            "hbm_unfused": hbm_bwd_unfused,
+            "t_fused_us": t_bwd_fused_us,
+            "t_unfused_us": t_bwd_unfused_us,
         },
     }
     operand_producers: dict[str, Any] = {
@@ -769,33 +653,23 @@ def _solve_flash_attention_backward_contracts(
         "terminal": bwd_id,
     }
 
-    red_regs: int = search.policy.reduction_registers
-    red_threads: int = search.policy.reduction_threads
-    red_ctas_reg = reg_file_words // max(1, red_regs * red_threads)
-    red_occ = min(100.0, 100.0 * float(red_ctas_reg * (red_threads // cap.warp_size)) / max_warps_sm) if red_ctas_reg > 0 else 0.0
-
     merges: GradientReductions = GradientReductions(
         owner=fkc,
         source=bwd_id,
-        native_baseline=source == "native_sdpa",
+        native_baseline=mods.native_sdpa,
         dtype=safe_dt if dt_key in _CANON_DTYPE else str(dtype),
-        alu=f_alu,
-        bandwidth=bw,
-        dispatch=tau_g,
         l2_bytes=l2_b,
         smem_limit_kb=float(device.smem_per_sm_kb),
-        registers=red_regs,
+        registers=prep_regs,
         register_limit=max_regs_per_thread,
-        occupancy=red_occ,
-        warps=red_threads // cap.warp_size,
+        occupancy=plan.reduction_occupancy,
+        warps=prep_threads // cap.warp_size,
         kernels=out_dicts,
         edges=out_edges,
         work=raw_work,
         producers=operand_producers,
     )
     if needs_dq_reduce:
-        w_dq_red = float(n_kv_blocks - 1) * float(b_h * n_q * d_qk)
-        hbm_dq_red = dq_part_bytes + q_single_bytes
         dq_out_lbl = (
             f"dQKV[:,:,0,:,:] (Q slice of {dqkv_alloc_name} {q_shape_str})"
             if layout == "qkvpacked"
@@ -807,8 +681,10 @@ def _solve_flash_attention_backward_contracts(
         }
         allocation: dict[str, Any] | None = None
         dq_red_notes = [
-            f"Deterministically sums {n_kv_blocks} FP32 dQ partial buffers ({_fmt_mb(dq_part_bytes)}, "
-            f"{int(w_dq_red)} adds) and casts to {dtype} final dQ ({_fmt_mb(q_single_bytes)})."
+            (
+                f"Deterministically sums {n_kv_blocks} FP32 dQ partial buffers ({_fmt_mb(dq_part_bytes)}, "
+                f"{int(plan.query_merge.adds)} adds) and casts to {dtype} final dQ ({_fmt_mb(q_single_bytes)})."
+            )
         ]
         if layout == "qkvpacked":
             allocation = {
@@ -823,16 +699,30 @@ def _solve_flash_attention_backward_contracts(
             )
             kv_cnt_p = (1 if k_needs_grad else 0) + (1 if v_needs_grad else 0)
             kv_slice_b = float(kv_cnt_p) * q_single_bytes
-            q_sl_sh = [int(q_sh[0]), int(q_sh[1]), 1, int(q_sh[3]), int(q_sh[4])] if len(q_sh) == 5 else list(q_sh)
-            kv_sl_sh = [int(q_sh[0]), int(q_sh[1]), max(1, kv_cnt_p), int(q_sh[3]), int(q_sh[4])] if len(q_sh) == 5 else list(q_sh)
+            q_sl_sh = (
+                [int(q_sh[0]), int(q_sh[1]), 1, int(q_sh[3]), int(q_sh[4])]
+                if len(q_sh) == 5
+                else list(q_sh)
+            )
+            kv_sl_sh = (
+                [
+                    int(q_sh[0]),
+                    int(q_sh[1]),
+                    max(1, kv_cnt_p),
+                    int(q_sh[3]),
+                    int(q_sh[4]),
+                ]
+                if len(q_sh) == 5
+                else list(q_sh)
+            )
             operand_producers["_packed_edge_slices"] = {
                 dq_red_id: {
-                    "bytes": int(round(q_single_bytes)),
+                    "bytes": round(q_single_bytes),
                     "shape": q_sl_sh,
                     "slice": "[:, :, 0:1, :, :] (Q)",
                 },
                 bwd_id: {
-                    "bytes": int(round(kv_slice_b)),
+                    "bytes": round(kv_slice_b),
                     "shape": kv_sl_sh,
                     "slice": "[:, :, 1:3, :, :] (K, V)",
                 },
@@ -841,11 +731,14 @@ def _solve_flash_attention_backward_contracts(
             name=dq_red_id,
             title="Deterministic dQ Partial Reduce",
             operator="dq_reduce",
-            partials=[PartialGradient("Q", "dQ", dq_part_shape, dq_part_bytes, n_kv_blocks, dq_out_lbl)],
-            adds=w_dq_red,
-            traffic=hbm_dq_red,
+            partials=[
+                PartialGradient(
+                    "Q", "dQ", dq_part_shape, dq_part_bytes, n_kv_blocks, dq_out_lbl
+                )
+            ],
+            reduction=plan.query_merge,
             tile=dq_red_tile,
-            ctas=max(1, b_h * math.ceil(n_q / best_br)),
+            ctas=plan.row_ctas,
             allocation=allocation,
             notes=dq_red_notes,
             error_kind="dq_partial_reduce",
@@ -856,30 +749,31 @@ def _solve_flash_attention_backward_contracts(
 
     # 4. Explicit Deterministic Unequal-GQA K/V Head-Group Reduction Kernel (`h_k != h_v`)
     if needs_kv_reduce:
-        w_kv_red = (
-            (float(gqa_k - 1) * float(k_heads_total * n_kv * d_qk) if needs_k_head_reduce else 0.0)
-            + (float(gqa_v - 1) * float(v_heads_total * n_kv * d_v) if needs_v_head_reduce else 0.0)
-        )
-        hbm_kv_red = (
-            (dk_part_bytes + k_bytes if needs_k_head_reduce else 0.0)
-            + (dv_part_bytes + v_bytes if needs_v_head_reduce else 0.0)
-        )
         kv_parts: list[PartialGradient] = []
         if needs_k_head_reduce:
-            kv_parts.append(PartialGradient("K", "dK", dk_part_shape, dk_part_bytes, gqa_k, f"dK {k_shape_str}"))
+            kv_parts.append(
+                PartialGradient(
+                    "K", "dK", dk_part_shape, dk_part_bytes, gqa_k, f"dK {k_shape_str}"
+                )
+            )
         if needs_v_head_reduce:
-            kv_parts.append(PartialGradient("V", "dV", dv_part_shape, dv_part_bytes, gqa_v, f"dV {v_shape_str}"))
+            kv_parts.append(
+                PartialGradient(
+                    "V", "dV", dv_part_shape, dv_part_bytes, gqa_v, f"dV {v_shape_str}"
+                )
+            )
         merges.emit(
             name=kv_red_id,
             title="Asymmetric GQA dK/dV Head-Group Reduce",
             operator="kv_head_reduce",
             partials=kv_parts,
-            adds=w_kv_red,
-            traffic=hbm_kv_red,
+            reduction=plan.kv_merge,
             tile={"gqa_group_k": gqa_k, "gqa_group_v": gqa_v},
             notes=[
-                f"Deterministically sums asymmetric GQA query-head partials (Gk={gqa_k}, Gv={gqa_v}) "
-                f"into final dK/dV ({int(w_kv_red)} adds, zero cross-CTA atomics)."
+                (
+                    f"Deterministically sums asymmetric GQA query-head partials (Gk={gqa_k}, Gv={gqa_v}) "
+                    f"into final dK/dV ({int(plan.kv_merge.adds)} adds, zero cross-CTA atomics)."
+                )
             ],
             error_kind="kv_head_reduce",
             error_source="asymmetric GQA",
@@ -888,28 +782,36 @@ def _solve_flash_attention_backward_contracts(
 
     # 5. Explicit Deterministic Broadcast dMask/dBias Partial Reduction Kernel
     if needs_mask_reduce:
-        w_m_red = float(mask_cta_writers - 1) * float(mask_numel)
-        hbm_m_red = dmask_part_bytes + mask_grad_b
         mp_sh_list = [mask_cta_writers, *(int(s) for s in (attn_mask_shape or ()))]
         m_sh_str = _fmt_shape(attn_mask_shape) if attn_mask_shape else ""
-        mask_label: str = f"{mask_lbl_base} {m_sh_str} ({_fmt_mb(mask_grad_b)})".replace("  ", " ")
+        mask_label: str = (
+            f"{mask_lbl_base} {m_sh_str} ({_fmt_mb(mask_grad_b)})".replace("  ", " ")
+        )
         merges.emit(
             name=mask_red_id,
             title=f"Broadcast {mask_lbl_base} Reduce",
             operator="mask_grad_reduce",
             partials=[
-                PartialGradient("mask", mask_lbl_base, mp_sh_list, dmask_part_bytes, mask_cta_writers, mask_label)
+                PartialGradient(
+                    "mask",
+                    mask_lbl_base,
+                    mp_sh_list,
+                    dmask_part_bytes,
+                    mask_cta_writers,
+                    mask_label,
+                )
             ],
-            adds=w_m_red,
-            traffic=hbm_m_red,
+            reduction=plan.mask_merge,
             tile={
                 "broadcast_reduce_axes": broadcast_reduce_axes,
                 "n_cta_partials": mask_cta_writers,
                 "reduction_len": mask_cta_writers,
             },
             notes=[
-                f"Deterministically sums {mask_cta_writers} FP32 {mask_lbl_base} partials over broadcast axes "
-                f"{broadcast_reduce_axes} ({int(w_m_red)} adds, zero cross-CTA atomics)."
+                (
+                    f"Deterministically sums {mask_cta_writers} FP32 {mask_lbl_base} partials over broadcast axes "
+                    f"{broadcast_reduce_axes} ({int(plan.mask_merge.adds)} adds, zero cross-CTA atomics)."
+                )
             ],
             error_kind="mask_grad_reduce",
             error_source="FlashAttention mask/bias",

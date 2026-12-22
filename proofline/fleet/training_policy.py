@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any, TypeVar, cast
 
+from proofline._native import saturation as native
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.config import Catalog, effective_settings, settings
 from proofline.hardware.devices import GPU, parse_device_spec
@@ -18,14 +19,14 @@ class Optimizer:
     flops: float
     update: bool = True
 
+    def per_parameter(self, element: float, master_fp32: bool) -> native.Update:
+        return native.optimizer_update(
+            self.state_bytes, self.flops, self.update, element, master_fp32
+        )
+
     def costs(self, element: float, master_fp32: bool) -> tuple[float, float, float]:
-        if not self.update:
-            return 0.0, 0.0, 0.0
-        master: float = 4.0 if master_fp32 and element < 4 else 0.0
-        state: float = self.state_bytes + master
-        # The master copy is updated in place; only write the downcast compute parameter.
-        traffic: float = 2 * state + max(2.0, element) + (element if master else 2 * element)
-        return state, traffic, self.flops
+        update: native.Update = self.per_parameter(element, master_fp32)
+        return update.state, update.traffic, update.work
 
 
 @dataclass(frozen=True)

@@ -84,54 +84,47 @@ def _fmt_strategy(s: dict[str, Any]) -> str:
 
 def _print_distributed_summary(name: str, rep: dict[str, Any], is_recommend: bool) -> None:
     if is_recommend:
-        best = rep.get("best")
+        best: dict[str, Any] | None = rep["best"]
         print(
             f"\n[Parallelism Recommender] {name} | world_size={rep['world_size']} | "
-            f"gpu={rep['device']} | fabric={rep['interconnect']} | candidates={rep['num_candidates']}"
+            f"fitting={rep['num_fitting_candidates']}/{rep['num_candidates']}"
         )
-        if best is None:
-            print("  No fitting strategy found within per-GPU VRAM budget.")
-        else:
-            s_str = _fmt_strategy(best["strategy"])
-            lat_key = "TPOT_mean_ms" if "TPOT_mean_ms" in best else "T_step_ms"
-            lat_lbl = "TPOT" if "TPOT_mean_ms" in best else "T_step"
-            tps_key = (
-                "decode_tokens_per_sec" if "decode_tokens_per_sec" in best else "throughput_samples_per_sec"
-            )
-            print(
-                f"  Best      : {s_str} ({best['strategy']['comm_protocol']}) | "
-                f"{lat_lbl}={best[lat_key]:.3f} ms | throughput={best[tps_key]:.1f}/s | "
-                f"VRAM={best['peak_vram_per_gpu_GiB']:.2f}/{best['usable_vram_per_gpu_GiB']:.2f} GiB"
-            )
-        for adv in rep.get("advice", [])[:5]:
-            print(f"  -> {adv}")
-        frontier = rep.get("pareto_frontier", [])
-        if frontier:
-            print("  Pareto frontier:")
-            for c in frontier[:6]:
-                lat = c.get("TPOT_mean_ms", c.get("T_step_ms", 0.0))
-                tps = c.get("decode_tokens_per_sec", c.get("throughput_samples_per_sec", 0.0))
+        if best is not None:
+            # Search scores carry phase-specific latency and throughput. Decode
+            # TPOT is not interchangeable with end-to-end request latency.
+            label: str = {"both": "E2E", "decode": "TPOT", "prefill": "TTFT"}.get(best["phase"], "T_step")
+            unit: str = "tok" if "TTFT_ms" in best else "samples"
+
+            def show(kind: str, row: dict[str, Any]) -> None:
+                strategy: dict[str, Any] = row["strategy"]
                 print(
-                    f"    - {_fmt_strategy(c['strategy']):28s} | {lat:8.3f} ms | {tps:9.1f}/s | "
-                    f"VRAM {c['peak_vram_per_gpu_GiB']:5.2f} GiB"
+                    f"  {kind}: {_fmt_strategy(strategy)} "
+                    f"({strategy['comm_protocol']}, {row['interconnect']['name']}) | "
+                    f"{label}={row['latency_us'] / 1e3:.3f} ms | "
+                    f"throughput={row['throughput_per_sec']:.1f} {unit}/s | "
+                    f"VRAM={row['peak_vram_per_gpu_GiB']:.2f}/{row['usable_vram_per_gpu_GiB']:.2f} GiB"
                 )
+
+            show("Best", best)
+            for candidate in rep["pareto_frontier"][:6]:
+                if candidate != best:
+                    show("Pareto", candidate)
+        for note in rep["advice"]:
+            print(f"  -> {note}")
         return
 
-    s = rep["strategy"]
+    s: dict[str, Any] = rep["strategy"]
     print(
-        f"\n[Distributed Bounds] {name} | {_fmt_strategy(s)} | protocol={s['comm_protocol']} | fabric={rep['interconnect']}"
+        f"\n[Distributed Bounds] {name} | {_fmt_strategy(s)} | "
+        f"protocol={s['comm_protocol']} | fabric={rep['interconnect']['name']}"
     )
-    if "TPOT_mean_ms" in rep:
-        print(
-            f"  Decode    : TPOT={rep['TPOT_mean_ms']:.3f} ms ({rep['decode_tokens_per_sec']:.1f} tok/s) | "
-            f"TTFT={rep['TTFT_ms']:.2f} ms | comm={rep['comm_exposed_per_tok_ms']:.3f} ms/tok"
-        )
-    else:
-        print(
-            f"  Step      : T_step={rep['T_step_ms']:.3f} ms ({rep['throughput_samples_per_sec']:.1f} samples/s) | "
-            f"comm_exposed={rep['comm_exposed_ms']:.3f} ms | comm_overlapped={rep['comm_overlapped_ms']:.3f} ms | "
-            f"bubble={rep['pipeline_bubble_fraction'] * 100:.1f}%"
-        )
+    print(
+        f"  Step      : T_step={rep['T_step_floor_us'] / 1e3:.3f} ms "
+        f"({rep['global_samples_per_sec']:.1f} samples/s) | "
+        f"comm_exposed={rep['comm_exposed_us'] / 1e3:.3f} ms | "
+        f"comm_overlapped={rep['comm_overlapped_us'] / 1e3:.3f} ms | "
+        f"bubble={rep['pipeline_bubble_fraction'] * 100:.1f}%"
+    )
     print(
         f"  Memory    : peak={rep['peak_vram_per_gpu_GiB']:.2f} GiB / usable={rep['usable_vram_per_gpu_GiB']:.2f} GiB "
         f"({'FIT' if rep['fits_vram_per_gpu'] else 'OOM'}) | SM avail={rep['sm_avail_ratio'] * 100:.1f}%"

@@ -10,7 +10,7 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.application import _parse_single_gpu_spec
+from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.commands.options import CommandParser
 from proofline.commands.verbs.arguments import (
     _parse_cli_backend_arg,
@@ -40,8 +40,8 @@ def _baseline_spec_source_sha256(spec: str) -> str | None:
     """Hash backing source file when a model spec points to `<path.py>:<symbol>` (including constructor kwargs with `:`)."""
     import hashlib
 
-    from proofline.commands.models import _split_spec_and_call
-    from proofline.commands.targets import resolve_target
+    from proofline.host.models import _split_spec_and_call
+    from proofline.host.targets import resolve_target
 
     s: str = resolve_target(str(spec or "").strip(), None).spec
     if not s:
@@ -182,7 +182,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _load_candidates(specs: list[str]) -> list[dict[str, Any]]:
     """Preserve positional IDs for both JSON file batches and individual models."""
-    from proofline.commands.models import _instantiate_model
+    from proofline.host.models import _instantiate_model
 
     candidates: list[dict[str, Any]] = []
     for index, spec in enumerate(specs):
@@ -229,7 +229,7 @@ def _load_candidate_file(path: str, index: int) -> list[dict[str, Any]]:
 
 
 def _start(a: argparse.Namespace) -> dict[str, Any]:
-    from proofline.commands.models import _instantiate_model, parse_input_spec
+    from proofline.host.models import _instantiate_model, parse_input_spec
     from proofline.experiments.autoloop import OptimizationSession
 
     gpu_obj: GPU = _resolve_autoloop_cli_gpu(a.gpu)
@@ -256,7 +256,7 @@ def _start(a: argparse.Namespace) -> dict[str, Any]:
 
 
 def _prune(a: argparse.Namespace) -> dict[str, Any]:
-    from proofline.commands.models import _instantiate_model, parse_input_spec
+    from proofline.host.models import _instantiate_model, parse_input_spec
     from proofline.experiments.autoloop import prune_and_rank_candidates
 
     gpu: GPU = _resolve_autoloop_cli_gpu(a.gpu)
@@ -278,7 +278,7 @@ def _prune(a: argparse.Namespace) -> dict[str, Any]:
 
 
 def _diagnose(a: argparse.Namespace) -> dict[str, Any]:
-    from proofline.commands.models import _instantiate_model, parse_input_spec
+    from proofline.host.models import _instantiate_model, parse_input_spec
     from proofline.experiments.autoloop import diagnose_optimization_gap
 
     gpu_obj: GPU = _resolve_autoloop_cli_gpu(a.gpu)
@@ -304,7 +304,7 @@ def _diagnose(a: argparse.Namespace) -> dict[str, Any]:
 
 
 def _evaluate(a: argparse.Namespace, sess: OptimizationSession) -> dict[str, Any]:
-    from proofline.commands.models import _instantiate_model, parse_input_spec
+    from proofline.host.models import _instantiate_model, parse_input_spec
 
     cfg: dict[str, Any] = sess.state["config"]
     with _isolated_rng_context_for_autoloop(a.seed):

@@ -46,11 +46,39 @@ def description() -> dict[str, Any]:
         "outlier_ratio": _n(1.0),
     }
 
+    observation: dict[str, Any] = {
+        "type": "object",
+        "required": ["trial_key", "measured_us", "parity_passed"],
+        "properties": {
+            "max_abs_diff": {"anyOf": [properties["max_abs_diff"], {"type": "null"}]},
+            "trial_key": {
+                "type": "object",
+                "properties": {k: _ns() for k in ("session_id", "candidate_id", "revision")},
+                "required": ["session_id", "candidate_id", "revision"],
+            },
+            **{
+                name: properties[name]
+                for name in (
+                    "candidate_id",
+                    "measured_us",
+                    "parity_passed",
+                    "ptx_source",
+                    "ptxas_log",
+                    "sass_dump",
+                    "ncu_csv",
+                    "error_report",
+                    "bench_report",
+                )
+            },
+        },
+    }
+    properties["observations"] = {"type": "array", "items": observation, "minItems": 1}
+
     return {
         "description": (
             "Assisted autonomous operator optimization engine: run one-shot algorithmic discovery + "
             "4-gate pre-GPU pruned candidate portfolio + paired benchmark harness ('plan'), manage "
-            "JSON-persisted multi-round calibrated optimization sessions ('init', 'propose', 'record', 'status'), "
+            "JSON-persisted multi-round calibrated optimization sessions ('init', 'next', 'observe', 'propose', 'record', 'status'), "
             "or translate PTX/ptxas/SASS/NCU/parity evidence into concrete mutated kernel configs & Triton code ('mutate')."
         ),
         "inputSchema": {
@@ -93,7 +121,19 @@ def description() -> dict[str, Any]:
                     ],
                     req=["state_path", "spec"],
                 ),
-                _act_branch("propose", properties, ["state_path", "batch_size"], req=["state_path"]),
+                _act_branch("next", properties, ["state_path", "batch_size"], req=["state_path"]),
+                _act_branch(
+                    "observe",
+                    properties,
+                    ["state_path", "observations"],
+                    req=["state_path", "observations"],
+                ),
+                _act_branch(
+                    "propose",
+                    properties,
+                    ["state_path", "batch_size"],
+                    req=["state_path"],
+                ),
                 _act_branch(
                     "record",
                     properties,
@@ -140,7 +180,7 @@ def description() -> dict[str, Any]:
 
 
 def _plan(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.op_autoopt import auto_optimize_operator
 
     policy: dict[str, Any] = effective_settings("autoopt")
@@ -172,7 +212,7 @@ def _plan(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _init(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.op_autoopt import OperatorOptSession
 
     policy: dict[str, Any] = effective_settings("autoopt")
@@ -207,9 +247,19 @@ def _propose(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
     policy: dict[str, Any] = effective_settings("autoopt")
-    return OperatorOptSession.load(_req_nonempty_str(args, "state_path")).propose_next_batch(
+    session: OperatorOptSession = OperatorOptSession.load(_req_nonempty_str(args, "state_path"))
+    propose: Callable[..., dict[str, Any]] = (
+        session.request_batch if args.get("action") == "next" else session.propose_next_batch
+    )
+    return propose(
         batch_size=_req_strict_int(args, "batch_size", policy["batch_size"], min_val=1, max_val=16)
     )
+
+
+def _observe(args: dict[str, Any]) -> dict[str, Any]:
+    from proofline.compiler.op_autoopt import OperatorOptSession
+
+    return OperatorOptSession.load(_req_nonempty_str(args, "state_path")).observe(args["observations"])
 
 
 def _record(args: dict[str, Any]) -> dict[str, Any]:
@@ -240,7 +290,7 @@ def _record(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _mutate(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.application import _parse_single_gpu_spec
+    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.op_autoopt import mutate_kernel_from_evidence
 
     policy: dict[str, Any] = effective_settings("autoopt")
@@ -286,6 +336,8 @@ _ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "plan": _plan,
     "init": _init,
     "propose": _propose,
+    "next": _propose,
+    "observe": _observe,
     "record": _record,
     "mutate": _mutate,
     "status": _status,
