@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.11", "pybind11>=3.0"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "proofline"
@@ -16,19 +16,24 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
     "torch>=2.2",
+    "tomli>=2; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]
+traces = ["msgspec>=0.19"]
 formal = [
     "z3-solver>=4.12",
     "sympy>=1.12",
 ]
 dev = [
     "pytest>=7.4",
+    "jsonschema>=4",
+    "msgspec>=0.19",
     "numpy>=1.24",
     "z3-solver>=4.12",
     "sympy>=1.12",
@@ -38,15 +43,19 @@ dev = [
 proofline = "proofline.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/kongtou20070406/proofline"
-Repository = "https://github.com/kongtou20070406/proofline.git"
-Issues = "https://github.com/kongtou20070406/proofline/issues"
+Homepage = "https://github.com/kleedaisuki/proofline"
+Repository = "https://github.com/kleedaisuki/proofline.git"
+Upstream = "https://github.com/kongtou20070406/proofline"
 
-[tool.setuptools.packages.find]
-include = ["proofline*"]
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/{wheel_tag}"
+wheel.packages = ["proofline"]
+wheel.exclude = ["**/__pycache__/**", "**/*.pyc"]
+sdist.exclude = [".temp", "build", "dist", ".venv", ".ruff_cache", ".pytest_cache"]
 
-[tool.setuptools.package-data]
-proofline = ["profiles/*.json"]
+[tool.scikit-build.cmake.define]
+BUILD_TESTING = "OFF"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
