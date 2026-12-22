@@ -110,7 +110,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          target: list[str] = [os.environ["RELEASE_TAG"], "--repo", os.environ["GITHUB_REPOSITORY"]]
+          # A release can already contain verified wheels. Preserve the bytes
+          # that testers have installed, including on a workflow retry.
+          existing: set[str] = set(subprocess.check_output(
+              ["gh", "release", "view", *target, "--json", "assets", "--jq",
+               '.assets[] | select(.state == "uploaded") | .name'], text=True
+          ).splitlines())
+          dist: Path = Path("dist")
+          files: list[Path] = [*dist.glob("*.whl"), *dist.glob("*.tar.gz")]
+          missing: list[str] = [str(file) for file in files if file.name not in existing]
+          if missing:
+              subprocess.run(["gh", "release", "upload", *target, *missing], check=True)
+          PY
 
   pypi-publish:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi == true

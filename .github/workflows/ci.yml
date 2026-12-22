@@ -63,6 +63,24 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e ".[dev]"
+      - name: Enable the Triton interpreter and offline GPU compilation
+        if: matrix.python-version == '3.13'
+        run: |
+          python -m pip install 'triton>=3.4,<4' 'cuda-bindings>=12.9,<13' 'nvidia-cuda-nvrtc-cu12>=12.9'
+          python - <<'PY'
+          import os
+          import sysconfig
+          from pathlib import Path
+
+          libraries: Path = Path(sysconfig.get_path("purelib")) / "nvidia/cuda_nvrtc/lib"
+          previous: str = os.getenv("LD_LIBRARY_PATH", "")
+          search: str = os.pathsep.join(filter(None, (str(libraries), previous)))
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as environment:
+              print(f"LD_LIBRARY_PATH={search}", file=environment)
+          PY
+      - name: Verify the offline toolchains are available
+        if: matrix.python-version == '3.13'
+        run: python -c "import triton; from cuda.bindings import nvrtc; print(triton.__version__, nvrtc.nvrtcVersion())"
       - name: Run pytest suite
         run: python -m pytest -p no:cacheprovider -v tests
       - name: Check lazy API declarations
