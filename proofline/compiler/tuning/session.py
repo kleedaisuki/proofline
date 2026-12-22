@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from proofline import __version__
 from proofline._compat import publish_records
 from proofline._native import tuning
 from proofline._utils import strict_bool as _strict_bool
@@ -85,7 +86,7 @@ class OperatorOptSession:
         state: dict[str, Any] = {
             "session_id": uuid.uuid4().hex,
             "tuning_policy": dataclasses.asdict(TUNING["default"]),
-            "version": "2.2.0",
+            "version": __version__,
             "gpu": dev.name,
             "gpu_spec": str(gpu) if isinstance(gpu, str) else dev.name,
             "gpu_dict": dataclasses.asdict(dev),

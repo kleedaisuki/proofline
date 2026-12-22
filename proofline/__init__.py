@@ -7,7 +7,7 @@ import os
 from ._api import EXPORTS as _EXPORTS
 from ._api import expose as _expose
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 # Legacy paths remain lazily importable (including by pickle and python -m).
 # Only this package's search path is extended; there is no process-wide import hook.

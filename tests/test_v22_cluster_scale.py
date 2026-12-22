@@ -397,7 +397,7 @@ def test_cluster_evidence_parsers_and_reconciliation(tmp_path: Path) -> None:
 
 def test_cluster_cli_mcp_html_and_zero_numpy(tmp_path: Path) -> None:
     assert "cluster" in KNOWN_SUBCOMMANDS
-    assert proofline.__version__ == "2.2.0"
+    assert tuple(int(x) for x in proofline.__version__.split(".")[:2]) >= (2, 2)
     assert hasattr(proofline, "cluster_latency_numbers")
     assert hasattr(proofline, "render_cluster_html_report")
 

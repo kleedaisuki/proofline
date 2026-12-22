@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "proofline"
-version = "2.2.0"
+version = "2.3.0"
 description = "C++23 performance modeling and optimization engine for PyTorch, Hugging Face, GGUF and ONNX, with editable PyTorch source export, guarded Triton/CUDA kernels and cluster planning."
 readme = "README.md"
 license = { file = "LICENSE" }
