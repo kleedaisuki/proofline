@@ -75,6 +75,7 @@
   "nonnegative": {
     "type": "number", "minimum": 0,
     "fields": {
+      "compile": ["atol", "rtol", "memory_budget_mb"],
       "fit": ["host_ram_gb"],
       "legacy": ["host_ram_gb", "kv_cache_gb", "bg_vram_gb"],
       "hardware": ["tau_graph", "tau_grid_sync_us", "tau_cluster_sync_us", "host_bw_gbs", "hourly_usd"],

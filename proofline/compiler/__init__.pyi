@@ -15,6 +15,8 @@ from proofline.compiler.fusion_blueprint import KernelContract as KernelContract
 from proofline.compiler.fusion_blueprint import (
     plan_fusion_blueprint as plan_fusion_blueprint,
 )
+from proofline.compiler.fx_rewrites import RewriteDecision as RewriteDecision
+from proofline.compiler.fx_rewrites import plan_fx_rewrites as plan_fx_rewrites
 from proofline.compiler.fx_triton_codegen import (
     format_fx_codegen_report as format_fx_codegen_report,
 )

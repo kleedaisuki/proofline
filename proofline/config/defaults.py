@@ -10,6 +10,7 @@ from typing import Any
 
 from .documents import ConfigError, Layer, Table, builtin_defaults, table
 from .domains import NumericDomain, domain_for
+from .export import CHOICES as EXPORT_CHOICES
 
 
 def _name(value: Any) -> bool:
@@ -44,6 +45,10 @@ def check_capacity(value: Any, path: str) -> None:
 def _check_leaf(path: str, value: Any, default: Any) -> None:
     if default is None and value is None:
         return
+    if path.startswith("compile."):
+        choices: tuple[str, ...] | None = EXPORT_CHOICES.get(path.removeprefix("compile."))
+        if choices and value not in choices:
+            raise ValueError(f"expected one of {choices}, got {value!r}")
     domain: NumericDomain | None = domain_for(path)
     if domain is not None:
         domain.parse(value, "value")

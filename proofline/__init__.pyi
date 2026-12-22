@@ -15,6 +15,8 @@ from proofline.compiler.fusion_blueprint import KernelContract as KernelContract
 from proofline.compiler.fusion_blueprint import (
     plan_fusion_blueprint as plan_fusion_blueprint,
 )
+from proofline.compiler.fx_rewrites import RewriteDecision as RewriteDecision
+from proofline.compiler.fx_rewrites import plan_fx_rewrites as plan_fx_rewrites
 from proofline.compiler.fx_triton_codegen import (
     format_fx_codegen_report as format_fx_codegen_report,
 )
@@ -219,6 +221,11 @@ from proofline.experiments.optimization.residuals import (
 from proofline.experiments.optimization.residuals import (
     calibrate_for_autoloop as calibrate_for_autoloop,
 )
+from proofline.export.api import SourceExport as SourceExport
+from proofline.export.api import SourcePlan as SourcePlan
+from proofline.export.api import compile as compile
+from proofline.export.api import export_source as export_source
+from proofline.export.api import plan_source as plan_source
 from proofline.fleet.cluster_scale import (
     CLUSTER_RELIABILITY_PRESETS as CLUSTER_RELIABILITY_PRESETS,
 )
@@ -382,6 +389,7 @@ from proofline.graph.meter import analyze as analyze
 from proofline.graph.meter import compare_models as compare_models
 from proofline.graph.meter import print_compare as print_compare
 from proofline.graph.meter import report_from_dag as report_from_dag
+from proofline.graph.meter import reports_from_dag as reports_from_dag
 from proofline.graph.phase import Phase as Phase
 from proofline.graph.trace import CompleteTrace as CompleteTrace
 from proofline.graph.trace import IncompleteTraceError as IncompleteTraceError
@@ -485,6 +493,9 @@ from proofline.scheduling.schedule_solver import (
 from proofline.scheduling.schedule_solver import (
     solve_gemm_schedule as solve_gemm_schedule,
 )
+from proofline.sdk import CapturedProgram as CapturedProgram
+from proofline.sdk import Engine as Engine
+from proofline.sdk import capture as capture
 from proofline.serving.llm_moe import MODEL_PRESETS as MODEL_PRESETS
 from proofline.serving.llm_moe import LLMConfig as LLMConfig
 from proofline.serving.llm_moe import LLMQuantSpec as LLMQuantSpec
@@ -538,11 +549,13 @@ from . import discovery as discovery
 from . import engine as engine
 from . import evidence as evidence
 from . import experiments as experiments
+from . import export as export
 from . import fleet as fleet
 from . import graph as graph
 from . import hardware as hardware
 from . import presentation as presentation
 from . import scheduling as scheduling
+from . import sdk as sdk
 from . import serving as serving
 
 __version__: str

@@ -18,6 +18,14 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "validate_config",
         "effective_settings",
     ),
+    "sdk": ("Engine", "CapturedProgram", "capture"),
+    "export.api": (
+        "SourceExport",
+        "SourcePlan",
+        "compile",
+        "export_source",
+        "plan_source",
+    ),
     "engine": (
         "Expression",
         "compile_expression",
@@ -186,6 +194,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "recommend_optimal_parallelism",
     ),
     "compiler.fusion_blueprint": ("KernelContract", "plan_fusion_blueprint"),
+    "compiler.fx_rewrites": ("RewriteDecision", "plan_fx_rewrites"),
     "compiler.fx_triton_codegen": (
         "format_fx_codegen_report",
         "lower_fx_module_to_triton",
@@ -271,7 +280,13 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "trace_dynamic_module_bounds",
     ),
     "compiler.megakernel": ("analyze_inter_kernel_boundaries",),
-    "graph.meter": ("analyze", "compare_models", "print_compare", "report_from_dag"),
+    "graph.meter": (
+        "analyze",
+        "compare_models",
+        "print_compare",
+        "report_from_dag",
+        "reports_from_dag",
+    ),
     "hardware.microarch": (
         "compare_hardware",
         "evaluate_microarch_dag",

@@ -9,14 +9,24 @@ import math
 import sys
 from typing import TYPE_CHECKING, Any
 
-from proofline.host.analysis import (
-    _parse_single_gpu_spec,
-    _suppress_faketensor_logs,
-)
 from proofline.commands.options import CommandParser
+from proofline.commands.verbs.compile import (
+    add_export_options,
+    export_mode,
+    export_requested,
+    prepare_export,
+    print_export,
+    publish_export,
+    run_export,
+)
+from proofline.config import current_config, effective_settings
+from proofline.host.analysis import _parse_single_gpu_spec, _suppress_faketensor_logs
 from proofline.host.targets import Target, resolve_target
 
 if TYPE_CHECKING:
+    from torch import nn
+
+    from proofline.export.api import SourcePlan
     from proofline.hardware.devices import GPU
 
 
@@ -35,7 +45,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("target", help="'file.py:Class(k=v)' or 'module:factory' for a PyTorch nn.Module")
     p.add_argument("--input", help="Input shape/spec e.g. '1,256,512' or '2,64,128,128'")
     p.add_argument("--gpu", setting="gpu", help="Target GPU preset or calibrated JSON")
-    p.add_argument("--dtype", setting="dtype", help="Element dtype (bf16|fp16|fp32|fp8|tf32)")
+    p.add_argument("--dtype", help="Element dtype (bf16|fp16|fp32|fp8|tf32)")
     p.add_argument(
         "--depth", choices=VALID_DEPTHS, setting="depth", help="Analysis depth (graph|kernel|warp|instruction)"
     )
@@ -51,7 +61,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Activation rematerialization policy (requires --backward)",
     )
     p.add_argument(
-        "--mem-budget-mb", type=float, default=None, help="Activation memory budget in MB (requires --backward)"
+        "--mem-budget-mb", type=float, default=None,
+        help="Activation budget in decimal MB for backward analysis and any export (requires --backward)",
     )
     p.add_argument("--max-regs", type=int, setting="max_regs", help="Register pressure guardrail (regs/thread, 1..255)")
     p.add_argument(
@@ -84,16 +95,54 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p.add_argument("--html", default=None, help="Write standalone interactive HTML optimization report to path")
     p.add_argument("--json", action="store_true", help="Emit strict JSON report")
-    return p.parse_args(argv)
+    add_export_options(p)
+    parsed: argparse.Namespace = p.parse_args(argv)
+    return parsed
+
+
+def _joint_budget_mb(a: argparse.Namespace) -> float | None:
+    """Resolve one activation limit for the backward blueprint and emitted code."""
+    analytical: float | None = a.mem_budget_mb
+    source: float | None = a.memory_budget_mb
+    if analytical is None:
+        return source if source is not None else effective_settings("compile")["memory_budget_mb"]
+    # Unit conversion through a fractional SI/IEC value may round by a few ULPs.
+    if source is not None and not math.isclose(analytical, source, rel_tol=1e-15):
+        raise ValueError(
+            f"--mem-budget-mb ({analytical:g} MB) and --memory-budget/--memory-budget-mb "
+            f"({source:g} MB) must specify the same activation budget"
+        )
+    return analytical
 
 
 def _cmd_optimize(argv: list[str]) -> None:
     a: argparse.Namespace = _parse_args(argv)
-    from proofline.host.models import _instantiate_model, parse_input_spec
+    exporting: bool = export_requested(a)
+    if a.dtype is None and (not exporting or current_config().has_override("optimize", "dtype")):
+        # Preserve the analytical defaults; source exports also have a typed
+        # signature that can determine the input precision before modeling.
+        a.dtype = effective_settings("optimize")["dtype"]
+    if exporting:
+        # Source export handles branch-local code. Only ask for a separate
+        # whole-model analysis if the caller explicitly requests its artifacts.
+        analysis_requested: bool = any((
+            a.html, a.emit_triton, a.z3, a.ptx, a.ptxas_log, a.inductor_code,
+            a.from_trace, a.ncu_csv, a.sass, a.inductor_cache, a.target_kernel,
+            a.recompute, a.mem_budget_mb is not None,
+            any(token.split("=", 1)[0] in {"--depth", "--max-regs", "--top-k"} for token in argv),
+        ))
+        if not analysis_requested:
+            run_export(a)
+            return
+        if export_mode(a) == "training":
+            a.train = True
+        if a.backward:
+            a.mem_budget_mb = a.memory_budget_mb = _joint_budget_mb(a)
     from proofline.compiler.optimizer import (
         format_optimization_plan,
         optimize_module,
     )
+    from proofline.host.models import _instantiate_model, parse_input_spec
 
     if a.top_k <= 0 or a.top_k > 20:
         raise ValueError(f"--top-k must be in [1, 20], got {a.top_k}")
@@ -108,18 +157,26 @@ def _cmd_optimize(argv: list[str]) -> None:
             raise ValueError("--mem-budget-mb requires --backward")
 
     with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-        gpu: GPU = _parse_single_gpu_spec(a.gpu, command="proofline optimize")
         target: Target = resolve_target(a.target, a.input)
         if not target.inputs:
             raise ValueError("--input or an input shape in the target recipe is required")
-        inp: Any = parse_input_spec(target.inputs, default_dtype=a.dtype)
+        inp: Any
         with _suppress_faketensor_logs():
-            _lbl, model = _instantiate_model(target.spec, meta_init=True)
+            prepared: SourcePlan | None = None
+            gpu: GPU
+            model: nn.Module
+            if exporting:
+                prepared = prepare_export(a, target.spec, target.inputs)
+                gpu, model, inp = prepared.device, prepared.model, prepared.example_inputs
+            else:
+                inp = parse_input_spec(target.inputs, default_dtype=a.dtype)
+                gpu = _parse_single_gpu_spec(a.gpu, command="proofline optimize")
+                _, model = _instantiate_model(target.spec, meta_init=True)
             rep: dict[str, Any] = optimize_module(
                 model,
                 inp,
                 gpu=gpu,
-                dtype=a.dtype,
+                dtype=prepared.dtype if prepared is not None else a.dtype,
                 depth=a.depth,
                 top_k=a.top_k,
                 eval_mode=not (a.train or a.backward),
@@ -138,6 +195,8 @@ def _cmd_optimize(argv: list[str]) -> None:
                 inductor_cache=a.inductor_cache,
                 target_kernel_name=a.target_kernel,
             )
+        if prepared is not None:
+            rep["source_export"] = publish_export(prepared, a)
     if a.html:
         from proofline.presentation.reporting import render_optimize_html_report
 
@@ -146,5 +205,7 @@ def _cmd_optimize(argv: list[str]) -> None:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_optimization_plan(rep))
+        if exporting:
+            print_export(rep["source_export"])
         if a.html:
             print(f"\n[HTML] wrote interactive optimization report to {a.html}")

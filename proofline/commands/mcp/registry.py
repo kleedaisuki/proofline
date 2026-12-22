@@ -23,6 +23,7 @@ _MODULES: tuple[str, ...] = (
     "blueprint",
     "verify_ptx",
     "optimize",
+    "compile",
     "schedule",
     "reconcile",
     "bench",

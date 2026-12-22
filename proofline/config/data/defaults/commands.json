@@ -204,6 +204,21 @@
     "dtype": null,
     "seed": 0
   },
+  "compile": {
+    "target": null,
+    "input": null,
+    "gpu": null,
+    "dtype": null,
+    "backend": "python",
+    "mode": "inference",
+    "semantics": "exact",
+    "objective": "latency",
+    "memory_budget_mb": null,
+    "dynamic": true,
+    "specialize": "aot",
+    "atol": 0.0001,
+    "rtol": 0.0001
+  },
   "optimize": {
     "gpu": null,
     "dtype": null,

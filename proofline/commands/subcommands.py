@@ -19,6 +19,7 @@ _VERBS: tuple[str, ...] = (
     "pareto",
     "blueprint",
     "optimize",
+    "compile",
     "schedule",
     "bench",
     "autoloop",
