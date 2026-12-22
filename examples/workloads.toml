@@ -1,0 +1,36 @@
+# From a checkout: proofline --config examples/workloads.toml check --json
+version = 1
+
+[defaults.analysis]
+gpu = "h100"
+dtype = "bf16"
+
+[catalogs.targets.projection]
+extends = "linear"
+input = "32,768"
+params = { in_features = 768, out_features = 768 }
+
+[catalogs.targets.narrow]
+extends = "projection"
+params = { out_features = 384 }
+
+[defaults.check]
+target = "@projection"
+
+[defaults.diff]
+target_a = "@projection"
+target_b = "@narrow"
+fail_on_regression = 5.0
+
+[catalogs.quantization_sweeps.cache]
+formats = [
+    { fmt = "w4a16", kv_dtype = "bf16", group_size = 128 },
+    { fmt = "w4a16", kv_dtype = "fp8", group_size = 128 },
+]
+
+[defaults.fit]
+target = "llama3-8b"
+sweep = "cache"
+compare_gpus = ["h100", "h200"]
+prompt_len = 4096
+gen_len = 128

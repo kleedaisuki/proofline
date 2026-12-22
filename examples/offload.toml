@@ -1,0 +1,62 @@
+# Example only: overlap a parameter fetch with local work, then synchronize.
+# Device, format, precision, workload and objectives can all be changed in data.
+version = 1
+
+[catalogs.devices.lab_host]
+extends = "h100"
+name = "H100 with a constrained host link"
+host_bw_gbs = 24
+hourly_usd = 1.80
+
+[program]
+name = "overlapped_expert"
+device = ["lab_host", "h200"]
+dtype = ["bf16", "fp8"]
+
+[program.inputs]
+tokens = [32, 256, 1024]
+hidden = 4096
+intermediate = 11008
+resident = [0.5, 0.9, 1]
+experts = 64
+
+[program.let]
+weight_bytes = "3 * hidden * intermediate * element_bytes"
+reserved = "weight_bytes * experts * resident"
+fetch = "weight_bytes * (1 - resident)"
+activation = "tokens * hidden * activation_bytes"
+
+[program.require]
+memory_budget = "reserved + fetch + 2 * activation <= usable_vram_bytes"
+
+[program.resources]
+tensor = "peak_flops"
+hbm = "bandwidth"
+host_link = "host_bandwidth"
+launch = {seconds_per_unit = "tau_graph"}
+
+[[program.stages]]
+name = "prefetch"
+when = "fetch > 0"
+demand = {host_link = "fetch", hbm = "fetch"}
+
+[[program.stages]]
+name = "route"
+demand = {tensor = "2 * tokens * hidden * experts", hbm = "activation", launch = 1}
+
+[[program.stages]]
+name = "expert"
+after = ["route", "prefetch"]
+demand = {tensor = "6 * tokens * hidden * intermediate", hbm = "weight_bytes + 2 * activation", launch = 1}
+
+[program.metrics]
+tokens_per_second = "tokens / latency_s"
+usd_per_million = "hourly_usd * 1e6 / (3600 * tokens_per_second)"
+
+[program.constraints]
+step_budget = "latency_s <= 0.001"
+
+[program.objectives]
+usd_per_million = "min"
+reserved = "min"
+tokens_per_second = "max"
