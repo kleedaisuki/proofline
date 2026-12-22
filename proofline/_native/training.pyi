@@ -18,6 +18,18 @@ class Resources:
     ) -> None: ...
 
 class Job:
+    tensor: float
+    alu: float
+    sfu: float
+    cold: float
+    reused: float
+    shared: float
+    host: float
+    working_set: float
+    peak: float
+    shared_static: float
+    critical: float
+    kernels: float
     def __init__(
         self,
         tensor: float,

@@ -1,9 +1,45 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace proofline::layout {
 using Bytes = std::uint64_t;
+
+// Strides and storage offsets count elements, not bytes. Missing layout
+// metadata is distinct from a scalar (rank zero) or a zero-size axis.
+struct View {
+    std::optional<std::vector<std::int64_t>> shape, strides;
+    std::optional<std::int64_t> element, offset;
+    bool contiguous{}, channels_last{};
+};
+
+struct Alignment {
+    Bytes width, ideal, padding; // padding in elements, zero if padding cannot help
+    bool tma;
+};
+
+struct Footprint {
+    Bytes sectors, ideal;
+    double utilization, amplification; // percent and ratio, respectively
+};
+
+[[nodiscard]] std::string_view classify(const View& view);
+
+// Project one positive-extent operand along a physical axis. At unit stride
+// the vector width also requires a known storage offset.
+[[nodiscard]] std::optional<Alignment> alignment(
+    const View& view,
+    std::size_t axis,
+    Bytes max_width,
+    std::optional<Bytes> base_alignment = {}
+);
+
+// One scalar per lane. The unit-stride alternative retains the same offset.
+[[nodiscard]] Footprint
+footprint(const View& view, std::size_t axis, Bytes warp, Bytes sector, bool unit_stride = false);
 
 struct Swizzle {
     unsigned bits;

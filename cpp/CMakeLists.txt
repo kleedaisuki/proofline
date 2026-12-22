@@ -1,30 +1,14 @@
-# A single manifest determines linking, Python registration order and native test names.
-# Dependencies defining shared Python types must be registered before their consumers.
-set(components
-  expression pareto hardware occupancy microarch layout operators stages graph
-  inference routing distributed training fleet schedule nongemm
-  discovery precision monoids compiler fusion launch pipeline
-  statistics calibration witness parity liveness evidence ptx dependencies program
-)
+# Each context registers its public services once for the SDK, pybind11 and CTest.
 add_library(proofline_kernel STATIC)
 add_library(proofline::kernel ALIAS proofline_kernel)
+# The engine is the complete SDK. Keep the original target so independent
+# consumers retain the same include, link and C++ standard contract.
+add_library(proofline_engine INTERFACE)
+add_library(proofline::engine ALIAS proofline_engine)
+target_link_libraries(proofline_engine INTERFACE proofline::kernel)
+set_target_properties(proofline_engine PROPERTIES EXPORT_NAME engine)
 target_compile_features(proofline_kernel PUBLIC cxx_std_23)
-target_sources(proofline_kernel
-  PRIVATE
-    src/hardware/nonnegative.cpp
-    src/fleet/pipeline.cpp
-    src/fleet/queue.cpp
-    src/fleet/service.cpp
-    src/witness/matching.cpp
-  PUBLIC FILE_SET HEADERS BASE_DIRS include FILES
-    include/proofline/decimal.hpp
-    include/proofline/inference_memory.hpp
-    include/proofline/matching.hpp
-    include/proofline/projection_lp.hpp
-    include/proofline/roofline.hpp
-    include/proofline/storage.hpp
-    include/proofline/topology.hpp
-)
+target_sources(proofline_kernel PUBLIC FILE_SET HEADERS BASE_DIRS include)
 set_target_properties(proofline_kernel PROPERTIES
   CXX_EXTENSIONS OFF
   POSITION_INDEPENDENT_CODE ON
@@ -36,18 +20,46 @@ if(MSVC)
   target_compile_options(proofline_kernel PRIVATE /utf-8 /permissive-)
 endif()
 
-foreach(name IN LISTS components)
-  target_sources(proofline_kernel PRIVATE src/${name}.cpp
-    PUBLIC FILE_SET HEADERS FILES include/proofline/${name}.hpp)
-  list(APPEND bridges python/${name}.cpp)
-  string(APPEND registry "PROOFLINE_BIND(${name})\n")
+# A context publishes a typed native use case, optionally exposed to a host.
+# Keep the C++-only SDK usable without importing Python or the binding headers.
+function(proofline_service context name)
+  cmake_parse_arguments(PARSE_ARGV 2 service "NO_BINDING;PRIMITIVE" "" "SOURCES;HEADERS")
+  if(service_UNPARSED_ARGUMENTS OR service_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR "Unexpected service arguments in ${context}/${name}")
+  endif()
+  # Public primitive headers predate the context layout. Their include paths
+  # and CTest selectors remain part of the installed kernel contract.
+  set(header "${context}/${name}.hpp")
+  set(suite "${context}")
+  if(service_PRIMITIVE)
+    set(header "${name}.hpp")
+    set(suite kernel)
+  endif()
+  target_sources(proofline_kernel
+    PRIVATE src/${context}/${name}.cpp ${service_SOURCES}
+    PUBLIC FILE_SET HEADERS FILES include/proofline/${header} ${service_HEADERS})
+  if(NOT service_NO_BINDING)
+    list(APPEND bridges python/${context}/${name}.cpp)
+    set(bridges "${bridges}" PARENT_SCOPE)
+  endif()
   if(BUILD_TESTING)
-    add_executable(test_${name} tests/${name}.cpp)
+    add_executable(test_${name} tests/${context}/${name}.cpp)
     target_link_libraries(test_${name} PRIVATE proofline::kernel)
     target_compile_options(test_${name} PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>")
-    add_test(NAME kernel.${name} COMMAND test_${name})
+    add_test(NAME ${suite}.${name} COMMAND test_${name})
   endif()
+endfunction()
+
+macro(proofline_primitives context)
+  foreach(primitive IN ITEMS ${ARGN})
+    proofline_service(${context} ${primitive} PRIMITIVE)
+  endforeach()
+endmacro()
+
+foreach(context IN ITEMS foundation semantics resources performance kernels transformation planning evidence)
+  include(src/${context}/components.cmake)
 endforeach()
+include(src/infrastructure/components.cmake)
 
 if(PROOFLINE_BUILD_PYTHON)
   find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
@@ -63,9 +75,9 @@ if(PROOFLINE_BUILD_PYTHON)
     )
     find_package(pybind11 3 CONFIG REQUIRED HINTS "${pybind11_cmake_dir}")
   endif()
-  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/registry.inc" CONTENT "${registry}")
   pybind11_add_module(_native MODULE NO_EXTRAS python/module.cpp ${bridges})
-  target_include_directories(_native PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  include(python/registry.cmake)
+  target_include_directories(_native PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" python)
   target_link_libraries(_native PRIVATE proofline::kernel)
   target_precompile_headers(_native PRIVATE <pybind11/pybind11.h> <pybind11/stl.h>)
   # Control peak memory usage on high-core-count wheel builders.
@@ -81,7 +93,7 @@ endif()
 
 if(NOT SKBUILD AND PROJECT_IS_TOP_LEVEL)
   include(GNUInstallDirs)
-  install(TARGETS proofline_kernel EXPORT ProoflineTargets FILE_SET HEADERS)
+  install(TARGETS proofline_kernel proofline_engine EXPORT ProoflineTargets FILE_SET HEADERS)
   install(EXPORT ProoflineTargets FILE ProoflineConfig.cmake
           NAMESPACE proofline:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Proofline)
 endif()

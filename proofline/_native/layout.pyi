@@ -8,6 +8,23 @@ _Geometry: TypeAlias = tuple[
     int, int, int, int
 ]  # banks, bank bytes, warp size, phase lanes
 
+def classify(
+    shape: tuple[int, ...],
+    strides: tuple[int, ...] | None,
+    contiguous: bool,
+    channels_last: bool,
+    /,
+) -> str: ...
+def alignment(
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    element: int,
+    offset: int,
+    axis: int,
+    width: int,
+    base: int | None,
+    /,
+) -> tuple[int, int, bool]: ...
 def vector_width(element: int, limit: int, alignment: int, /) -> int: ...
 def sector_count(
     lanes: int, offset: int, step: int, span: int, sector: int, /

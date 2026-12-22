@@ -24,13 +24,16 @@ struct ChainPlan {
     std::vector<Edge> steps;
 };
 
+// The built-in work model; custom callers can supply a replacement tape.
+[[nodiscard]] const expression::Expression& default_contraction();
+
 // The expression frame is (batch * rows * inner * columns, real_pair_factor, bias_adds).
 // A plan represents a pure real product and therefore fixes the last two slots to (1, 0).
 ChainPlan matrix_chain(
     std::span<const Dimension> dimensions,
-    double write_cost,
-    const expression::Expression& contraction,
-    Dimension batch
+    double write_cost = 0,
+    const expression::Expression& contraction = default_contraction(),
+    Dimension batch = 1
 );
 
 // A child points into the same topologically ordered table of single-use

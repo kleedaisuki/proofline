@@ -11,6 +11,7 @@ namespace proofline::evidence {
 using Interval = std::pair<double, double>;
 using Intervals = std::vector<Interval>;
 
+[[nodiscard]] bool valid_interval(const Interval& interval) noexcept;
 [[nodiscard]] Intervals merge_intervals(Intervals intervals);
 [[nodiscard]] double union_duration(Intervals intervals);
 [[nodiscard]] double overlap_duration(Intervals left, Intervals right);

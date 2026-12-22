@@ -2,6 +2,7 @@
 
 #include "proofline/storage.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -40,6 +41,26 @@ struct Boundary {
     double parameters{};
     double outputs{};
 };
+
+// Shared by floating-point graph plans and the exact boundary ledger.
+// Excess traffic above each stage's minimum cannot cover compulsory I/O.
+template <class Quantity>
+struct ForwardTraffic {
+    Quantity compulsory, minimum;
+};
+
+template <class Q>
+[[nodiscard]] ForwardTraffic<Q>
+forward_traffic(
+    const Q& input_output,
+    const Q& parameters,
+    const Q& stage_traffic,
+    const Q& tiled_excess,
+    const Q& largest_spill
+) {
+    const Q compulsory = input_output + std::min(parameters, stage_traffic);
+    return {compulsory, std::max(compulsory + tiled_excess, largest_spill)};
+}
 
 struct Machine {
     double throughput;
