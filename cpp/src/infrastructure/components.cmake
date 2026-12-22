@@ -31,3 +31,12 @@ proofline_catalog(reduction_catalog reduction_defaults.inc nongemm.json defaults
 proofline_catalog(deployment_catalog deployment_defaults.inc
   models.json model_formats.json devices.json formats.json quantization.json quantization_sweeps.json
   serving.json routing.json defaults/serving.json defaults/hardware.json defaults/commands.json defaults.json)
+
+# Embed the launch runtime as source data. The SDK can emit standalone Python
+# modules without spawning an interpreter or locating an installed package.
+set(runtime "${CMAKE_CURRENT_SOURCE_DIR}/../proofline/compiler/specialization")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${runtime}/_dispatch.py" "${runtime}/cuda_runtime.py")
+file(READ "${runtime}/_dispatch.py" kernel_dispatch)
+file(READ "${runtime}/cuda_runtime.py" kernel_cuda)
+configure_file(src/kernels/runtime.inc.in "${CMAKE_CURRENT_BINARY_DIR}/kernel_runtime.inc" @ONLY)
