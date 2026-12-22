@@ -1,0 +1,51 @@
+{
+  "hbl": {
+    "exact_operand_limit": 10,
+    "fill_rounds": 3,
+    "balance_rounds": 8,
+    "tile_tolerance": 1e-6,
+    "simplex_iteration_limit": 2000,
+    "tile_min": 16,
+    "tile_max": 256,
+    "tile_k_max": 128,
+    "tile_k_default": 32
+  },
+  "egraph": {
+    "max_nodes": 2000,
+    "max_expression_nodes": 2500,
+    "max_iterations": 8,
+    "slower_ratio": 1.01,
+    "min_launch_us": 0.0001,
+    "strassen_min_size": 512,
+    "strassen_leaf_size": 256,
+    "fft_min_kernel": 5,
+    "enabled_rules": [
+      "transpose_matmul", "matmul_reassociate", "strassen", "distribute",
+      "absorb_affine", "absorb_scale", "kronecker_vec", "woodbury", "winograd_f2",
+      "winograd_f4", "fft", "welford", "single_pass_variance"
+    ]
+  },
+  "recurrence": {
+    "chunks": [2, 4, 8, 16, 32, 64, 128, 256, 512],
+    "chunk_launches": 3,
+    "chunk_overhead_us": 0.15,
+    "state_tile_cap": 128,
+    "scan_min_sync_us": 0.35,
+    "scan_sync_factor": 0.25,
+    "associativity_tolerance": 1e-12
+  },
+  "fx": {
+    "passes": ["norm_affine", "mla", "mla_output", "scale", "merge", "linear_chain", "norm_affine"],
+    "chain_canonical": true,
+    "absorption_ratio": 0.95,
+    "promotion_ratio": 1.01,
+    "rtol": 0.0001,
+    "atol": 0.0001,
+    "nonlinear_names": [
+      "tanh", "sigmoid", "relu", "silu", "gelu", "softmax", "log_softmax",
+      "layer_norm", "rms_norm", "batch_norm", "group_norm", "clamp", "exp", "log",
+      "sqrt", "rsqrt", "sin", "cos", "div", "truediv", "divide", "pow", "elu",
+      "leaky_relu", "softplus", "scaled_dot_product_attention"
+    ]
+  }
+}

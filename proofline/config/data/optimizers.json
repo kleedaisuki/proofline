@@ -1,0 +1,11 @@
+{
+  "adamw": {"state_bytes": 8, "flops": 12},
+  "adamw_8bit": {"state_bytes": 2, "flops": 14},
+  "adam8bit": {"extends": "adamw_8bit"},
+  "sgd_momentum": {"state_bytes": 4, "flops": 6},
+  "sgdm": {"extends": "sgd_momentum"},
+  "lion": {"extends": "sgd_momentum"},
+  "sgd": {"state_bytes": 0, "flops": 2},
+  "none": {"state_bytes": 0, "flops": 0, "update": false},
+  "default": {"state_bytes": 8, "flops": 16}
+}

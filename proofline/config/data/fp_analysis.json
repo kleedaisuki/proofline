@@ -1,0 +1,12 @@
+{
+  "default": {
+    "dtype": "bf16",
+    "accum_dtype": "fp32",
+    "reduction_len": 128,
+    "triton_atomic_writers": 4,
+    "allclose_atol": 0.01,
+    "allclose_rtol": 0.01,
+    "scaled_tol": 0.01,
+    "scaled_floor": 0.00001
+  }
+}

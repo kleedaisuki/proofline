@@ -1,0 +1,40 @@
+{
+  "cluster_topology": {
+    "scale_up_barrier_us": 1.2,
+    "scale_up_multicast": true,
+    "scale_up_symmem": true,
+    "leaf_radix_gpus": 256,
+    "leaf_tech": "InfiniBand-NDR-400G",
+    "leaf_bw_uni_gbs_per_gpu": 50.0,
+    "leaf_alpha_us": 3.0,
+    "spine_oversubscription": 1.0,
+    "spine_alpha_us": 6.5,
+    "ecmp_collision_derate": 0.9,
+    "pfc_congestion_penalty": 0.05,
+    "supports_sharp": true,
+    "comm_sms_scale_up": 2,
+    "comm_sms_scale_out": 8,
+    "default_gpu": "h100"
+  },
+  "cluster_storage": {
+    "local_nvme_bw_gbs_per_node": 40.0,
+    "local_nvme_4k_read_us": 45.0,
+    "parallel_fs_bw_gbs_per_gpu": 1.5,
+    "parallel_fs_cluster_cap_gbs": 1000.0,
+    "parallel_fs_open_us": 500.0,
+    "object_store_bw_gbs_per_gpu": 0.4,
+    "object_store_cluster_cap_gbs": 400.0,
+    "object_store_ttfb_ms": 25.0
+  },
+  "fleet": {
+    "serve_world_size": 128,
+    "vram_reserve_gib": 4.0,
+    "kv_pool_util": 0.85,
+    "arrival_cv": 1.0,
+    "collective_load": 0.7,
+    "chunked_prefill": true,
+    "layerwise_kv_transfer": true,
+    "sequence_parallel": true,
+    "deepep_overlap": false
+  }
+}

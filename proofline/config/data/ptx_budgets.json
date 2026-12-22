@@ -1,0 +1,12 @@
+{
+  "analysis": {
+    "z3_timeout_ms": 2000,
+    "reaching_min_steps": 2048,
+    "reaching_steps_per_block": 32,
+    "sync_min_steps": 4096,
+    "sync_steps_per_block": 64,
+    "race_min_steps": 4096,
+    "race_steps_per_block": 64,
+    "fp_slice_instructions": 2048
+  }
+}

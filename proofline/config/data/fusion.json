@@ -1,0 +1,97 @@
+{
+  "attention": {
+    "rows": [
+      128,
+      64,
+      32,
+      16
+    ],
+    "columns": [
+      128,
+      64,
+      32,
+      16
+    ],
+    "threads": [
+      128,
+      256
+    ],
+    "wide_tile_threshold": 64,
+    "preferred_smem_fraction": 0.85,
+    "short_query_rows": 32,
+    "max_query_multiplier": 2,
+    "decode_query_limit": 16,
+    "decode_grid_fraction": 0.75,
+    "decode_target_waves": 1.5,
+    "decode_min_split_tokens": 32,
+    "decode_max_splits": 64,
+    "min_wave_fraction": 0.1,
+    "forward_reg_floor": 48,
+    "forward_reg_base": 40,
+    "backward_reg_floor": 64,
+    "backward_reg_base": 48,
+    "medium_registers": 128,
+    "high_registers": 192,
+    "reduction_threads": 128,
+    "reduction_registers": 32,
+    "decode_reduction_registers": 36
+  },
+  "spatial": {
+    "tiles": [
+      [
+        32,
+        32
+      ],
+      [
+        32,
+        16
+      ],
+      [
+        16,
+        16
+      ],
+      [
+        16,
+        8
+      ],
+      [
+        8,
+        8
+      ]
+    ],
+    "channels": [
+      64,
+      32,
+      16,
+      8
+    ],
+    "preferred_smem_fraction": 0.85,
+    "depth": 8,
+    "threads_per_cta": 256,
+    "max_pointwise_channels": 256,
+    "gradient_tile_side": 32,
+    "gradient_reduction_elements": 1024,
+    "gradient_registers": 64,
+    "gradient_channels": 64,
+    "fallback_occupancy_fraction": 0.5,
+    "min_tile_size": 8,
+    "register_base": 24,
+    "registers_per_op": 5,
+    "registers_per_stencil": 14,
+    "registers_per_norm": 8,
+    "registers_per_halo": 5,
+    "backward_smem_scale": 1.65,
+    "backward_register_scale": 1.5,
+    "backward_register_base": 16,
+    "backward_register_floor": 36,
+    "medium_registers": 112,
+    "high_registers": 160
+  },
+  "partition": {
+    "l2_residency_fraction": 0.5,
+    "small_tensor_l2_fraction": 0.1,
+    "small_tensor_min_bytes": 4000000,
+    "split_smem_fraction": 0.9,
+    "max_halo_overhead_pct": 120.0
+  }
+}

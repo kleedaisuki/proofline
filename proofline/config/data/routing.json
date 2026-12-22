@@ -1,0 +1,14 @@
+{
+  "default": {
+    "experts": 8,
+    "top_k": 2,
+    "tile_m": 1,
+    "skew": 0.5,
+    "gate_flops": 5.0,
+    "link_element_bytes": 2.0,
+    "table_sync_rows": 4,
+    "host_ram_gib": 128.0,
+    "host_bandwidth_gbs": 90.0,
+    "vram_reserve_gib": 2.5
+  }
+}

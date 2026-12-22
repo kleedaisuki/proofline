@@ -1,0 +1,59 @@
+{
+  "limits": {
+    "matrix_m": 64,
+    "matrix_n": 128,
+    "matrix_k": 256,
+    "conv_channels": 32,
+    "conv_height": 16,
+    "conv_width": 16,
+    "conv_kernel": 7,
+    "query_length": 32,
+    "kv_length": 128,
+    "head_dim": 64,
+    "reduction_rows": 32,
+    "reduction_width": 256
+  },
+  "sampling": {
+    "minimum_sigma": 0.0001,
+    "outlier_threshold": 4.5,
+    "outlier_min_channels": 8,
+    "outlier_stride": 32,
+    "hadamard_block": 16,
+    "accumulation_chunk": 32,
+    "scale_floor": 1e-12,
+    "fp16_scale_floor": 1e-7,
+    "norm_epsilon": 1e-5,
+    "relative_floor": 1e-6,
+    "relative_rms_fraction": 0.001,
+    "sfu_error_units": 2.0
+  },
+  "calibration": {
+    "minimum_sensitivity": 0.0001,
+    "maximum_sensitivity": 1e9,
+    "minimum_bound": 1e-6,
+    "invalid_bound": 1e38,
+    "e4m3_block": 16,
+    "small_block": 32,
+    "global_scale_limit": 1e30,
+    "accumulator_crest_limit": 4.0,
+    "accumulator_headroom": 0.5,
+    "accumulator_worst_case_from": 4.0,
+    "softmax_mean": 0.5,
+    "normalized_weight_floor": 0.001,
+    "unstable_error": 0.5,
+    "rank_min": 0.01,
+    "rank_max": 0.99,
+    "envelope_min": 2.0,
+    "envelope_max": 16.0,
+    "envelope_scale": 0.25
+  },
+  "formats": {
+    "bound_proxies": {"int8": "fp8_e4m3", "mxfp6": "fp8_e4m3", "int4": "fp4"},
+    "quantized_operands": ["int8", "fp8_e4m3", "fp8_e5m2", "mxfp6", "int4", "fp4"],
+    "integral_maxima": {"int8": 127, "int4": 7},
+    "e2m1_levels": [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+    "mxfp6_max": 28.0,
+    "mxfp6_fraction_bits": 2,
+    "mxfp6_min_exp": -2
+  }
+}

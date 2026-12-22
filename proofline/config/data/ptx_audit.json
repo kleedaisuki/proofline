@@ -1,0 +1,28 @@
+{
+  "default": {
+    "architecture": "sm_90a",
+    "targets": {
+      "sm70": {"device": "v100"},
+      "sm72": {},
+      "sm75": {"device": "t4"},
+      "sm80": {"device": "a100"},
+      "sm86": {"device": "a10g"},
+      "sm87": {},
+      "sm89": {"device": "l40s"},
+      "sm90": {"device": "h100", "accelerated": true, "wgmma_requires_suffix": true},
+      "sm100": {"device": "b200", "accelerated": true},
+      "sm101": {"accelerated": true},
+      "sm103": {"device": "b300", "accelerated": true},
+      "sm120": {"device": "rtx5090_measured", "accelerated": true},
+      "cdna3": {"device": "mi300x"},
+      "cdna4": {"device": "mi355x"}
+    },
+    "near_distance": 2,
+    "near_loads": 2,
+    "fp_chain": 4,
+    "scalar_memory_ops": 2,
+    "sync_global_loads": 4,
+    "sync_shared_stores": 2,
+    "reduction_block": 256
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "diagnosis": {
+    "max_module_probes": 64,
+    "causal_probes": 4,
+    "causal_reduction_pct": 50.0,
+    "tf32_ops": ["mm", "addmm", "bmm", "addbmm", "baddbmm", "matmul", "_convolution", "convolution", "linear"]
+  }
+}

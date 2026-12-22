@@ -1,0 +1,165 @@
+{
+  "positive_count": {
+    "type": "integer", "minimum": 1,
+    "fields": {
+      "check": ["prompt_len", "batch_size"],
+      "diff": ["prompt_len", "batch_size"],
+      "fit": ["prompt_len"],
+      "legacy": ["prompt_len", "batch_size", "grad_accum"],
+      "serving": ["prompt_len", "batch_size"],
+      "schedule": ["batch", "heads", "kv_heads", "q_len", "kv_len", "head_dim", "v_head_dim",
+                   "mla_rope_dim", "mla_rank", "paged_kv_block", "experts", "tokens", "top_k_experts",
+                   "hidden", "ffn", "rows", "m", "n", "k"],
+      "forge": ["kernels", "m", "n", "k", "batch", "heads", "kv_heads", "q_len", "kv_len", "head_dim",
+                "rows", "hidden", "steps", "experts", "tokens", "top_k_experts", "ffn"],
+      "cluster": ["world_size", "prompt_len", "gen_len", "tp", "pp", "cp", "ep", "seq_len",
+                  "global_batch_seqs", "micro_batch_seqs", "vpp_chunks", "prefill_ep"],
+      "launch": ["max_fallback_seqs", "max_parallel"],
+      "discover": ["batch_tokens", "seq_len", "latent", "rank", "kernel_size", "batch", "semiring_hidden", "state_dim"],
+      "discovery_api": ["stability_matrix_size"],
+      "fleet_api": ["lora_target_modules", "parallel_global_batch_size", "packing_max_jobs"],
+      "verify_ptx": ["max_dim"],
+      "plan_diffusion": ["steps"],
+      "plan_parallel": ["world_size"],
+      "plan_grpo": ["prompt_len", "gen_len", "group_size", "batch_size"],
+      "plan_lora": ["lora_rank", "seq_len", "batch_size"],
+      "bench": ["iters"],
+      "autoloop": ["iters"]
+    }
+  },
+  "nonnegative_count": {
+    "type": "integer", "minimum": 0,
+    "fields": {
+      "check": ["gen_len"],
+      "diff": ["gen_len"],
+      "fit": ["gen_len"],
+      "legacy": ["gen_len", "spec_tokens", "pack_jobs", "recommend_parallel"],
+      "serving": ["gen_len", "gguf_gen_len", "certificate_gen_len"],
+      "fleet_api": ["parallel_gen_len", "workload_gen_len"],
+      "plan_grpo": ["lora_rank"],
+      "bench": ["warmup"],
+      "autoloop": ["warmup"]
+    }
+  },
+  "register_count": {
+    "type": "integer", "minimum": 1, "maximum": 255,
+    "fields": {
+      "schedule": ["max_regs"],
+      "blueprint": ["max_regs"],
+      "optimize": ["max_regs"],
+      "forge": ["max_regs"],
+      "autoloop": ["max_regs"]
+    }
+  },
+  "shortlist": {
+    "type": "integer", "minimum": 1, "maximum": 20,
+    "fields": {"schedule": ["top_k"], "optimize": ["top_k"], "cluster": ["top_k"]}
+  },
+  "positive": {
+    "type": "number", "exclusiveMinimum": 0,
+    "fields": {
+      "fit": ["ttft_slo_ms", "tpot_slo_ms", "host_bw_gbs"],
+      "legacy": ["host_bw_gbs"],
+      "hardware": ["smem_per_sm_kb", "regfile_per_sm_kb", "sparse_24_multiplier", "vram_gb", "sfu_approx_multiplier"],
+      "custom_device": ["bandwidth_bps"],
+      "cluster": ["ttft_p99_slo_ms", "tpot_p99_slo_ms", "cross_dc_rtt_ms"],
+      "autoloop": ["min_speedup", "session_min_speedup"],
+      "autoopt": ["floor_us", "input_bound"],
+      "discover": ["input_scale", "max_rel_err"],
+      "pareto": ["input_bound"],
+      "verify_ptx": ["input_bound"],
+      "stages": ["backward_traffic_ratio", "backward_work_ratio"],
+      "launch": ["minimum_weights_gib"]
+    }
+  },
+  "nonnegative": {
+    "type": "number", "minimum": 0,
+    "fields": {
+      "fit": ["host_ram_gb"],
+      "legacy": ["host_ram_gb", "kv_cache_gb", "bg_vram_gb"],
+      "hardware": ["tau_graph", "tau_grid_sync_us", "tau_cluster_sync_us", "host_bw_gbs", "hourly_usd"],
+      "custom_device": ["tau_graph", "tau_eager", "sram_mb"],
+      "discover": ["mean_to_std"],
+      "discovery_api": ["stability_ratio"],
+      "fleet_api": ["post_training_reserve_gib", "training_reserve_gib", "packing_reserve_gib", "cfg_scale"],
+      "launch": ["vram_reserve_gib"],
+      "graph": ["sdpa_backward_ratio"]
+    }
+  },
+  "fraction": {
+    "type": "number", "minimum": 0, "maximum": 1,
+    "fields": {
+      "fit": ["prefix_hit"],
+      "trace": ["nonzero_ratio"],
+      "stages": ["recurrent_l2_fraction"],
+      "cluster": ["min_ettr"]
+    }
+  },
+  "relative_to_mean": {
+    "type": "number", "minimum": 1,
+    "fields": {
+      "schedule": ["skew"],
+      "forge": ["skew"],
+      "cluster": ["moe_skew"],
+      "autoloop": ["min_headroom"],
+      "autoopt": ["outlier_ratio"],
+      "pareto": ["condition_number", "outlier_ratio"],
+      "graph": ["sram_binding_ratio"]
+    }
+  },
+  "signed_delta": {
+    "type": "number", "fields": {"diff": ["fail_on_regression"]}
+  },
+  "seed": {
+    "type": "integer", "minimum": 0, "maximum": 9223372036854775807,
+    "fields": {"bench": ["seed"], "autoloop": ["seed"], "locate_error": ["seed"], "pareto": ["seed"]}
+  },
+  "optimization_batch": {
+    "type": "integer", "minimum": 1, "maximum": 16,
+    "fields": {"autoopt": ["batch_size", "max_candidates"]}
+  },
+  "optimization_rounds": {
+    "type": "integer", "minimum": 1, "maximum": 200,
+    "fields": {"autoopt": ["max_rounds"], "autoloop": ["top_k"]}
+  },
+  "optimization_patience": {
+    "type": "integer", "minimum": 1, "maximum": 50,
+    "fields": {"autoopt": ["patience"]}
+  },
+  "loop_patience": {
+    "type": "integer", "minimum": 1, "maximum": 100,
+    "fields": {"autoloop": ["patience"]}
+  },
+  "loop_efficiency": {
+    "type": "number", "minimum": 0.001, "maximum": 1,
+    "fields": {"autoloop": ["target_efficiency"]}
+  },
+  "optimization_efficiency": {
+    "type": "number", "minimum": 0.1, "maximum": 1,
+    "fields": {"autoopt": ["target_eff"], "forge": ["target_eff"]}
+  },
+  "cluster_zero_stage": {
+    "type": "integer", "minimum": 0, "maximum": 3,
+    "fields": {"cluster": ["zero_stage"]}
+  },
+  "cluster_cache_share": {
+    "type": "number", "minimum": 0, "maximum": 0.99,
+    "fields": {"cluster": ["prefix_hit"]}
+  },
+  "cluster_tolerance": {
+    "type": "number", "exclusiveMinimum": 0, "maximum": 200,
+    "fields": {"cluster": ["tolerance_pct"]}
+  },
+  "coefficient_of_variation": {
+    "type": "number", "minimum": 0, "maximum": 5,
+    "fields": {"cluster": ["prompt_cv", "gen_cv"]}
+  },
+  "percentage": {
+    "type": "number", "minimum": 0, "maximum": 100,
+    "fields": {"cluster": ["min_goodput_mfu"], "legacy": ["bg_tc_util_pct", "bg_bw_util_pct"]}
+  },
+  "matrix_width": {
+    "type": "integer", "minimum": 2,
+    "fields": {"discover": ["hidden"]}
+  }
+}

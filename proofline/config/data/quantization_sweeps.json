@@ -1,0 +1,12 @@
+{
+  "default": {
+    "formats": [
+      {"fmt": "bf16", "kv_dtype": "bf16"},
+      {"fmt": "w8a16", "kv_dtype": "bf16"},
+      {"fmt": "w4a16", "kv_dtype": "bf16"},
+      {"fmt": "w4a16", "kv_dtype": "bf16", "group_size": 128},
+      {"fmt": "w4a16", "kv_dtype": "fp8", "group_size": 128},
+      {"fmt": "fp8", "kv_dtype": "fp8"}
+    ]
+  }
+}

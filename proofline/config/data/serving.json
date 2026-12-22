@@ -1,0 +1,30 @@
+{
+  "inference": {
+    "norm_flops": 6,
+    "rotary_flops": 6,
+    "softmax_flops": 6,
+    "scan_flops": 6,
+    "activation_flops": 4,
+    "gated_activation_flops": 5,
+    "ssm_state_bytes": 4,
+    "compressed_kv_stride": 32,
+    "unpack_tile_rows": 128,
+    "prefix_hit_cap": 0.99,
+    "min_link_gbs": 12.5,
+    "fallback_link_gbs": 56,
+    "fast_link_gbs": 200,
+    "fast_collective_us": 3.5,
+    "slow_collective_us": 12,
+    "batch_growth": 1.45,
+    "frontier_steps": 7,
+    "pd_min_speedup": 1.03,
+    "kv_pool_util": 0.85,
+    "vram_reserve_gib": 1.5,
+    "chunked_prefill": true,
+    "allow_pd_disagg": true,
+    "tp_degrees": [],
+    "spec_accept_ratio": 0.6,
+    "gguf_headroom_gib": 2.5,
+    "trace_selectivity": [0.125, 0.5, 1.0]
+  }
+}

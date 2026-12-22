@@ -1,0 +1,16 @@
+{
+  "default": {
+    "async_tp_fraction": 0.65,
+    "gradient_overlap": 0.85,
+    "sharded_activation_fraction": 0.65,
+    "shared_compute_vendors": ["nvidia", "amd"],
+    "min_shared_sms": 16,
+    "min_compute_fraction": 0.5,
+    "switched_topologies": ["nvswitch", "ici_torus"],
+    "zero_stages": [0, 1, 2, 3],
+    "sequence_parallel": [true, false],
+    "reserve_gib": 2.0,
+    "moe_skew_factor": 1.25,
+    "optimizer": "adamw"
+  }
+}

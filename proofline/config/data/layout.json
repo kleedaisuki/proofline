@@ -1,0 +1,22 @@
+{
+  "shared_memory": {
+    "alignment_bytes": 16,
+    "max_vector_bytes": 16,
+    "phase_lane_bytes": 4,
+    "high_conflict_way": 8,
+    "min_operand_bytes": 65536,
+    "sector_amplification": 2.0,
+    "swizzles": [
+      ["SWIZZLE_128B (CuTe Swizzle<3,4,3>)", 3, 4, 3],
+      ["SWIZZLE_64B (CuTe Swizzle<2,4,3>)", 2, 4, 3],
+      ["SWIZZLE_32B (CuTe Swizzle<1,4,3>)", 1, 4, 3],
+      ["XOR_BANK_3B_M3 (Swizzle<3,3,3>)", 3, 3, 3],
+      ["XOR_BANK_4B_M3 (Swizzle<4,3,4>)", 4, 3, 4],
+      ["XOR_BANK_5B_M2 (Swizzle<5,2,5>)", 5, 2, 5],
+      ["XOR_BANK_4B_M2 (Swizzle<4,2,4>)", 4, 2, 4],
+      ["XOR_BANK_3B_M2 (Swizzle<3,2,3>)", 3, 2, 3],
+      ["XOR_BANK_5B_S6 (Swizzle<5,2,6>)", 5, 2, 6],
+      ["XOR_BANK_5B_S7 (Swizzle<5,2,7>)", 5, 2, 7]
+    ]
+  }
+}

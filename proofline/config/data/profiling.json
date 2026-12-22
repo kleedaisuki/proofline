@@ -1,0 +1,25 @@
+{
+  "timeline": {
+    "top_kernels": 5,
+    "projection_min_bytes": 1048576,
+    "gpu_categories": ["kernel", "gpu_memcpy", "gpu_memset", "cuda_kernel"],
+    "copy_categories": ["gpu_memcpy"],
+    "copy_name_pattern": "\\b(?:dtod|d2d|device\\s*(?:->|to)\\s*device)\\b",
+    "host_categories": ["cpu_op", "user_annotation", "python_function"],
+    "step_categories": ["user_annotation", "cpu_op"],
+    "step_prefix": "ProfilerStep",
+    "stream_marker": "stream"
+  },
+  "live": {
+    "warmup": 3,
+    "iterations": 25,
+    "graph_repeat": 2,
+    "idle_gpu_percent": 10,
+    "idle_memory_mib": 6500,
+    "query_timeout_s": 5
+  },
+  "rollout": {
+    "batch_candidates": [1, 2, 4, 8, 16, 32, 64, 128, 256],
+    "latency_tolerance": 1.25
+  }
+}

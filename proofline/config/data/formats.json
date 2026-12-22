@@ -1,0 +1,79 @@
+{
+  "bf16": {"aliases": ["bfloat16"], "storage_bytes": 2, "trace_dtype": "bf16"},
+  "fp16": {"aliases": ["float16", "half"], "storage_bytes": 2, "trace_dtype": "fp16"},
+  "fp16_accum": {
+    "aliases": ["fp16_acc", "fp16_fp16acc", "half_accum"],
+    "storage_bytes": 2,
+    "packed": true,
+    "rates": [{"source": "F", "multiplier": "fp16_accum_multiplier", "floor_at_base": true}]
+  },
+  "fp32": {
+    "aliases": ["float32", "float"],
+    "storage_bytes": 4,
+    "trace_dtype": "fp32",
+    "sparse": false,
+    "rates": [{"source": "F_fp32"}, {"source": "F", "scale": 0.5}]
+  },
+  "fp64": {
+    "aliases": ["float64", "double"],
+    "storage_bytes": 8,
+    "trace_dtype": "fp64",
+    "sparse": false,
+    "rates": [{"source": "F_fp32", "scale": 0.5}, {"source": "F", "scale": 0.25}]
+  },
+  "tf32": {
+    "aliases": ["tfloat32"],
+    "storage_bytes": 4,
+    "trace_dtype": "fp32",
+    "rates": [{"source": "F_tf32"}, {"source": "F_fp32"}, {"source": "F", "scale": 0.5}]
+  },
+  "fp8": {
+    "aliases": ["float8", "float8_e4m3fn", "float8_e5m2", "fp8_e4m3", "fp8_e5m2"],
+    "storage_bytes": 1,
+    "rates": [{"source": "F_fp8"}, {"source": "F", "scale": 2}]
+  },
+  "fp8_block": {
+    "aliases": ["fp8_block128", "fp8_1x128", "fp8_e4m3_block"],
+    "storage_bytes": 1.03125,
+    "rates": [
+      {"source": "F_fp8", "requires": "supports_fp8"},
+      {"source": "F", "scale": 2, "requires": "supports_fp8"}
+    ]
+  },
+  "mxfp8": {"extends": "fp8_block", "aliases": ["mx_fp8"]},
+  "mxfp6": {"extends": "mxfp8", "aliases": ["mx_fp6", "fp6"], "storage_bytes": 0.78125},
+  "nvfp4": {
+    "aliases": ["nv_fp4", "fp4_block16", "fp4_e2m1_nv"],
+    "storage_bytes": 0.5625,
+    "rates": [
+      {"source": "F_fp4", "requires": "supports_fp4"},
+      {"source": "F_fp8", "scale": 2, "requires": "supports_fp4"},
+      {"source": "F", "scale": 4, "requires": "supports_fp4"},
+      {"source": "F_fp8", "requires": "supports_fp8"},
+      {"source": "F", "scale": 2, "requires": "supports_fp8"}
+    ]
+  },
+  "mxfp4": {"extends": "nvfp4", "aliases": ["mx_fp4", "fp4_block32"], "storage_bytes": 0.53125},
+  "int4": {
+    "aliases": ["uint4", "fp4", "nf4"],
+    "storage_bytes": 0.5,
+    "rates": [{"source": "F_fp4"}, {"source": "F_fp8", "scale": 2}, {"source": "F", "scale": 4}]
+  },
+  "int8": {
+    "aliases": ["qint8", "uint8"],
+    "storage_bytes": 1,
+    "rates": [{"source": "F_int8"}, {"source": "F_fp8"}, {"source": "F", "scale": 2}]
+  },
+  "w4a16": {"aliases": ["awq", "gptq", "nf4_w4a16", "int4_w4a16"], "storage_bytes": 0.5, "activation_bytes": 2},
+  "w8a16": {"aliases": ["int8_w8a16", "fp8_w8a16"], "storage_bytes": 1, "activation_bytes": 2},
+  "w4a8": {
+    "aliases": ["int4_w4a8", "fp4_w4a8"],
+    "storage_bytes": 0.5,
+    "activation_bytes": 1,
+    "rates": [
+      {"source": "F_fp8", "requires": "supports_fp8"},
+      {"source": "F", "scale": 2, "requires": "supports_fp8"},
+      {"source": "F_int8", "floor_at_base": true}
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "cuda_cpp_cute": {"compute": 0.93, "memory": 0.91},
+  "triton": {"compute": 0.89, "pdl_compute": 0.85, "memory": 0.90},
+  "rust_gpu_ptx": {"compute": 0.88, "pdl_compute": 0.80, "memory": 0.89},
+  "cpu_c_simd": {"cpu": true, "compute": 0.84, "memory": 0.84},
+  "cpu_rust_simd": {"cpu": true, "compute": 0.83, "memory": 0.83}
+}

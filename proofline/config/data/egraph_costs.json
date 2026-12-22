@@ -1,0 +1,88 @@
+{
+  "matmul": {
+    "work": "2 * batch * m * k * n",
+    "traffic": "(left + right + out) * item",
+    "kernels": 1,
+    "algorithm": "direct"
+  },
+  "strassen_matmul": {
+    "let": {"levels": "floor(log2(max(min(m,k,n) / leaf_size, 2)))"},
+    "work": "(2 * m * k * n * (7/8)**levels + 18 * m * n * levels) * 1.35",
+    "traffic": "(left + right + out) * item * (1 + 1.8 * levels)",
+    "kernels": "1 + 6 * levels",
+    "algorithm": "strassen_matmul"
+  },
+  "add": {
+    "work": "out", "traffic": "3 * out * item", "kernels": 1,
+    "algorithm": "distributive_factor"
+  },
+  "bias_add": {
+    "work": "out", "traffic": "(width if fused else (2*out + width)) * item",
+    "kernels": "0 if fused else 1", "algorithm": "layernorm_affine_absorb"
+  },
+  "scale": {
+    "work": "out", "traffic": "2 * out * item", "kernels": 1,
+    "algorithm": "softmax_scale_absorb"
+  },
+  "scale_rows": {"extends": "scale", "algorithm": "norm_gamma_absorb"},
+  "rmsnorm": {
+    "work": "(4 if affine else 3) * out",
+    "traffic": "(2 * out + (width if affine else 0)) * item",
+    "kernels": 1, "algorithm": "norm_gamma_absorb"
+  },
+  "layernorm": {
+    "work": "(6 if affine else 4) * out",
+    "traffic": "(2 * out + (2 * width if affine else 0)) * item",
+    "kernels": 1, "algorithm": "layernorm_affine_absorb"
+  },
+  "softmax": {"extends": "scale", "work": "6 * out", "algorithm": "online_softmax"},
+  "kronecker_dense": {
+    "work": "2 * p * r * q * s",
+    "traffic": "(p*r*q*s + q*s + p*r) * item",
+    "kernels": 2, "algorithm": "direct"
+  },
+  "kronecker_vec_fast": {
+    "work": "2 * (r*s*q + r*q*p)",
+    "traffic": "(p*q + r*s + s*q + r*q + r*p) * item",
+    "kernels": 2, "algorithm": "kronecker_vec"
+  },
+  "woodbury_dense_solve": {
+    "work": "(2/3)*(d*d*d) + 2*d*d", "traffic": "(d*d + 2*d) * item",
+    "kernels": 2, "algorithm": "direct"
+  },
+  "woodbury_factored_solve": {
+    "work": "4*d*r*r + (2/3)*(r*r*r) + 6*d*r + 3*d",
+    "traffic": "(2*d*r + r*r + 4*d) * item", "kernels": 3, "algorithm": "woodbury_solve"
+  },
+  "conv2d_direct": {
+    "let": {"io": "(b*(cin + cout)*h*w + cout*cin*k*k) * item"},
+    "work": "2*b*cout*cin*h*w*k*k", "traffic": "io", "kernels": 1, "algorithm": "direct_conv"
+  },
+  "conv2d_winograd_f2x2": {
+    "extends": "conv2d_direct",
+    "let": {"tiles": "b * ceildiv(h, 2) * ceildiv(w, 2)"},
+    "work": "2*16*cin*cout*tiles + (32*cin + 24*cout)*tiles + 16*cin*cout",
+    "traffic": "io * 1.15", "kernels": 3, "algorithm": "winograd_f2x2_3x3"
+  },
+  "conv2d_winograd_f4x4": {
+    "extends": "conv2d_direct",
+    "let": {"tiles": "b * ceildiv(h, 4) * ceildiv(w, 4)"},
+    "work": "2*36*cin*cout*tiles + (72*cin + 60*cout)*tiles + 36*cin*cout",
+    "traffic": "io * 1.3", "kernels": 3, "algorithm": "winograd_f4x4_3x3"
+  },
+  "conv2d_fft": {
+    "extends": "conv2d_direct",
+    "let": {"area": "max(h*w, 4)"},
+    "work": "b * (5*area*log2(area)*(cin+cout) + 8*area*cin*cout)",
+    "traffic": "io * 1.4", "kernels": 3, "algorithm": "fft_conv"
+  },
+  "variance_two_pass": {
+    "work": "4*rows*cols", "traffic": "(2*rows*cols + rows)*item", "kernels": 2,
+    "algorithm": "direct"
+  },
+  "variance_welford": {
+    "work": "5*rows*cols", "traffic": "(rows*cols + rows)*item", "kernels": 1,
+    "algorithm": "welford_variance"
+  },
+  "variance_one_pass": {"extends": "variance_welford", "work": "3*rows*cols", "algorithm": "one_pass_variance"}
+}

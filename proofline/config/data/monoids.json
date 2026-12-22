@@ -1,0 +1,54 @@
+{
+  "policy": {
+    "seed": 0,
+    "verify_cpu": true,
+    "verify_z3": true,
+    "split_axis": true,
+    "emit_backward_remat": true,
+    "num_splits": 4,
+    "tile_input_scale": 0.25,
+    "factorization_work": 4.0,
+    "projection_work": 2.0,
+    "sample_extent": 16,
+    "fold_tile": 4,
+    "fold_shards": 3,
+    "tile_probe_extent": 5,
+    "reduction_probe_extent": 11,
+    "exp_proof_timeout_ms": 1500,
+    "center_proof_timeout_ms": 2000,
+    "sample_tile": 3,
+    "parity_tolerance": 1e-5,
+    "max_rel_error": 0.05,
+    "state_bytes": 4,
+    "work_per_cell": 3,
+    "work_per_accumulation": 2,
+    "cuts": {
+      "intermediates_full": {
+        "save": "intermediates", "moves": 2, "input_moves": 3,
+        "output_moves": 3, "work_passes": 3, "replay_passes": 0
+      },
+      "summary_and_output": {
+        "save": "summary", "moves": 2, "input_moves": 3,
+        "output_moves": 3, "work_passes": 3, "replay_passes": 1
+      },
+      "recompute_all": {
+        "save": "none", "moves": 0, "input_moves": 4,
+        "output_moves": 2, "work_passes": 3, "replay_passes": 2
+      }
+    },
+    "precision_probes": ["bf16", "fp16"],
+    "rank_fractions": [0.125, 0.25, 0.5],
+    "window_fractions": [0.25, 0.5],
+    "polynomials": {
+      "sin": [0, 1, 0, -0.16666666666666666],
+      "cos": [1, 0, -0.5, 0],
+      "tanh": [0, 1, 0, -0.3333333333333333],
+      "sigmoid": [0.5, 0.25, 0, -0.020833333333333332],
+      "exp": [1, 1, 0.5, 0.16666666666666666]
+    },
+    "block_r": 64,
+    "block_out": 64,
+    "num_warps": 4,
+    "num_stages": 2
+  }
+}

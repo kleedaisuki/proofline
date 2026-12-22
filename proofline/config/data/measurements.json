@@ -1,0 +1,15 @@
+{
+  "paired": {
+    "cache_floor_mib": 32,
+    "cache_cap_mib": 256,
+    "cache_multiplier": 2.0,
+    "free_memory_fraction": 0.25,
+    "foreign_device_drain_us": 50.0,
+    "host_cuda_drain_us": 500.0,
+    "stream_drain_us": 200.0,
+    "stream_drain_fraction": 0.25,
+    "severe_drain_us": 1000.0,
+    "severe_drain_fraction": 0.5,
+    "shared_gpu_allowed_hits": 1
+  }
+}

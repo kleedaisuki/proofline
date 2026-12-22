@@ -1,0 +1,140 @@
+{
+  "scaled_dot_product_attention": {
+    "adapter": "scaled_dot_product_attention",
+    "aliases": [],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": "sdpa_backward_ratio",
+    "bwd_dw_ratio": 0,
+    "alignment": "top_left"
+  },
+  "selective_scan_fn": {
+    "adapter": "selective_scan_fn",
+    "aliases": [
+      "selective_scan_ref",
+      "selective_scan_bridge",
+      "_selective_scan_fn",
+      "SelectiveScanCuda",
+      "_SelectiveScanOflex",
+      "SelectiveScanFn"
+    ],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": 2.5,
+    "bwd_dw_ratio": 0.5
+  },
+  "mamba_chunk_scan": {
+    "adapter": "mamba_chunk_scan",
+    "aliases": [
+      "selective_scan_chunk_fn",
+      "mamba_chunk_scan_combined"
+    ],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": 2.5,
+    "bwd_dw_ratio": 0.5,
+    "shape": {
+      "fallback_state": 64
+    }
+  },
+  "cross_scan_fn": {
+    "adapter": "cross_scan_fn",
+    "aliases": [
+      "CrossScanTritonF",
+      "CrossScanF"
+    ],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": 1,
+    "bwd_dw_ratio": 0,
+    "shape": {
+      "directions": 4
+    }
+  },
+  "cross_merge_fn": {
+    "adapter": "cross_merge_fn",
+    "aliases": [
+      "CrossMergeTritonF",
+      "CrossMergeF"
+    ],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": 1,
+    "bwd_dw_ratio": 0
+  },
+  "flash_attn_func": {
+    "adapter": "flash_attn_func",
+    "aliases": [
+      "flash_attn_qkvpacked_func",
+      "FlashAttnFunc",
+      "FlashAttnQKVPackedFunc"
+    ],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": "sdpa_backward_ratio",
+    "bwd_dw_ratio": 0,
+    "alignment": "bottom_right"
+  },
+  "dcnv4_func": {
+    "adapter": "dcnv4_func",
+    "aliases": [
+      "DCNv4Function",
+      "dcnv4_forward",
+      "dcnv4_core_pytorch"
+    ],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": 2.5,
+    "bwd_dw_ratio": 0,
+    "shape": {
+      "kernel_h": 3,
+      "kernel_w": 3,
+      "stride_h": 1,
+      "stride_w": 1,
+      "pad_h": 1,
+      "pad_w": 1,
+      "dilation_h": 1,
+      "dilation_w": 1,
+      "group": 4
+    }
+  },
+  "dcnv3_func": {
+    "adapter": "dcnv3_func",
+    "aliases": [
+      "DCNv3Function",
+      "dcnv3_forward",
+      "dcnv3_core_pytorch"
+    ],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": 2.5,
+    "bwd_dw_ratio": 0,
+    "shape": {
+      "kernel_h": 3,
+      "kernel_w": 3,
+      "stride_h": 1,
+      "stride_w": 1,
+      "pad_h": 1,
+      "pad_w": 1,
+      "dilation_h": 1,
+      "dilation_w": 1,
+      "group": 4
+    }
+  },
+  "ms_deform_attn_func": {
+    "adapter": "ms_deform_attn_func",
+    "aliases": [
+      "MSDeformAttnFunction",
+      "FlashDeformAttnFunction",
+      "ms_deform_attn_core_pytorch",
+      "flash_deform_attn"
+    ],
+    "kernels": 1,
+    "serial_steps": 1,
+    "bwd_dx_ratio": 2.5,
+    "bwd_dw_ratio": 0,
+    "shape": {
+      "fallback_points": 16
+    }
+  }
+}

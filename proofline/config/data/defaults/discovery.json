@@ -1,0 +1,13 @@
+{
+  "discovery_api": {
+    "preset": "mla_decode",
+    "recurrence_kind": "mamba2",
+    "stability_matrix_size": 1024,
+    "stability_ratio": 10.0,
+    "fp32_accum": true,
+    "verify_numeric": true,
+    "eval_mode": true,
+    "verify_z3": false,
+    "emit_scaffold": true
+  }
+}

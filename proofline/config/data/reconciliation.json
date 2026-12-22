@@ -1,0 +1,191 @@
+{
+  "thresholds": {
+    "saturation_pct": 60,
+    "dominance_margin_pp": 10,
+    "occupancy_tolerance_pp": 12.5,
+    "register_tolerance": 16,
+    "vectorized_loads_pct": 50,
+    "min_global_loads": 4,
+    "sass_recognition_pct": 95,
+    "coalescing_pct": 75,
+    "sectors_per_request": 32,
+    "l2_hit_pct": 40
+  },
+  "metrics": {
+    "duration": [
+      "gpu__time_duration.sum",
+      "duration"
+    ],
+    "achieved_occupancy_pct": [
+      "sm__warps_active.avg.pct_of_peak_sustained_active",
+      "achieved occupancy"
+    ],
+    "theoretical_occupancy_pct": [
+      "sm__maximum_warps_per_active_cycle_pct",
+      "theoretical occupancy"
+    ],
+    "registers_per_thread": [
+      "launch__registers_per_thread",
+      "registers per thread"
+    ],
+    "smem_requested": [
+      "launch__shared_mem_per_block",
+      "shared memory per block"
+    ],
+    "smem_allocated": [
+      "launch__shared_mem_per_block_allocated"
+    ],
+    "smem_static": [
+      "launch__shared_mem_per_block_static",
+      "static shared memory per block"
+    ],
+    "smem_dynamic": [
+      "launch__shared_mem_per_block_dynamic",
+      "dynamic shared memory per block"
+    ],
+    "compute_throughput_pct": [
+      "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+      "compute (sm) throughput"
+    ],
+    "dram_throughput_pct": [
+      "gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed",
+      "dram__throughput.avg.pct_of_peak_sustained_elapsed",
+      "dram throughput"
+    ],
+    "memory_subsystem_throughput_pct": [
+      "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed",
+      "memory throughput"
+    ],
+    "l1_hit_rate_pct": [
+      "l1tex__t_sector_hit_rate.pct",
+      "l1/tex hit rate"
+    ],
+    "l2_hit_rate_pct": [
+      "lts__t_sector_hit_rate.pct",
+      "l2 hit rate"
+    ],
+    "gmem_load_sectors": [
+      "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum"
+    ],
+    "gmem_load_requests": [
+      "l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum"
+    ],
+    "gmem_load_efficiency_pct": [
+      "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct",
+      "global load efficiency"
+    ],
+    "smem_bank_conflicts_ld": [
+      "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum"
+    ],
+    "smem_bank_conflicts_st": [
+      "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum"
+    ],
+    "smem_ld_requests": [
+      "l1tex__t_requests_pipe_lsu_mem_shared_op_ld.sum"
+    ],
+    "smem_st_requests": [
+      "l1tex__t_requests_pipe_lsu_mem_shared_op_st.sum"
+    ],
+    "smem_ld_wavefronts": [
+      "l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum"
+    ],
+    "smem_st_wavefronts": [
+      "l1tex__data_pipe_lsu_wavefronts_mem_shared_op_st.sum"
+    ]
+  },
+  "stalls": {
+    "long_scoreboard": [
+      "stalled_long_scoreboard",
+      "stall long scoreboard"
+    ],
+    "short_scoreboard": [
+      "stalled_short_scoreboard",
+      "stall short scoreboard"
+    ],
+    "math_pipe_throttle": [
+      "stalled_math_pipe_throttle",
+      "stall math pipe throttle"
+    ],
+    "mio_throttle": [
+      "stalled_mio_throttle",
+      "stall mio throttle"
+    ],
+    "lg_throttle": [
+      "stalled_lg_throttle",
+      "stall lg throttle"
+    ],
+    "tex_throttle": [
+      "stalled_tex_throttle",
+      "stall tex throttle"
+    ],
+    "barrier": [
+      "stalled_barrier",
+      "stall barrier"
+    ],
+    "wait": [
+      "stalled_wait",
+      "stall wait"
+    ],
+    "drain": [
+      "stalled_drain",
+      "stall drain"
+    ],
+    "no_instruction": [
+      "stalled_no_instruction",
+      "stall no instruction"
+    ],
+    "not_selected": [
+      "stalled_not_selected",
+      "stall not selected"
+    ],
+    "selected": [
+      "stalled_selected",
+      "stall selected"
+    ]
+  },
+  "scan": {
+    "max_files": 5000,
+    "max_source_bytes": 16777216,
+    "max_source_files": 16,
+    "max_preceding_notes": 8,
+    "max_kernel_notes": 16,
+    "max_sass_files": 16,
+    "max_ptxas_files": 8,
+    "cuobjdump_timeout_s": 30,
+    "max_ptx_audits": 8,
+    "max_cubin_disassemblies": 4
+  },
+  "bindings": {
+    "cache_l1_l2": [
+      "l2",
+      "l1",
+      "cache"
+    ],
+    "smem": [
+      "smem",
+      "shared"
+    ],
+    "dram": [
+      "hbm",
+      "dram"
+    ],
+    "serial": [
+      "serial"
+    ],
+    "launch": [
+      "launch"
+    ],
+    "compute": [
+      "compute",
+      "mma",
+      "tensor",
+      "alu",
+      "sfu",
+      "exp2"
+    ],
+    "memory_unspecified": [
+      "bandwidth",
+      "memory"
+    ]
+  }
+}

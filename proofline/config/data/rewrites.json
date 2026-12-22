@@ -1,0 +1,31 @@
+{
+  "default": {
+    "enabled": [
+      "identities", "cse", "manual_sdpa", "eval_batch_norm", "matrix_chain",
+      "shared_input", "winograd", "fft", "rematerialization"
+    ],
+    "write_cost": 0.0,
+    "candidate_min_gain": 0.001,
+    "projection_min_count": 2,
+    "winograd_channel_tile": 32,
+    "fft_min_kernel": 5,
+    "fft_butterfly_cost": 5.0,
+    "complex_multiply_cost": 8.0,
+    "pure_reshapes": [
+      "view", "_unsafe_view", "reshape", "_reshape_alias", "flatten", "unflatten",
+      "squeeze", "unsqueeze", "detach", "alias", "contiguous", "lift_fresh"
+    ],
+    "zero_preserving": [
+      "neg", "abs", "relu", "leaky_relu", "hardtanh", "gelu", "silu", "tanh",
+      "sin", "tan", "erf", "square", "sqrt", "sgn", "conj_physical", "clone"
+    ],
+    "commutative": ["add", "mul", "maximum", "minimum"],
+    "impure": [
+      "rand", "randn", "randint", "rand_like", "randn_like", "randint_like",
+      "randperm", "bernoulli", "multinomial", "normal", "poisson", "uniform_",
+      "normal_", "exponential_", "cauchy_", "log_normal_", "geometric_",
+      "dropout", "native_dropout", "feature_dropout", "alpha_dropout", "rrelu",
+      "rrelu_", "empty", "empty_like", "empty_strided", "new_empty"
+    ]
+  }
+}

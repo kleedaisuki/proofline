@@ -1,0 +1,53 @@
+{
+  "policy": {
+    "comparison": ["b200", "h100", "rtx5090_measured", "a100", "l4", "t4"],
+    "fp16_fallback_arches": ["sm70", "sm75"],
+    "fp8_formats": ["fp8", "fp8_block", "mxfp8", "mxfp6", "w4a8"],
+    "fp4_formats": ["int4", "nvfp4", "mxfp4"],
+    "unified_spill_gbs": 7,
+    "usable_fraction": 0.9,
+    "training_work": 3,
+    "training_param_copies": 4,
+    "training_syncs": 2,
+    "training_spill_transfers": 2,
+    "tile_memory_floor": 16384,
+    "tile_buffers": 2,
+    "tile_side_min": 16,
+    "tile_side_max": 128,
+    "split_depth": 4096,
+    "split_occupancy": 0.5,
+    "wave_advice": 0.75,
+    "sfu_advice": 0.5,
+    "barriers": ["ssm_scan", "fft", "linalg_decomp", "reduce"],
+    "local_reductions": ["layer_norm", "rms_norm", "group_norm", "instance_norm", "softmax", "log_softmax"],
+    "local_output_fraction": 0.5,
+    "pointwise": [
+      "relu", "relu_", "leaky_relu", "gelu", "silu", "sigmoid", "tanh", "exp",
+      "log", "sqrt", "rsqrt", "neg", "abs", "pow", "clamp", "where", "masked_fill",
+      "dropout", "contiguous", "softplus", "square", "reciprocal", "lerp",
+      "addcmul", "addcdiv", "maximum", "minimum", "rsub", "add", "add_", "sub",
+      "sub_", "mul", "mul_", "div", "div_", "sin", "cos", "hardtanh", "hardsigmoid",
+      "hardswish", "mish", "elu", "celu", "selu"
+    ],
+    "nonlinear": [
+      "relu", "relu_", "leaky_relu", "gelu", "silu", "sigmoid", "tanh", "exp",
+      "log", "sqrt", "rsqrt", "softplus", "sin", "cos", "hardtanh", "hardsigmoid",
+      "hardswish", "mish", "elu", "celu", "selu", "pow", "reciprocal"
+    ],
+    "pure_sfu": ["exp", "rsqrt", "sqrt", "sin", "cos", "tanh", "sigmoid", "softplus", "log", "pow", "reciprocal"],
+    "mixed_sfu": ["gelu", "silu", "mish", "hardswish"],
+    "kind_mix": {
+      "fft": [0, 0.8, 0.2],
+      "ssm_scan": [0, 0.8888888888888888, 0.1111111111111111]
+    },
+    "mix": {
+      "softmax": [0, 0.4, 0.6],
+      "norm": [0, 0.8, 0.2],
+      "complex_sfu": [0, 0.5, 0.5],
+      "mixed_sfu": [0, 0.25, 0.75],
+      "attention": [0.95, 0.02, 0.03]
+    },
+    "attention_softmax_cap": 0.25,
+    "attention_softmax_flops": 5
+  }
+}

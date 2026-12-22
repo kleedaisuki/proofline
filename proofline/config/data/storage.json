@@ -1,0 +1,32 @@
+{
+  "tier1_lustre_nvme": {
+    "local_nvme_bw_gbs_per_node": 48.0,
+    "local_nvme_4k_read_us": 40.0,
+    "parallel_fs_bw_gbs_per_gpu": 2.0,
+    "parallel_fs_cluster_cap_gbs": 1200.0,
+    "parallel_fs_open_us": 450.0,
+    "object_store_bw_gbs_per_gpu": 0.5,
+    "object_store_cluster_cap_gbs": 500.0,
+    "object_store_ttfb_ms": 25.0
+  },
+  "cloud_weka_nvme": {
+    "local_nvme_bw_gbs_per_node": 36.0,
+    "local_nvme_4k_read_us": 50.0,
+    "parallel_fs_bw_gbs_per_gpu": 1.5,
+    "parallel_fs_cluster_cap_gbs": 800.0,
+    "parallel_fs_open_us": 600.0,
+    "object_store_bw_gbs_per_gpu": 0.4,
+    "object_store_cluster_cap_gbs": 400.0,
+    "object_store_ttfb_ms": 30.0
+  },
+  "object_store_only": {
+    "local_nvme_bw_gbs_per_node": 24.0,
+    "local_nvme_4k_read_us": 65.0,
+    "parallel_fs_bw_gbs_per_gpu": 0.3,
+    "parallel_fs_cluster_cap_gbs": 250.0,
+    "parallel_fs_open_us": 2000.0,
+    "object_store_bw_gbs_per_gpu": 0.3,
+    "object_store_cluster_cap_gbs": 250.0,
+    "object_store_ttfb_ms": 40.0
+  }
+}

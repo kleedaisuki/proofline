@@ -1,0 +1,44 @@
+{
+  "fp64": {
+    "sig_bits": 53,
+    "min_normal_exp": -1022,
+    "max_val": 1.7976931348623157e+308
+  },
+  "fp32": {
+    "sig_bits": 24,
+    "min_normal_exp": -126,
+    "max_val": 3.4028234663852886e+38
+  },
+  "tf32": {
+    "sig_bits": 11,
+    "min_normal_exp": -126,
+    "max_val": 3.4028234663852886e+38
+  },
+  "fp16": {
+    "sig_bits": 11,
+    "min_normal_exp": -14,
+    "max_val": 65504.0
+  },
+  "bf16": {
+    "sig_bits": 8,
+    "min_normal_exp": -126,
+    "max_val": 3.3895313892515355e+38
+  },
+  "fp8_e4m3": {
+    "sig_bits": 4,
+    "min_normal_exp": -6,
+    "max_val": 448.0,
+    "stability_u_multiplier": 1
+  },
+  "fp8_e5m2": {
+    "sig_bits": 3,
+    "min_normal_exp": -14,
+    "max_val": 57344.0,
+    "stability_u_multiplier": 1
+  },
+  "fp4": {
+    "sig_bits": 2,
+    "min_normal_exp": 0,
+    "max_val": 6.0
+  }
+}

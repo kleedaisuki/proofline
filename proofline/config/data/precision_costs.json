@@ -1,0 +1,110 @@
+{
+  "gemm": {
+    "family": "gemm",
+    "shape": {
+      "m": 256,
+      "n": 4096,
+      "k": 4096,
+      "batch": 1
+    },
+    "work": "2 * batch * m * (rank * (k + n) if rank else n * k)",
+    "traffic": "batch * m * (k * act_bytes + n * out_bytes + 2 * rank * act_bytes) + (rank * (k + n) if rank else k * n) * weight_bytes",
+    "special": 0,
+    "steps": "2 if rank else 1",
+    "throughput": "peak",
+    "accumulator_tile": 16,
+    "variance": "weight_rms * weight_rms + act_rms * act_rms + accum_rms * accum_rms"
+  },
+  "attention": {
+    "family": "attention",
+    "shape": {
+      "batch": 1,
+      "num_q_heads": 32,
+      "num_kv_heads": 8,
+      "q_len": 1024,
+      "kv_len": 4096,
+      "head_dim": 128,
+      "causal": true
+    },
+    "work": "4 * batch * num_q_heads * q_len * kv_len * head_dim * (0.5 if causal and q_len > 1 and q_len == kv_len else 1)",
+    "traffic": "batch * (num_q_heads * q_len * head_dim * (act_bytes + out_bytes) + 2 * num_kv_heads * kv_len * head_dim * kv_bytes)",
+    "special": "2 * batch * num_q_heads * q_len * kv_len * (0.5 if causal and q_len > 1 and q_len == kv_len else 1)",
+    "steps": 1,
+    "throughput": "peak",
+    "accumulator_tile": 16,
+    "variance": "(1 if kv_only else 2) * act_rms * act_rms + 1.5 * weight_rms * weight_rms + 2 * accum_rms * accum_rms + (2.5 * sfu_u) ** 2"
+  },
+  "conv2d": {
+    "family": "conv2d",
+    "shape": {
+      "batch": 1,
+      "c_in": 256,
+      "c_out": 256,
+      "h": 64,
+      "w": 64,
+      "kernel_size": 3,
+      "groups": 1
+    },
+    "work": "2 * batch * h * w * c_out * (c_in // groups) * kernel_size ** 2 / (2.25 if winograd_2 else (4 if winograd_4 else 1))",
+    "traffic": "batch * h * w * (c_in * act_bytes + c_out * out_bytes) + c_out * (c_in // groups) * kernel_size ** 2 * weight_bytes",
+    "special": 0,
+    "steps": 1,
+    "throughput": "peak",
+    "accumulator_tile": 16,
+    "variance": "weight_rms * weight_rms + act_rms * act_rms + accum_rms * accum_rms"
+  },
+  "reduction": {
+    "family": "reduction",
+    "shape": {
+      "num_rows": 4096,
+      "hidden_dim": 4096
+    },
+    "work": "4 * num_rows * hidden_dim",
+    "traffic": "num_rows * hidden_dim * (act_bytes + out_bytes)",
+    "special": "0.5 * num_rows * hidden_dim",
+    "steps": 1,
+    "throughput": "scalar_peak * (2 if fp16_accum else 1)",
+    "accumulator_tile": 1,
+    "variance": "act_rms * act_rms + accum_rms * accum_rms + (2 * sfu_u) ** 2"
+  },
+  "rmsnorm": {
+    "family": "rmsnorm",
+    "extends": "reduction",
+    "traffic": "num_rows * hidden_dim * (act_bytes + out_bytes) + 2 * hidden_dim"
+  },
+  "layernorm": {
+    "family": "layernorm",
+    "extends": "rmsnorm"
+  },
+  "softmax": {
+    "family": "softmax",
+    "extends": "reduction",
+    "work": "5 * num_rows * hidden_dim",
+    "special": "2.5 * num_rows * hidden_dim"
+  },
+  "mlp": {
+    "family": "mlp",
+    "extends": "gemm",
+    "work": "4 * batch * m * (rank * (k + n) if rank else n * k)",
+    "traffic": "2 * batch * m * (k * act_bytes + n * out_bytes + 2 * rank * act_bytes) + 2 * (rank * (k + n) if rank else k * n) * weight_bytes",
+    "special": "batch * m * n * 4",
+    "steps": "4 if rank else 2"
+  },
+  "moe": {
+    "family": "moe",
+    "shape": {
+      "total_tokens": 128,
+      "top_k_experts": 8,
+      "num_experts": 64,
+      "hidden_dim": 4096,
+      "ffn_dim": 14336
+    },
+    "work": "6 * total_tokens * top_k_experts * hidden_dim * ffn_dim",
+    "traffic": "3 * min(num_experts, max(1, round(num_experts * (1 - (1 - top_k_experts / num_experts) ** total_tokens)))) * hidden_dim * ffn_dim * weight_bytes + total_tokens * top_k_experts * (hidden_dim * (act_bytes + out_bytes) + 2 * ffn_dim * act_bytes)",
+    "special": "total_tokens * top_k_experts * ffn_dim * 4",
+    "steps": 2,
+    "throughput": "peak",
+    "accumulator_tile": 16,
+    "variance": "weight_rms * weight_rms + act_rms * act_rms + accum_rms * accum_rms"
+  }
+}

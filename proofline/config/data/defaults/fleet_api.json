@@ -1,0 +1,24 @@
+{
+  "fleet_api": {
+    "lora_target_modules": 7,
+    "lora_checkpointing": true,
+    "grpo_ref_on_gpu": true,
+    "post_training_reserve_gib": 1.5,
+    "cfg_scale": 2.0,
+    "parallel_global_batch_size": 8,
+    "parallel_gen_len": 64,
+    "workload_gen_len": 1,
+    "training_reserve_gib": 2.0,
+    "training_fused_optimizer": false,
+    "workload_fused_optimizer": true,
+    "mixed_precision_master_fp32": true,
+    "grad_clip": true,
+    "sync_free_grad_clip": false,
+    "host_pinned_h2d": true,
+    "per_step_item_sync": false,
+    "lock_batch_size": false,
+    "packing_reserve_gib": 1.5,
+    "packing_max_jobs": 12,
+    "packing_mode": "multiprocess"
+  }
+}
