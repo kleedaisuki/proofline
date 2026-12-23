@@ -1,7 +1,5 @@
 """Fit overhead models, persist complete hardware profiles and dispatch live measurements."""
 
-from __future__ import annotations
-
 import argparse
 import json
 import sys
@@ -181,18 +179,9 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.measure:
-        from proofline.hardware.measure_machine import main as mm_main
+        from proofline.hardware.measure_machine import _run_measurement
 
-        fwd: list[str] = []
-        if args.device is not None:
-            fwd += ["--device", args.device]
-        if args.n is not None:
-            fwd += ["--n", str(args.n)]
-        if args.extended:
-            fwd.append("--extended")
-        if args.out is not None:
-            fwd += ["--out", args.out]
-        mm_main(fwd)
+        _run_measurement(args.device, args.n, args.out, extended=args.extended)
         return
 
     p.print_help(sys.stdout)

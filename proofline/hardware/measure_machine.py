@@ -1,6 +1,4 @@
-"""Calibrate (F_bf16, F_fp16, F_fp32, F_sfu, BW, host_bw_gbs, tau_eager, tau_graph) on CUDA / ROCm / MPS / CPU."""
-
-from __future__ import annotations
+"""Measure GEMM throughput, bandwidth and launch latency."""
 
 import argparse
 import ctypes
@@ -458,7 +456,6 @@ def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float
 
 @contextmanager
 def _matmul_precision(device: torch.device, *, tf32: bool) -> Iterator[None]:
-    """Scope CUDA matmul precision without mixing PyTorch's old and new controls."""
     if device.type != "cuda":
         yield
         return
@@ -471,7 +468,6 @@ def _matmul_precision(device: torch.device, *, tf32: bool) -> Iterator[None]:
         finally:
             matmul.fp32_precision = previous
     else:
-        # The legacy allow_tf32 boolean cannot distinguish "high" from "medium".
         previous = torch.get_float32_matmul_precision()
         try:
             torch.set_float32_matmul_precision("high" if tf32 else "highest")
@@ -527,13 +523,20 @@ def _prepare_cuda_gemm(device: torch.device, n: int, fmt: str) -> Callable[[], t
     return prepare_scaled_mm(device, n, fmt)
 
 
+_UNSUPPORTED_GEMM = re.compile(
+    r"unsupported|not[_ ]supported|only supported|not implemented|"
+    r"CUBLAS_STATUS_ARCH_MISMATCH|no kernel image|invalid scaling configuration",
+    re.IGNORECASE,
+)
+
+
 def _measure_extended_gemms(
     device: torch.device, n: int, capability: tuple[int, int], min_window_s: float
 ) -> tuple[dict[str, float], dict[str, float]]:
     rates: dict[str, float] = {}
     spreads: dict[str, float] = {}
 
-    def sample(fmt: str, size: int) -> None:
+    def sample(fmt: str, size: int = n) -> None:
         try:
             fn = _prepare_cuda_gemm(device, size, fmt)
             if fn is None:
@@ -542,13 +545,7 @@ def _measure_extended_gemms(
         except (NotImplementedError, torch.cuda.OutOfMemoryError):
             return
         except (RuntimeError, ValueError) as exc:
-            # Kernel coverage varies independently by CUDA and PyTorch build.
-            if not re.search(
-                r"unsupported|not[_ ]supported|only supported|not implemented|"
-                r"CUBLAS_STATUS_ARCH_MISMATCH|no kernel image|invalid scaling configuration",
-                str(exc),
-                re.IGNORECASE,
-            ):
+            if not _UNSUPPORTED_GEMM.search(str(exc)):
                 raise
             return
         if 0 < rate < math.inf and 0 <= spread < math.inf:
@@ -558,14 +555,13 @@ def _measure_extended_gemms(
     with torch.cuda.device(device):
         if capability >= (8, 0) and n % 8 == 0 and os.getenv("NVIDIA_TF32_OVERRIDE") != "0":
             with _matmul_precision(device, tf32=True):
-                sample("tf32", n)
-        # Native FP64 can be much slower than FP32 on consumer GPUs.
+                sample("tf32")
         sample("fp64", min(n, 2048))
         if capability >= (7, 5):
-            sample("int8", n)
+            sample("int8")
         if capability >= (10, 0):
             for fmt in ("mxfp8", "mxfp4", "nvfp4"):
-                sample(fmt, n)
+                sample(fmt)
     return rates, spreads
 
 
@@ -692,9 +688,8 @@ def _measure_transfer(device: torch.device, policy: Calibration) -> float:
 def measure(
     dev: str | None = None, n: int | None = None, *, extended: bool = False
 ) -> dict[str, Any]:
-    """Calibrate CUDA (including indexed `cuda:k`), MPS, or CPU; optionally probe extra NVIDIA GEMMs."""
-    backend_raw = dev if dev is not None else detect_backend()
-    dev_obj = torch.device(backend_raw)
+    """Calibrate a CUDA, MPS or CPU device."""
+    dev_obj = torch.device(dev if dev is not None else detect_backend())
     dev_type = dev_obj.type
     is_unified_mem = True
     policy: Calibration = CALIBRATION[dev_type]
@@ -858,7 +853,6 @@ def measure(
         profile["format_rates"] = rates
         profile["spread_pct"].update(spreads)
     if dev_type == "cuda":
-        # Probe buffers have left scope; make their allocations reusable by other processes.
         torch.cuda.empty_cache()
     return profile
 
@@ -877,7 +871,12 @@ def main(argv: list[str] | None = None) -> None:
         "--out", "-o", default=None, help="optional file path to save the measured profile JSON"
     )
     args = p.parse_args(argv)
+    _run_measurement(args.device, args.n, args.out, extended=args.extended, json_only=args.json)
 
+
+def _run_measurement(
+    device: str | None, n: int | None, out: str | None, *, extended: bool, json_only: bool = False
+) -> None:
     def _sanitize_json_val(v: Any) -> Any:
         if isinstance(v, float) and not math.isfinite(v):
             return None
@@ -887,20 +886,18 @@ def main(argv: list[str] | None = None) -> None:
             return [_sanitize_json_val(val) for val in v]
         return v
 
-    r = measure(dev=args.device, n=args.n, extended=args.extended)
+    r = measure(device, n, extended=extended)
     for req_k in ("F", "BW", "t", "tau_eager", "tau_graph"):
         rv = r.get(req_k)
         if rv is None or isinstance(rv, bool) or not math.isfinite(float(rv)):
             raise ValueError(f"measured hardware parameter {req_k!r} must be finite, got {rv!r}")
     text = json.dumps(_sanitize_json_val(r), indent=2, allow_nan=False)
-    if args.out:
-        out_dir = os.path.dirname(os.path.abspath(args.out))
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
+    if out:
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        with open(out, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text + "\n")
     print(text)
-    if not args.json:
+    if not json_only:
         print()
         clean_tag = re.sub(r"\s+", "-", r["device_name"].strip()) or str(r["backend"])
         f_sfu_disp = r["F_sfu"] if r["F_sfu"] is not None else (r["F_sfu_unfused_fallback"] or 0.0)

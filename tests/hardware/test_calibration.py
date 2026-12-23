@@ -1,7 +1,5 @@
 """Hardware fitting invariants, including non-identifiable device workloads."""
 
-from __future__ import annotations
-
 import os
 from pathlib import Path
 from typing import Any
