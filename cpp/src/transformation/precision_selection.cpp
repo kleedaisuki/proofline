@@ -1,5 +1,6 @@
 #include "proofline/transformation/precision_selection.hpp"
 #include "proofline/decimal.hpp"
+#include "proofline/foundation/decimal_parse.hpp"
 #include "proofline/pareto.hpp"
 
 #include <algorithm>
@@ -9,11 +10,6 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
-
-#if defined(__APPLE__) || (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000)
-#include <locale>
-#include <sstream>
-#endif
 
 namespace proofline::transformation {
 namespace {
@@ -25,18 +21,7 @@ reported_error(double error) {
     char buffer[32];
     const std::to_chars_result text =
         std::to_chars(buffer, buffer + sizeof(buffer), error, std::chars_format::general, 6);
-    double rounded = error;
-#if defined(__APPLE__) || (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000)
-    // Floating from_chars requires a newer libc++ runtime than macOS 14.
-    // Parse the same six digits without using the process's numeric locale.
-    std::istringstream input(std::string(buffer, text.ptr));
-    input.imbue(std::locale::classic());
-    if (!(input >> rounded))
-        return error;
-#else
-    std::from_chars(buffer, text.ptr, rounded);
-#endif
-    return rounded;
+    return decimal::parse(std::string_view(buffer, text.ptr)).value_or(error);
 }
 
 // Calibrated errors and times are nonnegative; retain tiny layer terms even

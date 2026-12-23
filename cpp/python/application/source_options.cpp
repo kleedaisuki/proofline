@@ -1,12 +1,12 @@
 #include "application/source_options.hpp"
 #include "application/source_exchange.hpp"
+#include "proofline/foundation/decimal_parse.hpp"
 #include "proofline/resources/catalog.hpp"
 
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -117,12 +117,10 @@ bind_dimensions(app::Request& request, py::handle values) {
             request.link.bindings[key] = dimension(value);
             continue;
         }
-        double number{};
-        const auto end = value.data() + value.size();
-        const auto [pos, error] = std::from_chars(value.data(), end, number);
-        if (error != std::errc{} || pos != end)
+        const auto number = decimal::parse(value);
+        if (!number)
             throw std::invalid_argument("Expected NAME=NUMBER for --bind: " + binding);
-        request.dimensions[key] = number;
+        request.dimensions[key] = *number;
     }
 }
 
@@ -171,11 +169,12 @@ memory_budget(const py::dict& args, const py::dict& profile) {
     double bytes{};
     if (py::isinstance<py::str>(source[key])) {
         const auto text = trim(source[key].cast<std::string>());
-        const auto end = text.data() + text.size();
-        const auto [pos, error] = std::from_chars(text.data(), end, bytes);
-        if (error != std::errc{})
+        std::string_view remaining(text);
+        const auto amount = decimal::consume(remaining);
+        if (!amount)
             throw invalid();
-        auto suffix = trim(std::string_view(pos, end));
+        bytes = *amount;
+        auto suffix = trim(remaining);
         for (char& c : suffix)
             if (c >= 'A' && c <= 'Z')
                 c = static_cast<char>(c - 'A' + 'a');

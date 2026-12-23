@@ -1,8 +1,8 @@
 #include "standard_ops.hpp"
+#include "proofline/foundation/decimal_parse.hpp"
 #include "source_syntax.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,9 +40,8 @@ is(Value value, std::string_view op, std::size_t arity) {
 std::optional<double>
 number(std::string text) {
     std::erase(text, '_');
-    double result{};
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), result);
-    if (ec != std::errc{} || end != text.data() + text.size() || !std::isfinite(result))
+    const auto result = decimal::parse(text);
+    if (!result || !std::isfinite(*result))
         return {};
     return result;
 }

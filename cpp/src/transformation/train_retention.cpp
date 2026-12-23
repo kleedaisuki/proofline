@@ -1,8 +1,8 @@
 #include "train_retention.hpp"
+#include "proofline/foundation/decimal_parse.hpp"
 #include "proofline/semantics/dimension.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -25,18 +25,9 @@ attr(const Attributes& attrs, string_view key) {
     return it == attrs.end() ? std::string{} : it->second;
 }
 
-std::optional<double>
-literal(string_view text) {
-    double value{};
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error == std::errc{} && end == text.data() + text.size())
-        return value;
-    return {};
-}
-
 double
 number(string_view text) {
-    return literal(text).value_or(0.);
+    return decimal::parse(text).value_or(0.);
 }
 
 double
@@ -428,7 +419,7 @@ Tape::encoder(const Node& call, const Value& x, Attributes bindings) {
         return {}; // Arbitrary activation callables carry their own effects.
     const bool batch_first = dims.size() == 3 && get(6, "batch_first") == "True";
     const bool pre = get(7, "norm_first") == "True";
-    const bool dropout = literal(get(3, "dropout")) != 0.;
+    const bool dropout = decimal::parse(get(3, "dropout")) != 0.;
 
     const auto unary = [&](string_view op, const Value& arg) {
         return operation(op, TensorFacts{.type = arg.type()}, {&arg, 1});
@@ -540,7 +531,7 @@ Tape::module(const Member& field, const Value& x, const FunctionFacts& frame) {
     if (call) {
         if (name.starts_with("Dropout")) {
             const std::string p = option(ctx, *call, 0, "p", frame.bindings);
-            if (literal(p) == 0.)
+            if (decimal::parse(p) == 0.)
                 return x;
         }
         const std::size_t index = (name.starts_with("Dropout") || name == "LeakyReLU") ? 1 : 0;
@@ -633,7 +624,8 @@ Tape::evaluate(const Function& fn, const FunctionFacts& frame, const Term& t, In
     if (op.starts_with("dropout")) {
         if (const Node* call = ctx.node(t.location, "Call")) {
             const auto p = option(ctx, *call, 1, "p", frame.bindings);
-            if (literal(p) == 0. || option(ctx, *call, 2, "training", frame.bindings) == "False")
+            if (decimal::parse(p) == 0.
+                || option(ctx, *call, 2, "training", frame.bindings) == "False")
                 return x;
         }
         result.type = x.type();

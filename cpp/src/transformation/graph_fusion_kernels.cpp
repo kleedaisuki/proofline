@@ -1,8 +1,8 @@
 #include "graph_fusion_kernels.hpp"
+#include "proofline/foundation/decimal_parse.hpp"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -43,12 +43,8 @@ parse_number(Name text) {
         std::erase(compact, '_');
         text = compact;
     }
-    if (text.empty())
-        return {};
-    double value{};
-    const auto end = text.data() + text.size();
-    const auto [pos, ec] = std::from_chars(text.data(), end, value);
-    if (ec != std::errc{} || pos != end || !std::isfinite(value))
+    const auto value = decimal::parse(text);
+    if (!value || !std::isfinite(*value))
         return {};
     return value;
 }

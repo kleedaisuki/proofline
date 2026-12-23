@@ -3,11 +3,11 @@
 #include "demand_rows.hpp"
 #include "demand_types.hpp"
 #include "deployment_extent.hpp"
+#include "proofline/foundation/decimal_parse.hpp"
 #include "proofline/graph.hpp"
 #include "proofline/operators.hpp"
 
 #include <algorithm>
-#include <charconv>
 
 namespace proofline::transformation::deploy::tail {
 namespace {
@@ -159,12 +159,10 @@ enabled(const Function& fn, const Term* term, const Geometry& geometry) {
         return {};
     if (*scalar == "True" || *scalar == "False")
         return *scalar == "True";
-    double value{};
-    const auto end = scalar->data() + scalar->size();
-    const auto [pos, ec] = std::from_chars(scalar->data(), end, value);
-    if (ec != std::errc{} || pos != end)
+    const auto value = decimal::parse(*scalar);
+    if (!value)
         return {};
-    return value != 0.;
+    return *value != 0.;
 }
 
 } // namespace

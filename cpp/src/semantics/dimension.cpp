@@ -1,7 +1,7 @@
 #include "proofline/semantics/dimension.hpp"
 #include "proofline/formula.hpp"
+#include "proofline/foundation/decimal_parse.hpp"
 
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -155,12 +155,11 @@ private:
             const char* end = begin;
             while (end != begin + rest_.size() && *end >= '0' && *end <= '9')
                 ++end;
-            double number{};
-            if (std::from_chars(begin, end, number).ec != std::errc{}
-                || (exact_ && number >= 0x1p53))
+            const auto number = decimal::parse(std::string_view(begin, end));
+            if (!number || (exact_ && *number >= 0x1p53))
                 throw Opaque{};
             rest_.remove_prefix(end - begin);
-            return number;
+            return *number;
         }
         const auto start = rest_;
         while (true) {
