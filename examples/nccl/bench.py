@@ -1,17 +1,3 @@
-"""Reproduce b200.csv on one node with NVIDIA/nccl-tests at
-2aba2b06a8a90ef2d2c57daf5672c37889182b9c:
-
-    make -C nccl-tests -j4 NVCC_GENCODE='-gencode=arch=compute_100,code=sm_100'
-    python bench.py nccl-tests/build 2 > results.csv
-
-Modal B200, driver 620.70.10, CUDA 12.9.1, NCCL 2.27.3. NCCL reported 18
-NVLinks per participating GPU. The low all-reduce bandwidth is an observation
-on this host, not a link rating. No algorithm or protocol was forced.
-
-Out-of-place only. Each cycle reports the slowest rank's mean over 20 iterations.
-Time and decimal GB/s come from the median-time cycle. Bytes are nccl-tests size.
-"""
-
 import argparse
 import csv
 import json
@@ -21,9 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-def measure(build: Path, op: str, ranks: int) -> list[dict]:
-    # Partitioned collectives round each rank's chunk down to 16 bytes.
-    start = 8 if op == "all_reduce" else 16 * ranks
+def measure(build: Path, op: str, ranks: int, start: int) -> list[dict]:
     binary = "alltoall" if op == "all_to_all" else op
     with TemporaryDirectory() as tmp:
         report = Path(tmp) / "results.json"
@@ -34,27 +18,32 @@ def measure(build: Path, op: str, ranks: int) -> list[dict]:
             check=True,
         )
         data = json.loads(report.read_text())
-    results = data["results"]
-    sizes = [1 << i for i in range(start.bit_length() - 1, 31)]
-    if data["out_of_bounds"]["count"] or [row["size"] for row in results] != sizes * 3:
+    if data["out_of_bounds"]["count"]:
         raise ValueError(f"invalid {ranks}-GPU {op} run")
-    return results
+    return data["results"]
 
 
-def summarize(results: list[dict]):
-    samples = {}
-    for row in results:
-        run = row["out_of_place"]
-        if run["nwrong"] != 0:
-            raise ValueError(f"incorrect result at {row['size']} bytes")
-        samples.setdefault(row["size"], []).append(run)
-    for size, runs in samples.items():
-        low, mid, high = sorted(runs, key=lambda run: run["time"])
+def summarize(results: list[dict], start: int):
+    exponents = range(start.bit_length() - 1, 31)
+    stride = len(exponents)
+    if len(results) != 3 * stride:
+        raise ValueError("incomplete sweep")
+    for i, exponent in enumerate(exponents):
+        size = 1 << exponent
+        runs = []
+        for j in range(i, len(results), stride):
+            row = results[j]
+            run = row["out_of_place"]
+            if row["size"] != size or run["nwrong"] != 0:
+                raise ValueError(f"invalid result at {size} bytes")
+            runs.append(run)
+        runs.sort(key=lambda run: run["time"])
+        low, mid, high = runs
         yield size, mid["time"], mid["alg_bw"], mid["bus_bw"], low["time"], high["time"]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser()
     parser.add_argument("build", type=Path)
     parser.add_argument("ranks", type=int, nargs="+", choices=(2, 4, 8))
     args = parser.parse_args()
@@ -64,8 +53,9 @@ def main() -> None:
     )
     for ranks in args.ranks:
         for op in ("all_reduce", "all_gather", "reduce_scatter", "all_to_all"):
-            for row in summarize(measure(args.build, op, ranks)):
-                writer.writerow((ranks, op, *row))
+            start = 8 if op == "all_reduce" else 16 * ranks
+            results = measure(args.build, op, ranks, start)
+            writer.writerows((ranks, op, *row) for row in summarize(results, start))
 
 
 if __name__ == "__main__":
