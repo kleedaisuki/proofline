@@ -1,6 +1,10 @@
 # Reduce saved activations under a training budget
 
-For executable checkpoint edits, choose `compile --mode training`.
+For static files, see `proofline skill source` and use
+`source optimize --training --objective memory` or `--memory-budget 150KiB`.
+That command budgets extra device storage; bare sizes are bytes.
+
+For a live factory with a validation harness, choose `compile --mode training`.
 Target the file defining the stack. For example, given a `Net` class in
 `model.py` whose `forward` repeatedly applies four unary blocks:
 

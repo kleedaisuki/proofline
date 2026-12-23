@@ -21,6 +21,7 @@ _VERBS: tuple[str, ...] = (
     "blueprint",
     "optimize",
     "compile",
+    "source",
     "schedule",
     "bench",
     "autoloop",
@@ -79,7 +80,9 @@ def __getattr__(name: str) -> Any:
         verb: str = name[5:].replace("_", "-")
         if verb in _VERBS:
             return getattr(import_module(_HANDLERS[verb][0]), name)
-    helper: str | None = "verbs.arguments" if name.startswith("_parse_cli_") else _HELPERS.get(name)
+    helper: str | None = (
+        "verbs.arguments" if name.startswith("_parse_cli_") else _HELPERS.get(name)
+    )
     if helper:
         return getattr(import_module(f"proofline.commands.{helper}"), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

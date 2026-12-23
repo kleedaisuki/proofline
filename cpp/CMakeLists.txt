@@ -80,6 +80,11 @@ if(PROOFLINE_BUILD_PYTHON)
     find_package(pybind11 3 CONFIG REQUIRED HINTS "${pybind11_cmake_dir}")
   endif()
   pybind11_add_module(_native MODULE NO_EXTRAS python/module.cpp ${bridges})
+  target_sources(_native PRIVATE
+    python/application/source_ast.cpp
+    python/application/source_exchange.cpp
+    python/application/source_options.cpp
+    python/application/source_report.cpp)
   include(python/registry.cmake)
   target_include_directories(_native PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" python)
   target_link_libraries(_native PRIVATE proofline::kernel)
