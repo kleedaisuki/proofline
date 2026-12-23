@@ -234,6 +234,41 @@ taskset -c 1,3,5,7 .venv/bin/python -m benchmarks.community.compare_decode \
     --rounds 21 --workers 3
 ```
 
+### Keeping the causal phase concrete
+
+The earlier `compact` export from `6dd62a9` passed the result of
+`position == 0` directly to SDPA. When the prefix length becomes symbolic,
+PyTorch 2.11 can produce a `SymBool` where the operator expects `bool`.
+The [source emitter](../cpp/src/transformation/decode_runtime.hpp) now
+branches on the phase and passes a literal. The [full-graph regression](../tests/source/test_decode_generation.py)
+reproduced the exact argument-type error with the old expression. On
+CPU the recording backend went from 22 graphs to two; the following
+measurements use CUDA Inductor, which has its own specialization behavior.
+
+On 2026-12-23 UTC the old and new compact projects differed only in this
+branch and its comment (model file digests `24269098eadb` and
+`779c51f969a3`; updated extension `b0e35f808928`). We recompiled the
+archived and new exports together with the preceding command, using
+three preparation workers and 21 interleaved rounds per shape. Each
+worker saw the same held-out prompts as the original sweep. These are
+fresh measurements of **both** variants, separate from the table above.
+
+| Batch | Old + C ms | New + C ms | New vs old [95%] | Regions per call | Auto ms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 180.859 | 60.545 | 2.973× [2.873, 3.154] | 726 → 32 | 25.178 |
+| 8 | 178.119 | 57.137 | 3.026× [2.989, 3.311] | 720 → 32 | 22.407 |
+| 32 | 185.993 | 78.943 | 2.341× [2.283, 2.399] | 720 → 32 | 28.478 |
+
+Setup fell from 25 graphs and six breaks per shape to three or four
+graphs with zero breaks. Each warm request entered the compiled forward
+once per sampled token. All 63 paired rounds favored the new compact
+program. Each route matched the author's 2,624 greedy and 2,624 seeded
+tokens, including RNG state. Two costs remain visible in this comparison:
+the second call specialized for another 14.9–15.6 seconds during shared
+setup, and the B32 warm allocation increment rose from 51,392 to 61,248
+KiB. Auto retained its separate graph replay schedule and remained the
+fastest of these three routes. See `build/community/compare/compact-fix/`.
+
 ### Why measure memory in a second process?
 
 PyTorch's [CUDA graph trees clear cuBLAS workspaces](https://github.com/pytorch/pytorch/blob/v2.11.0/torch/_inductor/cudagraph_trees.py#L156-L178)

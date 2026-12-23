@@ -264,6 +264,24 @@ def test_generate_reuses_only_an_unchanged_causal_prefix(
         ).read_bytes()
 
 
+def test_compact_cache_compiles_the_prefill_and_growing_suffix_as_whole_graphs(
+    tmp_path: Path,
+) -> None:
+    reference, deployed, decisions = _publish(
+        tmp_path,
+        decode_steps=8,
+        profile={
+            "choices": {"decode_cache": "compact_kv", "pack_projections": "original"}
+        },
+    )
+    assert any(d["selected"] == "compact_kv" for d in decisions)
+    tokens: Tensor = torch.randint(0, 29, (2, 5))
+    # Feed several cursor values through the same attention site. Dynamo
+    # lifts the growing position to a symbol after its first specialization.
+    deployed.compile(backend="eager", fullgraph=True)
+    assert torch.equal(deployed.generate(tokens, 8), reference.generate(tokens, 8))
+
+
 def test_sampling_reload_and_training_keep_the_original_contract(
     tmp_path: Path,
 ) -> None:

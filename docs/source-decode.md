@@ -129,6 +129,15 @@ The [deployment tests](../tests/source/test_decode_generation.py) exercise
 ties, nested requests, cross-file IR replay, weight reload, sampling, gradient
 parity and the transition at a sliding-window boundary.
 
+The compact cache exposes two attention phases. Prefill uses the causal
+triangle. A subsequent one-row query at absolute position `t` can see
+all `t + 1` populated keys, so that slice uses `is_causal=False`. The
+generated phase branch returns literal booleans. Passing the comparison
+`position == 0` directly to SDPA instead can leak a symbolic boolean
+when Dynamo generalizes a growing integer cursor. This distinction
+affects graph capture, not the contents or indexing of K/V. See the
+[paired recompile](compare-decode.md#keeping-the-causal-phase-concrete).
+
 ## Prices and execution
 
 Let a batch have `B` rows, prompt length `T`, output count `N`, window

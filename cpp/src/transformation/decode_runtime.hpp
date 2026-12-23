@@ -70,7 +70,9 @@ runtime(std::string_view prefix, bool graph) {
     @property
     def causal(self):
         # A single query at absolute position t sees all t + 1 populated keys.
-        return self.position == 0
+        # Dynamo can lift the growing cursor into a SymInt. Branch on
+        # the phase so SDPA gets a literal bool, not a symbolic comparison.
+        return False if self.position else True
 )PY";
     for (std::size_t pos = 0; (pos = source.find("@P@", pos)) != source.npos; pos += prefix.size())
         source.replace(pos, 3, prefix);
