@@ -11,6 +11,57 @@ and the [follow-up ablation](#isolating-optimization-decisions-2026-12-23)
 measure individual layer choices and alternative implementations using the
 same weights, including how to recover the two Inductor regressions.
 
+## Proofline versus torch.compile on the same calls
+
+These are paired comparisons on the **same inputs in the same round**.
+The [single-forward study](../../docs/compare-forward.md) compares the
+upstream model, Proofline auto, torch.compile, and the Inductor-oriented
+Proofline export passed to torch.compile. The
+[generation study](../../docs/compare-decode.md) runs the full upstream
+token loop and also tests compiling the loop itself. The
+[training study](../../docs/compare-training.md) includes loss and
+backward, checkpoint placement, isolated peak allocation, and gradient
+comparisons under matching dropout draws.
+
+Use the [community dependencies](#reproduce-the-earlier-adapter-experiments)
+and a CUDA device. From the repository root on Linux:
+
+```sh
+export PYTHONPATH="$PWD/.temp/community-deps:$PWD"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+export TORCHINDUCTOR_COMPILE_THREADS=2
+py=.venv/bin/python
+$py -m benchmarks.community.compare_forward --workers 2
+$py -m benchmarks.community.compare_forward --workers 2 --mode reduce-overhead
+$py -m benchmarks.community.compare_decode --workers 2
+$py -m benchmarks.community.compare_decode_memory --workers 4
+$py -m benchmarks.community.compare_training --workers 2 --rounds 64
+# Optional: collect GPU kernel intervals from the exact published programs.
+for route in proofline compile reduce; do
+    $py -m benchmarks.community.compare_decode_memory --timeline b32-t448-n32 "$route"
+done
+$py -S -m benchmarks.community.compare_results
+```
+
+Independent compiler workers prepare different workloads concurrently.
+On the single-GPU harness [shared preparation and exclusive timing](compare_metrics.py)
+use the same advisory lock under `.temp/compare-device`. One timing lease
+covers a complete set of rotations, so each competing implementation
+sees the same device conditions. Setup wall times can include competing
+compiler activity. Choose `--workers 1` for one preparation at a time.
+The allocator replay uses one fresh process per implementation and shape.
+Run it after the generation comparison, as it consumes the published
+programs and verifies their generated token digests.
+
+Open `build/community/compare/summary.md` and `comparison.svg` for the
+overview. The offline renderer reads JSON and optional compressed Chrome
+traces with the Python standard library. The [kernel timeline](compare_timeline.py)
+aligns the first CUDA kernel of each route and shows the measured event
+intervals; the separate synchronized clocks include host work as well.
+Individual reports retain all samples, startup calls, prompts
+or input identifiers, compiler counters, selected plans and exported
+patches. The `compare` directory is independent of the earlier studies.
+
 ## Direct source deployment
 
 The [source compiler](../../docs/source-deployment.md) sees the upstream
