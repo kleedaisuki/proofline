@@ -7,3 +7,4 @@ proofline_service(performance silicon
   HEADERS include/proofline/performance/stage_fusion.hpp
   SOURCES src/performance/stage_fusion.cpp)
 proofline_service(performance stage_traffic)
+proofline_service(performance semantic_analysis NO_BINDING)
