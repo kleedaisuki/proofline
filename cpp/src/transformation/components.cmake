@@ -33,3 +33,43 @@ proofline_service(transformation tensor_ir NO_BINDING SOURCES src/transformation
 proofline_service(transformation machine_plan NO_BINDING
   SOURCES src/transformation/machine_gemm.cpp src/transformation/machine_dispatch.cpp
           src/transformation/machine_chain.cpp src/transformation/machine_memory.cpp)
+proofline_service(transformation graph_fusion NO_BINDING
+  SOURCES src/transformation/graph_fusion_kernels.cpp src/transformation/graph_fusion_linear.cpp
+          src/transformation/graph_fusion_runtime.cpp src/transformation/graph_fusion_source.cpp
+          src/transformation/graph_fusion_rotary.cpp)
+proofline_service(transformation train_memory NO_BINDING
+  SOURCES src/transformation/train_schedule.cpp src/transformation/train_retention.cpp
+          src/transformation/train_regions.cpp)
+
+target_sources(proofline_kernel
+  PRIVATE
+    src/transformation/deployment.cpp
+    src/transformation/deployment_context.cpp
+    src/transformation/deployment_portfolio.cpp
+    src/transformation/deployment_selection.cpp
+    src/transformation/train_timeline.cpp
+    src/transformation/ssa_source.cpp
+    src/transformation/standard_ops.cpp
+    src/transformation/standard_cost.cpp
+    src/transformation/weights.cpp
+    src/transformation/weight_fold.cpp
+    src/transformation/weight_merge.cpp
+    src/transformation/weight_pack.cpp
+    src/transformation/demand.cpp
+    src/transformation/demand_cost.cpp
+    src/transformation/demand_rows.cpp
+    src/transformation/demand_attention.cpp
+    src/transformation/demand_attention_cost.cpp
+    src/transformation/row_stream.cpp
+    src/transformation/decode.cpp
+    src/transformation/decode_loop.cpp
+    src/transformation/decode_cost.cpp
+    src/transformation/decode_graph.cpp
+    src/transformation/decode_prefix.cpp
+    src/transformation/spatial.cpp
+    src/transformation/spatial_plan.cpp
+  PUBLIC FILE_SET HEADERS FILES
+    include/proofline/transformation/deployment.hpp)
+foreach(suite IN ITEMS standard_ops ssa_source demand source_selection)
+  proofline_check(transformation transformation ${suite})
+endforeach()
