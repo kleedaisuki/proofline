@@ -223,3 +223,51 @@ def test_gemm_preserves_transpose_and_learned_bias() -> None:
     assert site.kernel.inputs == ("x", "w", "bias")
     assert site.kernel.transpose_b and site.kernel.bias
     assert site.kernel.program == (Instruction("relu", (0,)),)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "from torch import relu\nif True:\n    from torch import neg as relu",
+        "from torch import relu\nif False:\n    relu = lambda x: x",
+        "from torch import relu\nif True:\n    from math import *",
+        "from torch import relu\ntry:\n    from torch import neg as relu\nexcept ImportError:\n    pass",
+        "from torch import relu\nfor _ in (0,):\n    del relu",
+        "from torch import relu\n_ = (relu := (lambda x: -x))",
+        "from torch import relu\ndef _mutate():\n    global relu\n    relu = lambda x: -x",
+        "from torch import relu\ndel relu",
+    ],
+)
+def test_conditionally_or_dynamically_rebound_import_disables_lowering(
+    header: str,
+) -> None:
+    source: str = (
+        header
+        + "\nclass Foo:\n    def forward(self, x):\n        return relu(x)\n"
+    )
+    assert capture(source, "Foo", None) == []
+
+
+def test_unrelated_branch_binding_keeps_unmodified_torch_import() -> None:
+    source: str = dedent("""\
+        from torch import relu
+        if True:
+            flag = 1
+        class Foo:
+            def forward(self, x):
+                return relu(x)
+    """)
+    (site,) = capture(source, "Foo", None)
+    assert site.kernel.program == (Instruction("relu", (0,)),)
+
+
+def test_conditional_torch_module_rebinding_disables_lowering() -> None:
+    source: str = dedent("""\
+        import torch
+        if True:
+            torch = None
+        class Foo:
+            def forward(self, x):
+                return torch.relu(x)
+    """)
+    assert capture(source, "Foo", None) == []

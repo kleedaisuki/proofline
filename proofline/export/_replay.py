@@ -292,14 +292,130 @@ def _compare(
     return errors
 
 
+def _variant_counts(stats: Report) -> dict[tuple[str, str, str], int]:
+    counts: dict[tuple[str, str, str], int] = {}
+    for module_name, sites in stats.items():
+        if not isinstance(sites, dict):
+            continue
+        for site_name, entry in sites.items():
+            if not isinstance(entry, dict):
+                continue
+            raw_counts: Any = entry.get("counts")
+            if not isinstance(raw_counts, dict):
+                continue
+            for path, hits in raw_counts.items():
+                if not isinstance(path, str) or path.startswith("reference:"):
+                    continue
+                if not isinstance(hits, int) or hits <= 0:
+                    continue
+                parts: list[str] = path.split(":")
+                variant: str = (
+                    f"{parts[0]}:{parts[2]}"
+                    if len(parts) == 3 and parts[1] in {"admit", "hot"}
+                    else path
+                )
+                key: tuple[str, str, str] = (module_name, site_name, variant)
+                counts[key] = counts.get(key, 0) + hits
+    return counts
+
+
+def _variant_delta(
+    before: dict[tuple[str, str, str], int],
+    after: dict[tuple[str, str, str], int],
+) -> set[tuple[str, str, str]]:
+    return {key for key, hits in after.items() if hits > before.get(key, 0)}
+
+
+def _snapshot_model(model: nn.Module) -> tuple[dict[str, Tensor], list[tuple[Tensor, Tensor]]]:
+    state: dict[str, Tensor] = {
+        name: tensor.detach().clone() for name, tensor in model.state_dict().items()
+    }
+    buffers: list[tuple[Tensor, Tensor]] = [
+        (buf, buf.detach().clone()) for _, buf in model.named_buffers()
+    ]
+    return state, buffers
+
+
+def _restore_model(
+    model: nn.Module, snapshot: tuple[dict[str, Tensor], list[tuple[Tensor, Tensor]]]
+) -> None:
+    state, buffers = snapshot
+    with torch.no_grad():
+        model.load_state_dict(state, strict=True)
+        for buf, saved in buffers:
+            buf.copy_(saved)
+
+
+def _merge_errors(target: dict[str, float], update: dict[str, float]) -> None:
+    for key, value in update.items():
+        target[key] = max(target.get(key, value), value)
+
+
+def _validate_variants(
+    models: list[nn.Module],
+    checkouts: list[_Checkout],
+    inputs: Call,
+    args: argparse.Namespace,
+    atol: float,
+    rtol: float,
+    seed: int,
+    pending: set[tuple[str, str, str]],
+) -> tuple[dict[str, float], set[tuple[str, str, str]]]:
+    snapshots = [_snapshot_model(models[0]), _snapshot_model(models[1])]
+    cpu_rng: Tensor = torch.get_rng_state()
+    py_rng: Any = random.getstate()
+    dev_rng: Tensor | None = (
+        torch.cuda.get_rng_state(args.device) if args.device.type == "cuda" else None
+    )
+    saved_seed: int = args.seed
+    args.seed = seed
+    try:
+        with checkouts[0].active():
+            baseline, _ = _trial(models[0], inputs, args)
+        with checkouts[1].active():
+            before_counts: dict[tuple[str, str, str], int] = _variant_counts(
+                _dispatch_stats(checkouts[1])
+            )
+            proposed, _ = _trial(models[1], inputs, args)
+            after_counts: dict[tuple[str, str, str], int] = _variant_counts(
+                _dispatch_stats(checkouts[1])
+            )
+        executed: set[tuple[str, str, str]] = _variant_delta(
+            before_counts, after_counts
+        )
+        missing: set[tuple[str, str, str]] = pending - executed
+        if missing:
+            raise RuntimeError(
+                f"Failed to replay dispatched variant(s) for validation: {sorted(missing)}"
+            )
+        errors: dict[str, float] = _compare(baseline, proposed, atol, rtol)
+        return errors, executed
+    finally:
+        args.seed = saved_seed
+        _restore_model(models[0], snapshots[0])
+        _restore_model(models[1], snapshots[1])
+        torch.set_rng_state(cpu_rng)
+        random.setstate(py_rng)
+        if dev_rng is not None:
+            torch.cuda.set_rng_state(dev_rng, args.device)
+
+
 def _measure(
     models: list[nn.Module],
     checkouts: list[_Checkout],
     inputs: Call,
     args: argparse.Namespace,
+    *,
+    atol: float = 0.0,
+    rtol: float = 0.0,
+    validated_variants: set[tuple[str, str, str]] | None = None,
+    max_abs_error: dict[str, float] | None = None,
 ) -> Report:
     if args.warmup < 0 or args.rounds < 1:
         raise ValueError("Use a nonnegative warmup and at least one measured round")
+    checked: set[tuple[str, str, str]] = (
+        validated_variants if validated_variants is not None else set()
+    )
     samples: list[list[float]] = [[], []]
     peak: dict[str, int] = {}
     for index in range(args.warmup + args.rounds):
@@ -322,6 +438,25 @@ def _measure(
                 )
             if index >= args.warmup:
                 samples[side].append(elapsed)
+            if side == 1:
+                current: set[tuple[str, str, str]] = set(
+                    _variant_counts(_dispatch_stats(checkouts[1]))
+                )
+                unvalidated: set[tuple[str, str, str]] = current - checked
+                if unvalidated:
+                    val_errors, executed = _validate_variants(
+                        models,
+                        checkouts,
+                        inputs,
+                        args,
+                        atol,
+                        rtol,
+                        args.seed + index,
+                        unvalidated,
+                    )
+                    if max_abs_error is not None:
+                        _merge_errors(max_abs_error, val_errors)
+                    checked.update(executed)
     return {
         "peak_extra_allocated_bytes": peak or None,
         "rounds": args.rounds,
@@ -469,8 +604,17 @@ def _replay(
                 models[0].compile()
             baseline, first_a = _trial(models[0], call, args)
         with checkouts[1].active():
+            before_counts: dict[tuple[str, str, str], int] = _variant_counts(
+                _dispatch_stats(checkouts[1])
+            )
             proposed, first_b = _trial(models[1], call, args)
+            after_counts: dict[tuple[str, str, str], int] = _variant_counts(
+                _dispatch_stats(checkouts[1])
+            )
         result["max_abs_error"] = _compare(baseline, proposed, atol, rtol)
+        validated_variants: set[tuple[str, str, str]] = _variant_delta(
+            before_counts, after_counts
+        )
         result["backward_executed"] = training and any(
             isinstance(x, Tensor) and x.requires_grad
             for x in tree_flatten(baseline["outputs"])[0]
@@ -483,7 +627,20 @@ def _replay(
                 "forward_backward" if result["backward_executed"] else "forward"
             )
             result["first_call_us"] = {"reference": first_a, "candidate": first_b}
-            result["measured"] = _measure(models, checkouts, call, args)
+            result["measured"] = _measure(
+                models,
+                checkouts,
+                call,
+                args,
+                atol=atol,
+                rtol=rtol,
+                validated_variants=validated_variants,
+                max_abs_error=result["max_abs_error"],
+            )
+        result["validated_variants"] = sorted(
+            f"{module}:{site}:{variant}"
+            for module, site, variant in validated_variants
+        )
     result["dispatch"] = _dispatch_stats(checkouts[1])
     result["reference_modules"] = checkouts[0].revisions()
     result["candidate_modules"] = checkouts[1].revisions()

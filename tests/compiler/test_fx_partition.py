@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 import torch
 from torch import fx, nn
 from torch.fx.passes.shape_prop import ShapeProp
@@ -92,3 +93,48 @@ def test_row_column_and_scalar_inputs_survive_a_shared_exit() -> None:
     assert report["summary"]["n_triton_kernels"] == 1
     assert report["summary"]["n_fallback_ops"] == 0
     assert report["cpu_semantic_parity"]["verified"]
+
+
+def test_fx_codegen_provenance_tracks_cpu_parity_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import proofline.compiler.fx_triton_codegen as codegen
+
+    class Tiny(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.relu() + 1.0
+
+    skipped: dict[str, Any] = lower_fx_module_to_triton(
+        Tiny(), torch.randn(4, 8), "h100", dtype="fp32", verify_cpu=False
+    )
+    assert skipped["provenance"] == "FX_TRITON_CODEGEN"
+
+    monkeypatch.setattr(
+        codegen,
+        "_verify_cpu_semantic_parity",
+        lambda *_args, **_kwargs: {
+            "verified": False,
+            "max_abs_diff": 0.5,
+            "rms_rel_err": 0.5,
+            "n_groups_verified": 1,
+        },
+    )
+    failed: dict[str, Any] = lower_fx_module_to_triton(
+        Tiny(), torch.randn(4, 8), "h100", dtype="fp32", verify_cpu=True
+    )
+    assert failed["provenance"] == "FX_TRITON_CODEGEN+CPU_PARITY_FAILED"
+
+    monkeypatch.setattr(
+        codegen,
+        "_verify_cpu_semantic_parity",
+        lambda *_args, **_kwargs: {
+            "verified": True,
+            "max_abs_diff": 0.0,
+            "rms_rel_err": 0.0,
+            "n_groups_verified": 1,
+        },
+    )
+    passed: dict[str, Any] = lower_fx_module_to_triton(
+        Tiny(), torch.randn(4, 8), "h100", dtype="fp32", verify_cpu=True
+    )
+    assert passed["provenance"] == "FX_TRITON_CODEGEN+CPU_FP32_VERIFIED"

@@ -324,3 +324,64 @@ def test_stale_source_does_not_create_misleading_patch(tmp_path: Path) -> None:
             expected={model: "# previous revision"},
         )
     assert not patch.exists()
+
+
+def test_patch_destination_protects_unrelated_and_edited_files(tmp_path: Path) -> None:
+    model: Path = tmp_path / "source.py"
+    source: str = "class Model: value = 1\n"
+    model.write_text(source)
+    unrelated: Path = tmp_path / "existing.patch"
+    unrelated.write_text("# important user content\n")
+    out: Path = tmp_path / "pkg"
+    with pytest.raises(ValueError, match="local changes"):
+        publish(
+            model,
+            "Model",
+            source.replace("1", "2"),
+            {},
+            output=out,
+            patch=unrelated,
+            manifest={},
+            support={},
+        )
+    assert unrelated.read_text() == "# important user content\n"
+    assert not out.exists()
+
+    with pytest.raises(ValueError, match="local changes"):
+        publish(
+            model,
+            "Model",
+            source.replace("1", "2"),
+            {},
+            output=None,
+            patch=unrelated,
+            manifest={},
+            support={},
+        )
+    assert unrelated.read_text() == "# important user content\n"
+
+    managed_patch: Path = tmp_path / "managed.patch"
+    publish(
+        model,
+        "Model",
+        source.replace("1", "2"),
+        {},
+        output=out,
+        patch=managed_patch,
+        manifest={},
+        support={},
+    )
+    managed_patch.write_text("# user edited patch\n")
+    with pytest.raises(ValueError, match="local changes"):
+        publish(
+            model,
+            "Model",
+            source.replace("1", "3"),
+            {},
+            output=out,
+            patch=managed_patch,
+            manifest={},
+            support={},
+        )
+    assert managed_patch.read_text() == "# user edited patch\n"
+    assert (out / "model.py").read_text() == "class Model: value = 2\n"

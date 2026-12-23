@@ -168,3 +168,117 @@ def test_lazy_absolute_imports_are_scoped_to_each_checkout(tmp_path: Path) -> No
         contexts[0].revisions()["sample/layers.py"]
         != contexts[1].revisions()["sample/layers.py"]
     )
+
+
+@pytest.mark.parametrize("broken_hot", [True, False])
+def test_replay_validates_newly_admitted_hot_variant(
+    tmp_path: Path, broken_hot: bool
+) -> None:
+    import argparse
+
+    original: Path = tmp_path / "original.py"
+    original.write_text(
+        """import torch
+from torch import nn
+
+class Double(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("calls", torch.zeros((), dtype=torch.int64))
+
+    def forward(self, x):
+        self.calls.add_(1)
+        return x * 2.0
+""",
+        encoding="utf-8",
+    )
+    hot_expr: str = "x * 3.0" if broken_hot else "x * 2.0"
+    helper: Path = tmp_path / "_mock_helper.py"
+    helper.write_text(
+        f"""from collections import Counter
+
+_calls = 0
+_counts = Counter()
+_last = None
+
+def run(ref, x):
+    global _calls, _last
+    _calls += 1
+    if _calls < 4:
+        _last = "reference:cold"
+        _counts[_last] += 1
+        return ref()
+    if _calls == 4:
+        _last = "triton:admit:4x1"
+    else:
+        _last = "triton:hot:4x1"
+    _counts[_last] += 1
+    return {hot_expr}
+
+def proofline_dispatch_stats():
+    return {{"op_1_0": {{"backend": "triton", "mode": "jit", "last": _last, "counts": dict(_counts)}}}}
+""",
+        encoding="utf-8",
+    )
+    folder: Path = tmp_path / "pkg"
+    folder.mkdir()
+    (folder / "_mock_helper.py").write_text(helper.read_text(encoding="utf-8"), encoding="utf-8")
+    (folder / "model.py").write_text(
+        """import importlib.util, sys
+from pathlib import Path
+from torch import nn
+
+_path = Path(__file__).with_name("_mock_helper.py")
+_spec = importlib.util.spec_from_file_location(__name__ + "._mock_helper", _path)
+_helper = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _helper
+_spec.loader.exec_module(_helper)
+
+class Double(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("calls", __import__("torch").zeros((), dtype=__import__("torch").int64))
+
+    def forward(self, x):
+        self.calls.add_(1)
+        return _helper.run(lambda: x * 2.0, x)
+""",
+        encoding="utf-8",
+    )
+    (folder / "__init__.py").write_text("from .model import Double\n", encoding="utf-8")
+    config: dict[str, Any] = {
+        "mode": "inference",
+        "symbol": "Double",
+        "source": "original.py",
+        "entry": "model.py",
+        "dtype": "fp32",
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "inputs": [{"name": None, "shape": [4], "dtype": "float32"}],
+    }
+    (folder / "optimization.json").write_text(json.dumps(config), encoding="utf-8")
+    args = argparse.Namespace(
+        original=original,
+        candidate=None,
+        checkpoint=None,
+        inputs=None,
+        input_grad=None,
+        factory=None,
+        constructor=None,
+        device=torch.device("cpu"),
+        seed=7,
+        atol=None,
+        rtol=None,
+        compiled_baseline=False,
+        warmup=4,
+        rounds=2,
+    )
+    if broken_hot:
+        with pytest.raises(AssertionError, match="outputs"):
+            _replay._replay(config, folder, args, benchmark=True)
+    else:
+        report: dict[str, Any] = _replay._replay(config, folder, args, benchmark=True)
+        assert report["validated"] is True
+        assert any(v.endswith(":op_1_0:triton:4x1") for v in report["validated_variants"])
+        assert report["max_abs_error"]["outputs"] == 0.0
+        assert report["measured"]["paired_speedup"] > 0

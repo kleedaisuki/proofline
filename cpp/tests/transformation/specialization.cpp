@@ -70,4 +70,30 @@ main() {
         (void)plan_specializations(kernels, invalid, policy);
         assert(false);
     } catch (const std::invalid_argument&) {}
+
+    // Unobserved bare GEMM offers zero fusion gain over cuBLAS and must be rejected.
+    const auto& h100 = proofline::resources::builtin_target("h100");
+    const std::array bare_gemm{KernelSpec{"gemm", "triton", "fp16", "algebraic", {}}};
+    const std::array gemm_shape{Scenario{{128, 4096}, 1.}};
+    const DispatchPolicy zero_overhead{Specialize::Hybrid, true, h100.bandwidth(), 10., 0., 0.};
+    const Portfolio bare_plan = plan_specializations(bare_gemm, gemm_shape, zero_overhead, &h100).front();
+    assert(bare_plan.variants.empty() && !bare_plan.reason.empty());
+    assert(bare_plan.expected_us == bare_plan.baseline_us);
+    // Cost includes 2MNK compute and activation+weight traffic (not just launch + activation).
+    assert(*bare_plan.baseline_us > 15.);
+
+    // Unobserved GEMM with a fused epilogue still accounts for the GEMM cost in both sides.
+    const std::array fused_gemm{KernelSpec{"gemm", "triton", "fp16", "algebraic", {"relu"}}};
+    const Portfolio fused_plan = plan_specializations(fused_gemm, gemm_shape, zero_overhead, &h100).front();
+    assert(fused_plan.variants.size() == 2 && fused_plan.variants.back().shape.empty());
+    assert(*fused_plan.baseline_us > *bare_plan.baseline_us);
+    assert(*fused_plan.expected_us > 15. && *fused_plan.expected_us < *fused_plan.baseline_us);
+
+    // Unobserved single-op pointwise has zero launch/stream savings and must be rejected.
+    const std::array single_op{KernelSpec{"pointwise", "triton", "fp32", "exact", {"relu"}}};
+    const std::array single_shape{Scenario{{128}, 1.}};
+    const Portfolio single_plan =
+        plan_specializations(single_op, single_shape, zero_overhead, &h100).front();
+    assert(single_plan.variants.empty() && !single_plan.reason.empty());
+    assert(single_plan.expected_us == single_plan.baseline_us);
 }

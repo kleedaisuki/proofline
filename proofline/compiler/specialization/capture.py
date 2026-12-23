@@ -22,18 +22,116 @@ if TYPE_CHECKING:
     from torch import nn
 
 
+_COMPOUND_STMTS: tuple[type[ast.stmt], ...] = tuple(
+    cls
+    for name in (
+        "If",
+        "For",
+        "AsyncFor",
+        "While",
+        "With",
+        "AsyncWith",
+        "Try",
+        "TryStar",
+        "Match",
+    )
+    if (cls := getattr(ast, name, None)) is not None
+)
+_MATCH_NAME_NODES: tuple[type[ast.AST], ...] = tuple(
+    cls
+    for name in ("MatchAs", "MatchStar", "MatchMapping")
+    if (cls := getattr(ast, name, None)) is not None
+)
+
+
+def _bound_name(entry: ast.alias) -> str:
+    return entry.asname or entry.name.split(".")[0]
+
+
+def _collect_tainted(node: ast.AST, tainted: set[str]) -> bool:
+    """Collect names possibly bound, imported, or deleted outside straight-line imports."""
+    star_import: bool = False
+    stack: list[ast.AST] = [node]
+    while stack:
+        current: ast.AST = stack.pop()
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            tainted.add(current.name)
+            stack.extend(current.decorator_list)
+            if isinstance(current, ast.ClassDef):
+                stack.extend(current.bases)
+                stack.extend(current.keywords)
+            else:
+                stack.extend(current.args.defaults)
+                stack.extend(d for d in current.args.kw_defaults if d is not None)
+            for inner in ast.walk(current):
+                if isinstance(inner, ast.Global):
+                    tainted.update(inner.names)
+            continue
+        if isinstance(current, ast.Lambda):
+            stack.extend(current.args.defaults)
+            stack.extend(d for d in current.args.kw_defaults if d is not None)
+            continue
+        if isinstance(
+            current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        ):
+            for inner in ast.walk(current):
+                if isinstance(inner, ast.NamedExpr) and isinstance(
+                    inner.target, ast.Name
+                ):
+                    tainted.add(inner.target.id)
+                elif isinstance(inner, ast.Name) and inner.id in {
+                    "globals",
+                    "eval",
+                    "exec",
+                }:
+                    star_import = True
+            continue
+        if isinstance(current, ast.Import):
+            for entry in current.names:
+                tainted.add(_bound_name(entry))
+            continue
+        if isinstance(current, ast.ImportFrom):
+            for entry in current.names:
+                if entry.name == "*":
+                    star_import = True
+                else:
+                    tainted.add(entry.asname or entry.name)
+            continue
+        if isinstance(current, ast.Name):
+            if isinstance(current.ctx, (ast.Store, ast.Del)):
+                tainted.add(current.id)
+            elif current.id in {"globals", "eval", "exec"}:
+                star_import = True
+            continue
+        if isinstance(current, ast.ExceptHandler) and current.name:
+            tainted.add(current.name)
+        elif isinstance(current, ast.Global):
+            tainted.update(current.names)
+        elif _MATCH_NAME_NODES and isinstance(current, _MATCH_NAME_NODES):
+            bound: object = getattr(current, "name", None) or getattr(
+                current, "rest", None
+            )
+            if isinstance(bound, str):
+                tainted.add(bound)
+        stack.extend(ast.iter_child_nodes(current))
+    return star_import
+
+
 def _imports(module: ast.Module, fn: ast.FunctionDef) -> dict[str, str]:
     imports: dict[str, str] = {}
+    tainted: set[str] = set()
+    star_tainted: bool = False
     for stmt in module.body:
         if isinstance(stmt, ast.Import):
             for entry in stmt.names:
                 name: str = entry.name.split(".")[0]
-                imports.pop(entry.asname or name, None)
+                key: str = _bound_name(entry)
+                imports.pop(key, None)
                 if name == "torch":
-                    imports[entry.asname or name] = entry.name if entry.asname else name
+                    imports[key] = entry.name if entry.asname else name
         elif isinstance(stmt, ast.ImportFrom):
             for entry in stmt.names:
-                key: str = entry.asname or entry.name
+                key = entry.asname or entry.name
                 if key == "*":
                     imports.clear()
                 else:
@@ -43,21 +141,30 @@ def _imports(module: ast.Module, fn: ast.FunctionDef) -> dict[str, str]:
                         and not stmt.level
                     ):
                         imports[key] = f"{stmt.module}.{entry.name}"
-        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            for child in ast.walk(stmt):
-                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
-                    imports.pop(child.id, None)
-        elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
-            imports.pop(stmt.name, None)
+        elif isinstance(
+            stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, *_COMPOUND_STMTS)
+        ):
+            if _collect_tainted(stmt, tainted):
+                star_tainted = True
+        else:
+            if _collect_tainted(stmt, tainted):
+                star_tainted = True
+    if star_tainted:
+        return {}
+    for name in tainted:
+        imports.pop(name, None)
     for child in ast.walk(fn):
-        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
             imports.pop(child.id, None)
         elif isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             imports.pop(child.name, None)
         elif isinstance(child, ast.arg):
             imports.pop(child.arg, None)
         elif isinstance(child, ast.alias):
-            imports.pop(child.asname or child.name.split(".")[0], None)
+            imports.pop(_bound_name(child), None)
+        elif isinstance(child, (ast.Global, ast.Nonlocal)):
+            for declared in child.names:
+                imports.pop(declared, None)
     return imports
 
 

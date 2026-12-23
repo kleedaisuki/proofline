@@ -223,6 +223,16 @@ def publish(
             raise ValueError(
                 f"File has local changes; export to a fresh destination: {dest}"
             )
+    if patch is not None and patch.is_file():
+        patch_content: bytes = patch.read_bytes()
+        if (
+            patch_content
+            and patch_content != files[patch]
+            and _digest(patch_content) != previous.get("patch_sha256")
+        ):
+            raise ValueError(
+                f"File has local changes; export to a fresh destination: {patch}"
+            )
     _write(files)
     # Tuples and integer map keys acquire their JSON representation here;
     # Python, CLI and saved evidence must agree on the reported plan.

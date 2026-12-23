@@ -288,6 +288,12 @@ def lower_fx_module_to_triton(
 
     if verify_cpu:
         parity = _verify_cpu_semantic_parity(model_copy, gm, cpu_args, groups)
+        parity_verified = isinstance(parity, Mapping) and parity.get("verified") is True
+        provenance = (
+            "FX_TRITON_CODEGEN+CPU_FP32_VERIFIED"
+            if parity_verified
+            else "FX_TRITON_CODEGEN+CPU_PARITY_FAILED"
+        )
     else:
         parity = {
             "verified": None,
@@ -296,6 +302,7 @@ def lower_fx_module_to_triton(
             "n_groups_verified": 0,
             "skipped": True,
         }
+        provenance = "FX_TRITON_CODEGEN"
 
     result: dict[str, Any] = {
         "kind": "fx_triton_codegen",
@@ -314,7 +321,7 @@ def lower_fx_module_to_triton(
         "summary": summary,
         "cpu_semantic_parity": parity,
         "mixed_precision_summary": mp_summary,
-        "provenance": "FX_TRITON_CODEGEN+CPU_FP32_VERIFIED" if verify_cpu else "FX_TRITON_CODEGEN",
+        "provenance": provenance,
     }
     return _sanitize_json(result)
 

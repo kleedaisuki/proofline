@@ -21,7 +21,6 @@ struct Sample {
     double weight{};
     double baseline{};
     double candidate{};
-    bool profiled{};
 };
 
 struct Offer {
@@ -30,14 +29,16 @@ struct Offer {
     double saving;
 };
 
-// A launch and one read/write stream per step are a proxy for fusion
-// opportunities, not a GEMM benchmark. User-supplied timings replace them.
+// Without timings, pointwise/reduction ops use a launch-and-stream fusion proxy.
+// GEMM scenarios carry only activation shape [..., K], so unobserved GEMMs model
+// 2MNK FLOPs and activation+weight traffic with N = K as a proxy against cuBLAS.
 Portfolio
 select(
     const kernels::KernelSpec& kernel,
     std::span<const Scenario> scenarios,
     const DispatchPolicy& policy,
-    double total_weight
+    double total_weight,
+    const resources::ResourceProfile* target
 ) {
     Portfolio plan{
         {},
@@ -54,14 +55,19 @@ select(
         plan.reason = generic.reason;
         return plan;
     }
-    const std::size_t steps = std::max<std::size_t>(
-        1,
-        static_cast<std::size_t>(
-            std::count_if(kernel.ops.begin(), kernel.ops.end(), [](const std::string& op) {
-                return op != "constant";
-            })
-        ) + (kernel.family == "pointwise" ? 0 : 1)
+    const bool is_gemm = kernel.family == "gemm";
+    const std::size_t epilogue_ops = static_cast<std::size_t>(
+        std::count_if(kernel.ops.begin(), kernel.ops.end(), [](const std::string& op) {
+            return op != "constant";
+        })
     );
+    const std::size_t steps = std::max<std::size_t>(
+        1, epilogue_ops + (kernel.family == "pointwise" ? 0 : 1)
+    );
+    double elem_bytes = target ? target->storage_bytes(kernel.dtype) : 0.;
+    if (!(std::isfinite(elem_bytes) && elem_bytes > 0.))
+        elem_bytes = kernel.dtype == "fp32" ? 4. : 2.;
+    const double peak_flops = target ? target->peak_flops(kernel.dtype) : 0.;
     std::map<InputShape, Sample> samples;
     for (const Scenario& row : scenarios) {
         if (row.weight == 0)
@@ -73,16 +79,38 @@ select(
         double elements = 1.;
         for (const auto extent : row.shape)
             elements *= static_cast<double>(extent);
-        const double stream_us =
-            (kernel.dtype == "fp32" ? 8. : 4.) * elements / policy.bandwidth * 1e6;
-        const double fused = policy.launch_us + stream_us;
+        double default_baseline = 0.;
+        double default_candidate = 0.;
+        if (is_gemm) {
+            const double k = static_cast<double>(row.shape.back());
+            const double m = k > 0. ? elements / k : 0.;
+            const double n = k;
+            const double gemm_flops = 2. * m * n * k;
+            const double gemm_bytes = (m * k + k * n + m * n) * elem_bytes;
+            const double compute_us =
+                (std::isfinite(peak_flops) && peak_flops > 0.)
+                    ? (gemm_flops / peak_flops) * 1e6
+                    : 0.;
+            const double memory_us = (gemm_bytes / policy.bandwidth) * 1e6;
+            const double gemm_us = policy.launch_us + std::max(compute_us, memory_us);
+            const double epilogue_stream_us = (2. * elem_bytes * m * n) / policy.bandwidth * 1e6;
+            const double epilogue_us =
+                static_cast<double>(epilogue_ops) * (policy.launch_us + epilogue_stream_us);
+            default_baseline = gemm_us + epilogue_us;
+            default_candidate = gemm_us;
+        } else {
+            const double stream_us = (2. * elem_bytes * elements) / policy.bandwidth * 1e6;
+            const double fused = policy.launch_us + stream_us;
+            default_baseline = fused * static_cast<double>(steps);
+            default_candidate = fused;
+        }
         const double weight = row.weight / total_weight;
-        if (!std::isfinite(fused) && (!row.reference_us || !row.kernel_us))
+        if ((!row.reference_us && !std::isfinite(default_baseline))
+            || (!row.kernel_us && !std::isfinite(default_candidate)))
             throw std::invalid_argument("scenario cost exceeds representable range");
         sample.weight += weight;
-        sample.baseline += row.reference_us.value_or(fused * static_cast<double>(steps)) * weight;
-        sample.candidate += row.kernel_us.value_or(fused) * weight;
-        sample.profiled |= row.reference_us.has_value() || row.kernel_us.has_value();
+        sample.baseline += row.reference_us.value_or(default_baseline) * weight;
+        sample.candidate += row.kernel_us.value_or(default_candidate) * weight;
     }
     if (!samples.empty()) {
         // Marginal gains are additive for disjoint guards. Rank *net*
@@ -92,13 +120,10 @@ select(
         double baseline = 0.;
         const double setup = policy.setup_us / static_cast<double>(policy.reuse);
         double expected = policy.dispatch_us;
-        bool has_timings = false;
         for (const auto& [shape, sample] : samples) {
             baseline += sample.baseline;
-            has_timings |= sample.profiled;
             const double saving = sample.baseline - sample.candidate - setup;
-            if (sample.guard.supported
-                && (saving > 0. || (saving == 0. && !sample.profiled && setup == 0.))) {
+            if (sample.guard.supported && saving > 0.) {
                 offers.push_back({&shape, &sample, saving});
             } else {
                 expected += sample.baseline;
@@ -124,10 +149,7 @@ select(
         }
         plan.baseline_us = baseline;
         plan.expected_us = baseline;
-        if (plan.variants.empty()
-            || gain < policy.dispatch_us
-            || (gain == policy.dispatch_us
-                && (has_timings || policy.dispatch_us > 0. || setup > 0.))) {
+        if (plan.variants.empty() || gain <= policy.dispatch_us) {
             plan.variants.clear();
             if (!policy.max_variants)
                 plan.reason = "specialization budget is zero";
@@ -137,7 +159,7 @@ select(
                 plan.reason = "reference preferred after guard, setup and workload costs";
             return plan;
         }
-        plan.expected_us = gain == 0. ? baseline : expected;
+        plan.expected_us = expected;
     }
     if (policy.dynamic && policy.max_variants)
         plan.variants.push_back({{}, std::move(generic)});
@@ -181,7 +203,7 @@ plan_specializations(
     std::vector<Portfolio> result;
     result.reserve(kernels.size());
     for (const kernels::KernelSpec& kernel : kernels) {
-        Portfolio plan = select(kernel, scenarios, policy, total_weight);
+        Portfolio plan = select(kernel, scenarios, policy, total_weight, target);
         if (target && !plan.variants.empty()) {
             // Precision and opcode family fix the ISA floor for every shape.
             plan.reason = kernels::target_restriction(*target, plan.variants.front().guard);
