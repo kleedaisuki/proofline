@@ -4,8 +4,8 @@ English · [简体中文](README.zh-CN.md)
 
 **Describe a workload, change the machine or the schedule, and compare the resulting costs on a CPU.**
 Proofline is an analytical profiler and optimization planner for PyTorch, Hugging Face, GGUF and ONNX.
-Its C++23 engine analyzes workloads, selects transformations and emits specialized kernels.
-Python connects live framework objects to the engine and publishes editable model source.
+Its C++23 engine analyzes workloads, selects transformations and emits editable source and specialized kernels.
+Python supplies syntax trees for static projects or connects live framework objects to the engine.
 Use vLLM, SGLang, llama.cpp or 1CatRT to run inference.
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
@@ -50,8 +50,40 @@ The [configuration guide](docs/configuration.md) explains inheritance and scoped
 the [program language](docs/program.md) explains how to add resources, formulas and objectives.
 See the [architecture and API map](docs/architecture.md) and [host benchmarks](docs/performance.md).
 
-Estimates are conditional on the trace, machine and cost model. PyTorch analysis imports the
-selected factory and executes a forward path on virtual tensors. On an incomplete trace,
+### Optimize Python files directly
+
+Pass files or directories to the [static frontend](docs/source-ir.md).
+CPython parses them; C++ resolves inheritance and calls, optimizes the graph
+and [writes the edited project and Git patch](docs/source-deployment.md).
+This path needs neither PyTorch nor model initialization at build time.
+
+```bash
+proofline source extract examples/source_ir
+proofline source optimize examples/source_ir --entry Projection --input x=256,16:fp32 \
+  --semantics algebraic --project-root examples --emit-source build/optimized \
+  --emit-patch build/static.patch -o build/static.json
+git apply --check --directory=examples build/static.patch
+```
+
+Open `build/optimized/source_ir/model.py`. The [original caller](examples/source_ir/model.py)
+delegates the first product to a helper. The edited one computes `x @ (self.up @ self.down)`.
+The original files stay in place. [Change the input to eight rows](docs/tensor-ir.md#when-doing-more-work-lowers-the-peak)
+and add `--objective memory`: 3.125% more arithmetic shrinks the intermediate
+from 8 KiB to 1 KiB. Use `--memory-budget 1KiB` instead to favor speed within
+that allowance.
+
+- **Generation:** `--decode-steps 16` prices 16 new tokens after the prompt
+  and implies inference. Compare [prefix replay and request-local K/V](docs/source-decode.md),
+  including [CUDA graph replay](docs/decode-graph.md). Within one forward,
+  [last-row demand](docs/row-demand.md) can narrow the final query.
+- **Memory:** compare [image strips](docs/source-spatial.md) for inference or
+  `--training` for [activation recomputation](docs/train-memory.md).
+  A [measured step budget](docs/train-programs.md) includes more than activations.
+- **Repeated queries:** reuse a [`SourceSession`](docs/source-incremental.md)
+  to compare targets and objectives against one checkout.
+
+Live PyTorch analysis instead imports the selected factory and executes a forward path
+on virtual tensors. Those estimates depend on the trace, machine and cost model. On an incomplete trace,
 `check` exits 1 with diagnostics and `diff` withholds the comparison. Inspect
 `trace_assumptions` for data-dependent branches and inferred operations.
 
@@ -223,12 +255,13 @@ print(round(report["W_GFLOP"], 1))
 
 ## Task Commands & Frontends
 
-Proofline provides 23 [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
+Proofline provides 24 [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
 
 | Command | Purpose | Supported Targets |
 | --- | --- | --- |
 | `proofline config <show\|validate>` | Inspect an effective field and its origin, or check a complete configuration | TOML, JSON, current configuration |
 | `proofline solve [program]` | Compile, sweep inputs and report the feasible Pareto frontier | [Resource programs](docs/program.md) |
+| `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | Extract model classes with locations, link definitions, analyze work, optimize tensor SSA and [export a project or patch](docs/source-deployment.md) | [Python files, named model specs, traces and saved IR](docs/source-ir.md) |
 | `proofline pareto` | Compare cost and error tradeoffs across precision recipes | [Operators and mixed precision](docs/precision.md) |
 | `proofline check <target>` | One-shot latency floor, VRAM, bottleneck, `--advise` (`--backward` for PyTorch), `--formal-z3`, `--html` | PyTorch `file.py:Class(k=v)`, HF `config.json`/dir/repo (`--online`), LLM preset, `.gguf`, `.onnx` |
 | `proofline fit <target>` | GPU sizing (`4xh200`), quant sweep, MoE offload, SLO Goodput, `$/1M tok`, PD split & launch commands | LLM preset, HF `config.json`/dir/repo |

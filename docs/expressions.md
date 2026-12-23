@@ -48,6 +48,40 @@ to named slots. Matrix-chain planners and `RewritePolicy{}` use
 [contraction model](../proofline/config/data/work_models.json).
 A caller can supply a replacement expression for a different counting policy.
 
+## Conditional work from linked tensor programs
+
+[analyze_semantics](../cpp/include/proofline/performance/semantic_analysis.hpp)
+projects [linked tensor facts](../cpp/include/proofline/semantics/linkage.hpp)
+to individual work equations. The key is the defining function, lexical
+block and term ID. One row means **one invocation of that site**, conditional
+on its path and shape constraints. Calls, branches and loops retain their
+identities. Adding all rows would charge untaken branches and confuse a
+function definition with its invocation count.
+
+For example, multiplying `[B,M,K]` by `[128,32]` requires `K == 128` and
+costs `64*B*M*K` FLOPs. [The C++ example](../cpp/tests/performance/semantic_analysis.cpp)
+binds `B=8,M=256,K=128` to obtain 16,777,216 FLOPs. Binding `K=16` yields
+an invalid site and the failed constraint, while the formula remains
+available to evaluate a different workload. A symbolic `Quantity::tape`
+uses the native Expression API above: bind its columns to a solver frame
+and carry its constraints as requirements.
+
+The [dimension grammar](../cpp/include/proofline/semantics/dimension.hpp)
+accepts integer literals, dotted names, parentheses, unary signs, `+ - * // %`,
+comparisons, two-argument `min`, `max`, `ceildiv`, `broadcast` and the
+`broadcastable` predicate. Broadcasting a zero extent with one yields zero.
+Other spellings stay attached as source, with an absent tape. Static folding
+preserves expressions whose intermediate integer magnitudes reach 2⁵³;
+work estimates use the expression VM's binary64 arithmetic.
+
+| Site status | Meaning |
+|---|---|
+| `known` | Numeric work under the supplied dimensions, with local constraints satisfied. |
+| `symbolic` | A work or constraint equation still needs a binding. |
+| `invalid` | A failed constraint, negative work or arithmetic domain error. |
+| `unsupported` | A formula outside the dimension grammar. |
+| `unknown` | A site without a work equation; distinct from zero work. |
+
 ## Semantics
 
 | Syntax | Result |

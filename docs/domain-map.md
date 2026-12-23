@@ -112,6 +112,11 @@ Python/C++ placement is orthogonal to layers.
   K offers variants; C prices composed candidates; T chooses. The [source backend](source-export.md)
   renders the chosen edits. For a conditional RMSNorm, the
   original predicate and kernel guard are evaluated at different sites.
+- [source optimize](source-deployment.md): S supplies source locations and
+  operand identities across files. T compares the [GPU alternatives](graph-fusion.md)
+  and framework operations for each region. Source edits that change a
+  producer and its consumers travel together. The publisher uses the same
+  revision for the edited project and the patch.
 - [fit](serving.md) / [cluster](fleet.md): D describes demand and layouts,
   consumes R and C, and ranks by its own objective. Changing a rental tariff
   changes D's ranking, not the kernel schedule or measured throughput.
@@ -141,17 +146,34 @@ warrants its own coordinator. A context need not have four physical packages.
   compilation use cases. Batch compilation provides cancellation and progress
   at workload boundaries. Domain services own legality, ranking, numerical
   meaning and evidence comparability.
+- The [native source application](../cpp/include/proofline/application/source.hpp)
+  works on definitions rather than sampled paths. S owns Python binding,
+  the model index, typed operand and effect identities, source ranges and
+  the symbolic call graph. C projects these facts into per-site work
+  equations. T builds a separate replacement SSA, recording origin sets
+  and candidate launch boundaries. Realizing a candidate belongs to K;
+  performance observations belong to E. A root, an input shape or an
+  optimization policy is a study parameter, never part of a symbol's identity.
+- For [autoregressive generation](source-decode.md#what-belongs-to-the-compiler-the-request-and-the-service),
+  S describes the loop and the prefix dependencies. T compares recomputation
+  with reuse and chooses the cache layout and one-token implementation.
+  The published program owns the state of a single invocation. Scheduling
+  a live population of requests, including sharing physical pages or
+  cancelling work, belongs to the serving runtime. The compiler session
+  retains source facts across queries, never a request's tensors.
 - The [Python SDK](../proofline/sdk.py) pins host configuration and device
   records, invokes the framework and binds native results. CLI and MCP share
   [host adapters](../proofline/host). A generated artifact's identity includes
   its source revisions, settings, physical target and implementation.
 - Infrastructure is a role, not a single language. Use native adapters for
   native resources. The host retains framework objects, Python model
-  execution, source editing and Python-based timing. A prepared native
+  execution, live method binding and Python-based timing. The static path
+  uses a [native publisher](../cpp/include/proofline/application/source_publication.hpp)
+  for project files and patches. A prepared native
   request carries typed facts and opaque source IDs. Keep the corresponding
   live object map with its originating host.
 - A pure use case such as solving an already linked resource program is
-  a direct native call. For optimization, capture once in the host, submit
+  a direct native call. For live-model optimization, capture once in the host, submit
   a region batch, then materialize the chosen plan in that host. For tuning,
   a native session issues a batch of trial requests and accepts observations
   keyed by session, trial and implementation revision. Resume from the last

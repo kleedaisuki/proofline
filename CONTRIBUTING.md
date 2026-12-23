@@ -7,12 +7,19 @@ Thanks for helping improve Proofline!
 ```bash
 git clone https://github.com/kongtou20070406/proofline.git
 cd proofline
-python -m pip install -e ".[dev]"
+python -m pip install "scikit-build-core>=0.11" "pybind11>=3" ninja
+python -m pip install --no-build-isolation -e ".[dev]"
 ```
 
-Build with Python 3.10+ and a C++23 compiler. The editable install links Python to
-the checkout. Reinstall after changing C++ or pybind11 sources. Use the
-[domain map](docs/domain-map.md) to find the owner of a decision. Keep workload
+Build with Python 3.10+, CMake 3.23+ and a C++23 compiler. Keep one activated
+environment per Python ABI. Python edits are visible in a new interpreter.
+After a C++ edit, run `python -m pip install --no-build-isolation --no-deps -e .`
+in the same environment. This refreshes the installed extension using the
+existing wheel-tag build tree. Restart processes which already loaded it.
+See [incremental builds](docs/architecture.md#incremental-native-development)
+for the equivalent uv workflow and the CMake-only loop.
+
+Use the [domain map](docs/domain-map.md) to find the owner of a decision. Keep workload
 facts and tunable policy in [configuration data](proofline/config/data), rules
 and selection in the owning [native context](cpp/include/proofline), and
 framework objects, source editing and presentation in the host.
@@ -42,8 +49,10 @@ loads its handlers on demand. After changing the map or the native modules, run
 `python tools/api_stubs.py` to refresh IDE declarations. The installed package ships
 the declarations; the generator runs only during development.
 
-For clangd, activate the development environment, install `pybind11>=3`
-there and run `cmake --preset dev` followed by `cmake --build --preset dev`.
+For clangd, activate the development environment and run `cmake --preset dev`
+followed by `cmake --build --preset dev-extension`. This builds only the
+extension and its prerequisites. Use `cmake --build --preset dev` when you
+also need all native tests. Both presets share the same build tree.
 The checked-in [clangd configuration](.clangd) reads the generated
 `build/dev/compile_commands.json`. The build also supplies the generated
 catalogs and binding registry referenced by the translation units.

@@ -25,9 +25,12 @@ source are outputs; a planner never needs to parse either to recover a choice.
 
 [Native infrastructure](../cpp/src/infrastructure/components.cmake) projects
 packaged catalogs into typed C++ initializers and embeds the standalone
-Triton/CUDA launch runtime as source data. Python supplies the adapters for
-Python factories, tensor identity and execution, AST edits, filesystem
-publication, optional symbolic tools and presentation. A native-only build
+Triton/CUDA launch runtime as source data. For live models Python adapts
+factories, tensor identity, execution, source editing and package publication.
+For [static projects](source-ir.md) CPython supplies the syntax and codec;
+C++ owns source analysis, replacement selection, rendering and
+[project and patch publication](../cpp/include/proofline/application/source_publication.hpp).
+A native-only build
 uses CMake and a C++ compiler. It can select a target, analyze work, choose
 edits, plan a deployment and generate an importable kernel module without
 starting a Python interpreter. Executing a generated Python model still
@@ -148,6 +151,16 @@ the right producer. Likewise the [roundoff study](../cpp/include/proofline/evide
 keeps partial accumulation precision separate from final output precision.
 See [layout attribution](layout.md) and [split attention](fusion.md#precision-across-the-flash-decoding-edge).
 
+**Why the static frontend has several representations.** A syntax index
+answers which Python declarations denote models; a semantic program captures
+definitions, operand occurrences and effects. The [source application](../cpp/include/proofline/application/source.hpp)
+can project the same definitions to [conditional work equations](expressions.md)
+or [target-aware replacement SSA](tensor-ir.md). They are sibling consumers:
+one can change the hardware mapping without changing the source facts or
+serializing a new mathematical problem. The [deployment planner](source-deployment.md)
+joins the replacement alternatives with original source ranges, so both a
+project copy and a patch can use the same edits. See the [static workflow](source-ir.md).
+
 ## Public APIs and lifetime
 
 Use the root Python API or a domain facade, for example
@@ -177,6 +190,8 @@ editable configuration for later use, prefer `proofline config show --json`.
 | `Engine` | Configuration and selected machine for a study. A new engine or explicit target rereads the selector. |
 | `CapturedProgram` | One source and path snapshot, bound to the live model. Recapture after a source or input-contract change. |
 | `SourcePlan` | Fixed decisions and generated code, live weights. Model instances own their buffers and optimizer state. |
+| `source::Image` | Owns typed definitions, source maps and extracted class text. Its wire form can be reopened or linked after the author files are gone. |
+| `source::Study` | Holds the original image with the requested projections. A source-backed optimization can also own a `deploy::Plan` whose edits refer to that revision and whose rendered text is ready for publication. |
 | Measurement sessions | Retain the previous on-disk contract. A failed model estimate can be diagnosed independently from a valid measurement. |
 
 ### C++ without Python
@@ -213,11 +228,98 @@ The [original consumer](../tests/packaging/native_consumer/main.cpp) still
 links `proofline::kernel`. Both CMake targets link the same static library.
 This is a C++ source interface: compile against matching headers and library.
 The CPython extension and Python adapters are built and shipped together.
-For binding development, install the package in editable mode, or run
-`python -m pip install "pybind11>=3"`, `cmake --preset dev` and
-`cmake --build --preset dev` in the intended environment. The dev preset
-accepts an explicit `pybind11_DIR` and can find a pip installation through
-the selected Python interpreter. [Release checks](release.md) exercise isolated wheels.
+
+### Incremental native development
+
+Choose **one** build tree for the edit loop. An editable installation and
+its wheel can share the same ABI-specific Release tree. The standalone
+`dev` preset instead supplies debug information, clangd and native tests.
+
+**Installed CLI, Python tests and local wheels.** In an activated environment
+with CMake 3.23+ and a C++23 compiler, install the build dependencies once.
+Keep that environment's Python and pybind11 paths stable across builds:
+
+```bash
+uv pip install "scikit-build-core>=0.11" "pybind11>=3" ninja
+uv pip install --no-build-isolation -e ".[dev]"
+
+# After changing a native implementation, refresh just this editable package.
+uv pip install --no-build-isolation --no-deps --reinstall -e .
+python -c 'from proofline import _native; print(_native.__file__)'
+
+# Package the same ABI from this checkout when a wheel is needed.
+uv build --wheel --no-build-isolation --python "$(command -v python)"
+```
+
+[scikit-build-core](https://scikit-build-core.readthedocs.io/en/latest/configuration/editable.html)
+uses the `build/{wheel_tag}` directory specified in [pyproject.toml](../pyproject.toml).
+The [uv wheel command](https://docs.astral.sh/uv/concepts/projects/build/) builds
+from the checkout. A new isolated build environment can change the compiler's
+include paths, invalidating the pybind11 precompiled header and every bridge
+that includes it. A different CPython ABI gets its own tree. The kernel is
+Python-independent, but sharing raw build directories between ABI targets
+would mix their generated files, flags and dependency logs. If ccache is
+available, export [`CMAKE_CXX_COMPILER_LAUNCHER=ccache`](https://cmake.org/cmake/help/latest/envvar/CMAKE_LANG_COMPILER_LAUNCHER.html)
+before first configuration to reuse matching compilations across trees. Keep the
+[isolated sdist and wheel check](release.md) for distribution.
+
+**CMake and clangd.** Use this alternative when working directly on the C++
+engine or a binding. Install pybind11 into the active Python environment
+or supply `-Dpybind11_DIR=...`. Both build presets below share `build/dev`:
+
+```bash
+cmake --preset dev
+cmake --build --preset dev-extension
+# Exercise the exact build-tree binary independently of the installed package.
+python -S - <<'PY'
+import proofline
+proofline.__path__.insert(0, "build/dev/cpp")
+from proofline import _native
+from proofline.source import compile_files
+
+print(_native.__file__)
+print(len(compile_files("examples/source_ir", stage="extract")["classes"]))
+PY
+
+# Run a targeted native test, or request the complete native suite.
+cmake --build --preset dev --target test_source_selection
+ctest --preset dev -R '^transformation\.source_selection$'
+cmake --build --preset dev
+ctest --preset dev
+```
+
+The [extension preset](../CMakePresets.json) uses CMake's
+[`targets`](https://cmake.org/cmake/help/latest/manual/cmake-presets.7.html#build-preset)
+to build only `_native` and its transitive prerequisites. The full preset
+also relinks test executables when the static kernel changes. A direct
+CMake build leaves the installed
+editable binary untouched; use the editable refresh above to update it.
+Already running Python processes retain the module they loaded.
+
+To inspect invalidation, pass `-- -n -d explain` to a Ninja build. A change
+to one implementation typically compiles one object and relinks its consumers;
+an included header affects all translation units that depend on it. Stub
+edits rerun the [binding registry generator](../tools/native_registry.py).
+It preserves the generated include's timestamp when registration order and
+dependency edges are unchanged. Ninja's [`restat`](https://ninja-build.org/manual.html#ref_rule)
+then lets it skip rebuilding the module.
+
+On 2026-12-23 UTC (Linux x86-64, GCC 13.3, `-O1`, CPython 3.13,
+development tree based on `27d329c`), a full incremental build had 184
+Ninja steps, including 135 test links. A subsequent `--target _native`
+build in the same tree compiled eight changed C++ objects, updated one
+static archive and linked one extension in 10.06 s. These were different
+edits; the counts illustrate target fan-out rather than a speedup ratio.
+
+For a change to `decode_graph.cpp` alone, the same extension target
+compiled one object, updated the archive and linked the Python extension
+in **1.6645 s**. Repeating the build took **0.0203 s** (no Ninja work).
+In a stable CPython 3.13 Release wheel tree, two workers compiled three
+changed objects, linked and packaged the wheel in 8.90 s. A repeat
+performed no compilation and spent 2.00 s configuring and packaging.
+These are wall times for the native build, separate from the
+[in-process source session](source-incremental.md) used to edit a model
+or compare objectives.
 
 ## Design and measurement references
 

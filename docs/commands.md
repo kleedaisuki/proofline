@@ -238,9 +238,50 @@ work, first-token, per-token and total latency estimates, VRAM and fit status
 matched (float tolerance `1e-9` absolute and relative). This measures
 startup and report generation, not GPU inference throughput.
 
+## Extract and transform without a framework runtime
+
+`proofline source` takes files and directories rather than factory selectors.
+Its [static frontend](source-ir.md) reads Python syntax, emits a reusable IR
+and can link separately compiled units. `source index` reports classification;
+`source extract` returns the models and original locations. For example:
+
+```sh
+proofline source compile examples/source_ir -o build/semantic.json
+proofline source analyze --from ir build/semantic.json --entry Projection --input x=M,16 --bind M=256
+proofline source optimize --from ir build/semantic.json --entry Projection \
+  --input x=256,16 --semantics algebraic --project-root examples \
+  --emit-source build/optimized --emit-patch build/static.patch -o build/static.json
+```
+
+`-o FILE` saves JSON, `--json` prints it, and the default text view displays the
+selected projection. For input schemas and symbol resolution see [source IR](source-ir.md).
+For optimization provenance and GPU mappings see [tensor SSA](tensor-ir.md).
+For [source deployment](source-deployment.md), supply Python files directly
+or point a saved image back at its checkout. `--emit-source` copies the
+project and `--emit-patch` writes the same changes relative to the project
+root. To compare objectives in one Python process, pass the same
+[`SourceSession`](source-incremental.md) to successive `compile_files` calls.
+
+| Workload | What to specify |
+|---|---|
+| One forward | `--inference` or `--frozen` for stable weights. With algebraic or numerical semantics, compare [last-row propagation](row-demand.md) or [image strips](source-spatial.md). |
+| Autoregressive generation | `--decode-steps K` implies inference. Supply the model's forward entry, **prompt** shape and `--semantics algebraic` or `numerical`. K counts **new** tokens; the actual generation call determines the runtime length. |
+| Training | `--training` includes [activation recomputation](train-memory.md). With [whole-program observations](train-programs.md) the caller's budget applies to the measured step peak; each program retains its own regional recipe. |
+
+For example, the [Stories260K query](source-decode.md) uses
+`--input tokens=1,448:int64 --decode-steps 16`. Its latency estimate
+favors a compact key/value cache for one request; `--objective memory`
+favors recomputing the prefix. Inspect `decode_cache` in
+`deployment.decisions` for those alternatives and [CUDA graph replay](decode-graph.md).
+
+Use `--memory-budget` with the default latency objective to favor the fastest
+fitting choice. The default budget scope is extra device storage, including
+retained tensors and temporary workspace. For `source optimize`, bare sizes
+are **bytes**. Write explicit units when switching to the factory workflow below.
+
 ## Export editable code
 
-`compile` writes source rather than running the full analysis report. Select
+`proofline compile` takes a live model or factory. Select
 a package (`--emit-source` or `--output`), a project diff (`--emit-patch`) or
 both. For a model defined in a Python file, for example:
 
@@ -300,7 +341,7 @@ For example:
 proofline compile model.py:Network --input 8,1024,4096 --train --objective training-throughput --memory-budget 24GiB --output build/train
 ```
 
-`--memory-budget` accepts decimal or binary byte units. A bare number,
+For `proofline compile`, `--memory-budget` accepts decimal or binary byte units. A bare number,
 `--memory-budget-mb`, `defaults.compile.memory_budget_mb` and the MCP field
 `memory_budget_mb` all use decimal MB (24 GiB = 25,769.803776 MB).
 The default objective is `latency`. A budget applies to activations, not

@@ -5,6 +5,129 @@ to answer a modeling question. A shorter time here makes Proofline faster, not
 the application running on the modeled accelerator. The two processes must
 first agree on the relevant results of the calculation.
 
+For **model execution** on physical hardware, see the
+[seven small community models on CUDA](../benchmarks/community/README.md).
+Those experiments compare the original forward with the transformed forward,
+both directly and after passing both through TorchInductor.
+
+## Source extraction on a framework checkout, 2026-12-23
+
+The [source frontend](source-ir.md) requests a declaration view for
+`index` and `extract`. The control used the **same extraction query** and
+compact native syntax representation, with `Detail::Bodies` selected
+unconditionally in [ingest](../cpp/python/application/source.cpp). Both
+parsed each file with CPython, then released its Python tree. The declaration
+view avoids retaining, for example, the operands of an unrelated training
+step's arithmetic. Both retain nested scopes, imports, bindings and spans.
+
+Development tree based on `27d329c`, i9-12900H, Ubuntu 24.04 WSL2 x86-64,
+CPython 3.13.15, GCC 13.3, `-O1 -DNDEBUG`. Four pairs of fresh processes
+alternating order, using the installed `torch` directory from 2.11.0+cu128
+as **input files**. All eight runs processed 2,141 files and returned the
+same 650 class records including text, bases and locations (SHA-256 prefix
+`df367057311bc6e5` over `json.dumps(doc["classes"], sort_keys=True).encode()`).
+
+| Syntax retained | Wall seconds, in pair order | Median | Median peak RSS |
+|---|---|---:|---:|
+| Full bodies | 5.6740, 5.6690, 5.4194, 5.6223 | 5.646 s | 1,099.6 MiB |
+| Declarations | 4.4030, 4.4478, 4.3275, 4.3634 | 4.383 s | 413.9 MiB |
+
+Use the following workload in a fresh Linux process. Timing includes source
+I/O, parsing, indexing and materialization of the Python result, excluding
+interpreter startup and JSON serialization. Peak RSS includes the interpreter.
+
+```python
+import gc, resource, sys, sysconfig, time
+from pathlib import Path
+from proofline.source import compile_files
+
+root = Path(sysconfig.get_path("purelib"))
+gc.collect()
+start = time.perf_counter()
+doc = compile_files([root / "torch"], root=root, stage="extract")
+print(time.perf_counter() - start, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
+print(len(doc["files"]), len(doc["classes"]), "torch" in sys.modules)
+```
+
+## Scaling static source optimization, 2026-12-23
+
+[The source benchmark](../benchmarks/source_scale.py) generates distinct
+Q/K projection classes. Each block consumes the preceding block's result;
+each has two 16×8 weight matrices and concatenates the two outputs. The
+input has 2,048 FP32 rows. This distinguishes the cost of propagating a
+newly known rank through many definitions from repeatedly calling the
+same one. It also exposes a genuine storage decision. At 256 blocks the
+ordinary implementation reuses 128 KiB of transient storage. Packing all
+blocks keeps 256 KiB of derived weights live. A 156 KiB budget admits 28
+snapshots alongside the remaining 128 KiB workspace.
+
+```sh
+python -m benchmarks.source_scale --layers 16 64 128 256 --repeats 2
+python -m benchmarks.source_scale --layers 256 --mode memory budget --repeats 2
+```
+
+In the original implementation, each call return could reveal the rank
+of one more argument. Every such discovery repeated inference over the
+whole program. Linux perf (`task-clock:u`, 799 Hz, 1,918 samples) attributed
+77% of the 256-block workload to linkage. The [linker](../cpp/src/semantics/linkage.cpp)
+now keeps the same ordered descending and ascending walks, but re-evaluates
+a definition only when its incoming arguments change, or propagates changed
+returns through their consumers. In particular, selection looks through
+tuples and lists even when the aggregate itself has no tensor type. This
+uses the value-level propagation idea of [sparse dataflow](https://mlir.llvm.org/doxygen/classmlir_1_1dataflow_1_1SparseForwardDataFlowAnalysis.html)
+while retaining a single summary per function. Visiting a unique callee
+immediately was also fast, but shifted the order of symbolic joins in
+mixed graphs. The ordered implementation matched all 500 generated
+call-graph documents used to compare those approaches.
+
+The [report adapter](../cpp/python/application/source_exchange.hpp) inserts
+fixed schema fields directly into dictionaries rather than collecting
+keyword arguments and scanning earlier names for duplicates. The
+[deployment context](../cpp/src/transformation/deployment_context.cpp)
+indexes receiver multiplicities once per query, sharing the existing call
+edges and function summaries between proposals. In the 256-block latency
+case, the intermediate medians were 183.58 ms after sparse propagation and
+131.65 ms after direct dictionary construction.
+
+Development snapshot based on `27d329c`, i9-12900H, Ubuntu 24.04 WSL2
+x86-64, logical CPU 3, CPython 3.13.15, GCC 13.3 `-O1 -DNDEBUG`.
+The original and optimized extensions (SHA-256 prefixes
+`b9e2aabf0176ea2d` and `150f1b83d8c1e35a`) share the same native objects
+outside these changes. Four alternating pairs of fresh processes, one
+warm-up and two timed queries per configuration per process. Other
+development activity continued. Timing includes parsing, analysis, choosing
+and rendering edits, and returning the full Python document, excluding
+interpreter startup, JSON serialization and filesystem publication. Each
+configuration had one identical document digest across all versions.
+
+| Blocks | Objective | Original ms | Optimized ms | Median paired ratio | Packed |
+|---:|---|---:|---:|---:|---:|
+| 16 | latency | 11.98 | 6.61 | 1.86× | 16 |
+| 64 | latency | 87.58 | 22.93 | 3.79× | 64 |
+| 128 | latency | 276.82 | 50.37 | 5.15× | 128 |
+| 256 | latency | 972.44 | 108.70 | 8.68× | 256 |
+| 256 | memory | 1,086.69 | 110.21 | 9.23× | 0 |
+| 256 | latency under 156 KiB | 960.37 | 113.64 | 8.69× | 28 |
+
+In a separate four-pair run of the 256-block latency workload, median
+peak process RSS fell from 91.56 to 74.21 MiB. This reads Linux
+`/proc/self/status`'s `VmHWM` after three queries in each fresh process,
+dropping the previous result and collecting garbage before each query.
+This is the host memory of the compiler, including Python, distinct from
+the estimated device storage of the generated model.
+
+Using the [community driver](../benchmarks/community/deploy.py)'s workload
+arguments, the same comparison on actual model files used
+`semantics="numerical", backend="triton", frozen=True`, four alternating
+process pairs and nine hot queries per process. Stories260K (T128) took
+18.89 → 12.26 ms, MobileNetV3 (B8) 6.21 → 4.48 ms, and dense Cora 8.64 →
+6.72 ms. Across all 13 community workloads and both Torch and Triton
+backends, the full reports matched after accounting for one reporting
+change: when all regions lack estimates and there is no known resident
+allocation, `deployment.memory.peak_bytes` is null, distinct from a measured
+zero. These are compiler host timings; [the model measurements](../benchmarks/community/README.md)
+time the deployed code separately.
+
 ## Domain refactor vs. first native engine, 2026-12-22
 
 These are **host analysis times** in milliseconds per call (median [Q1, Q3]).

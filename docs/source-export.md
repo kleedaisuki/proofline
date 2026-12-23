@@ -1,5 +1,9 @@
 # Turn a PyTorch implementation into editable source
 
+This guide covers `proofline compile` and the live Python API. To work
+from Python files without loading the author module or constructing a
+model, use [`proofline source optimize`](source-deployment.md).
+
 A source plan has two uses: **bind** optimized methods to the author's live
 module, or **publish** an importable package and a reviewable Git patch.
 Both consume one fixed set of regional edits. A published model needs
