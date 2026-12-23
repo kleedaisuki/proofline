@@ -1,0 +1,29 @@
+from collections.abc import Mapping, Sequence
+from typing import TypeAlias
+
+class Expression:
+    def __init__(
+        self,
+        source: str,
+        names: Sequence[str],
+        instructions: Sequence[tuple[str, float]],
+    ) -> None: ...
+    @property
+    def arity(self) -> int: ...
+    @property
+    def source(self) -> str: ...
+    @property
+    def names(self) -> tuple[str, ...]: ...
+    def bind(self, columns: Sequence[str]) -> Expression: ...
+    def evaluate(self, inputs: Sequence[float]) -> float: ...
+    def evaluate_many(self, rows: Sequence[Sequence[float]]) -> list[float]: ...
+    def __call__(self, variables: Mapping[str, float]) -> float: ...
+
+_Node: TypeAlias = (
+    str
+    | float
+    | tuple[str | list[str], list[_Node]]
+    | tuple[str, list[_Node], int, int]
+)
+
+def compile_formula(source: str, tree: _Node) -> Expression: ...

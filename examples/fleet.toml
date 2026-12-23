@@ -1,0 +1,46 @@
+# Hypothetical 24-rank site: one illustrative link profile, six ranks per node.
+version = 1
+
+[defaults.cluster]
+gpu = "h100"
+model = "llama3-8b"
+world_size = 24
+global_batch_seqs = 24
+tp = 2
+pp = 2
+act_ckpt = "site"
+schedule = "zero_bubble"
+
+[catalogs.topologies.test_site]
+extends = "h100_8gpu_ib_ndr_rail"
+ranks_per_node = 6
+scale_up_domain_size = 6
+leaf_radix_gpus = 24
+leaf_bw_uni_gbs_per_gpu = 44.0
+
+[catalogs.storage.test_fs]
+extends = "tier1_lustre_nvme"
+parallel_fs_cluster_cap_gbs = 4.0
+
+[catalogs.reliability.default]
+checkpoint_mode = "sync_parallel_fs"
+restart_recovery_min = 6.0
+
+[catalogs.fleet.routing]
+storage = "test_fs"
+rules = [{ names = ["H100"], topology = "test_site" }]
+
+# Multipliers for rematerialized compute, activation traffic, retained activations, weight reads.
+[catalogs.fleet.training.activation.site]
+remat = 3.2
+traffic = 7.0
+stored = 5.0
+weight_reads = 3.0
+
+# Pin the policy to one admissible layout; extend the arrays for an actual search.
+[catalogs.fleet.search]
+tp = [2]
+pp = [2]
+schedules = ["zero_bubble"]
+zero = [1]
+activation = "site"

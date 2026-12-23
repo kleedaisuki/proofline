@@ -1,0 +1,32 @@
+{
+  "fp32": {
+    "fmt": "fp32"
+  },
+  "tf32": {
+    "fmt": "tf32"
+  },
+  "bf16": {
+    "fmt": "bf16"
+  },
+  "fp8": {
+    "fmt": "fp8"
+  },
+  "int8": {
+    "fmt": "int8"
+  },
+  "int4": {
+    "fmt": "int4"
+  },
+  "bf16_sparse": {
+    "fmt": "bf16",
+    "sparse_24": true
+  },
+  "fp8_sparse": {
+    "fmt": "fp8",
+    "sparse_24": true
+  },
+  "int4_sparse": {
+    "fmt": "int4",
+    "sparse_24": true
+  }
+}

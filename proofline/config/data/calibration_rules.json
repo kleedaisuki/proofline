@@ -1,0 +1,76 @@
+{
+  "matmul": {
+    "patterns": [
+      "mm.",
+      "bmm.",
+      "matmul",
+      "addmm",
+      "baddbmm",
+      "sdpa",
+      "scaled_dot"
+    ]
+  },
+  "conv": {
+    "patterns": [
+      "convolution",
+      "conv2d",
+      "_convolution"
+    ]
+  },
+  "norm": {
+    "patterns": [
+      "layer_norm",
+      "group_norm",
+      "batch_norm",
+      "rms_norm"
+    ]
+  },
+  "reduce": {
+    "patterns": [
+      "sum.",
+      "mean.",
+      "amax",
+      "argmax",
+      "cumsum"
+    ]
+  },
+  "layout": {
+    "patterns": [
+      "clone",
+      "permute",
+      "view",
+      "reshape",
+      "contiguous",
+      "expand",
+      "unfold",
+      "copy",
+      "_to_copy",
+      "transpose",
+      "narrow",
+      "slice",
+      "as_strided"
+    ]
+  },
+  "pool": {
+    "patterns": [
+      "avg_pool",
+      "max_pool",
+      "pool2d",
+      "adaptive"
+    ]
+  },
+  "act": {
+    "patterns": [
+      "relu",
+      "gelu",
+      "silu",
+      "sigmoid",
+      "tanh",
+      "exp.",
+      "softmax",
+      "clamp",
+      "where",
+      "neg"
+    ]
+  }
+}

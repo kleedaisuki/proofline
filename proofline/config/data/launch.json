@@ -1,0 +1,39 @@
+{
+  "vllm": {
+    "command": "vllm serve {model} --tensor-parallel-size {tp} --max-model-len {context} --max-num-seqs {batch} --gpu-memory-utilization 0.90 --enable-prefix-caching --enable-chunked-prefill",
+    "options": [
+      {"when":"pp > 1", "args":"--pipeline-parallel-size {pp}"},
+      {"quant":["fp8"], "args":"--quantization fp8"},
+      {"quant":["fp8"], "when":"supports_fp8", "args":"--kv-cache-dtype fp8"},
+      {"quant":["w4a16","int4","awq","gptq"], "args":"--quantization awq_marlin"},
+      {"quant":["w8a16","int8"], "when":"supports_fp8", "args":"--quantization fp8"},
+      {"quant":["w8a16","int8"], "when":"supports_fp8 == 0", "args":"--quantization bitsandbytes"},
+      {"when":"moe and (ep > 1 or tp * dp >= 4)", "args":"--enable-expert-parallel"}
+    ]
+  },
+  "sglang": {
+    "command": "python -m sglang.launch_server --model-path {model} --tp {tp} --context-length {context} --mem-fraction-static 0.88 --chunked-prefill-size 8192",
+    "options": [
+      {"quant":["fp8"], "args":"--quantization fp8"},
+      {"quant":["fp8"], "when":"supports_fp8", "args":"--kv-cache-dtype fp8_e5m2"},
+      {"quant":["w4a16","int4"], "args":"--quantization awq_marlin"},
+      {"when":"moe and (ep > 1 or tp >= 4)", "args":"--ep-size {expert_parallel}"}
+    ]
+  },
+  "llama_cpp": {
+    "command": "llama-server -m {gguf} -c {context} --parallel {parallel} -fa on",
+    "options": [
+      {"when":"fits or pinned", "args":"-ngl 999"},
+      {"when":"pinned", "args":"-ot .ffn_.*_exps.=CPU"},
+      {"when":"not (fits or pinned)", "args":"-ngl {gpu_layers}"},
+      {"quant":["fp8","w8a16","w4a16"], "args":"-ctk q8_0 -ctv q8_0"}
+    ]
+  },
+  "torchrun": {
+    "command": "torchrun --nproc_per_node={gpus} train.py --model {model} --tp {tp} --pp {pp} --dp {dp} --bf16 --activation-checkpointing",
+    "options": [
+      {"when":"gpus > 1 and dp > 1", "args":"--fsdp2"},
+      {"when":"moe and ep > 1", "args":"--ep {ep}"}
+    ]
+  }
+}

@@ -7,14 +7,46 @@ Thanks for helping improve Proofline!
 ```bash
 git clone https://github.com/kongtou20070406/proofline.git
 cd proofline
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
 ```
 
-All core tests run strictly on CPU (`FakeTensorMode` / `meta` tensors) with zero GPU required:
+Build with Python 3.10+ and a C++23 compiler. The editable install links Python to
+the checkout. Reinstall after changing C++ or pybind11 sources. Use the
+[domain map](docs/domain-map.md) to find the owner of a decision. Keep workload
+facts and tunable policy in [configuration data](proofline/config/data), rules
+and selection in the owning [native context](cpp/include/proofline), and
+framework objects, source editing and presentation in the host.
+See the [architecture guide](docs/architecture.md) for worked examples.
+
+To add a native use case, declare its types in
+`cpp/include/proofline/<context>/<name>.hpp`, implement the operation in
+`cpp/src/<context>/<name>.cpp`, and exercise it in `cpp/tests/<context>/<name>.cpp`.
+Register it once with `proofline_service(<context> <name>)` in the context's
+`components.cmake`. A host-facing operation supplies
+`cpp/python/<context>/<name>.cpp` and `proofline/_native/<name>.pyi`.
+The [binding registry](tools/native_registry.py) derives activation order
+from the stubs. Use `NO_BINDING` for a native-only service. Keep existing
+installed header paths stable when moving implementation files.
+
+Run the C++ tests independently with CMake 3.23+ and Ninja, then the Python journeys:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 pytest -p no:cacheprovider tests
+cmake --preset kernel
+cmake --build --preset kernel
+ctest --preset kernel
+python -m pytest -p no:cacheprovider tests
 ```
+
+Public Python names live in [the export map](proofline/_api.py). Importing a domain
+loads its handlers on demand. After changing the map or the native modules, run
+`python tools/api_stubs.py` to refresh IDE declarations. The installed package ships
+the declarations; the generator runs only during development.
+
+For clangd, activate the development environment, install `pybind11>=3`
+there and run `cmake --preset dev` followed by `cmake --build --preset dev`.
+The checked-in [clangd configuration](.clangd) reads the generated
+`build/dev/compile_commands.json`. The build also supplies the generated
+catalogs and binding registry referenced by the translation units.
 
 ## Optional: Verifying Lean 4 Proofs Locally
 
@@ -34,7 +66,12 @@ python -m proofline.measure_machine --out profiles/your-device.json
 python -m proofline.calibrate --inspect profiles/your-device.json
 ```
 
-Pass the resulting JSON directly via `proofline --gpu profiles/your-device.json` (or `--profile profiles/your-device.json`), or open a PR adding your profile under `profiles/` and [`proofline/devices.py`](proofline/devices.py).
+Pass the resulting JSON directly via `--gpu profiles/your-device.json`. To add a
+named machine, extend the [device catalog](proofline/config/data/devices.json) or
+write a local [configuration overlay](docs/hardware.md). Keep public measured profiles
+in `profiles/` and their bundled copies in `proofline/profiles/` identical.
+Run `proofline config validate` and check the effective values with
+`proofline config show --catalog devices --entry NAME`.
 
 ## Documentation & Test Invariants
 

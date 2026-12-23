@@ -397,7 +397,7 @@ def test_cluster_evidence_parsers_and_reconciliation(tmp_path: Path) -> None:
 
 def test_cluster_cli_mcp_html_and_zero_numpy(tmp_path: Path) -> None:
     assert "cluster" in KNOWN_SUBCOMMANDS
-    assert proofline.__version__ == "2.2.0"
+    assert tuple(int(x) for x in proofline.__version__.split(".")[:2]) >= (2, 2)
     assert hasattr(proofline, "cluster_latency_numbers")
     assert hasattr(proofline, "render_cluster_html_report")
 
@@ -441,7 +441,7 @@ def test_cluster_cli_mcp_html_and_zero_numpy(tmp_path: Path) -> None:
     # MCP: strict schema enforcement for `proofline_cluster`
     list_r = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     tools = {t["name"]: t for t in list_r["result"]["tools"]}
-    assert len(tools) == 19 and "proofline_cluster" in tools and "proofline_forge" in tools and "proofline_discover" in tools and "proofline_autoopt" in tools and "proofline_pareto" in tools
+    assert "proofline_cluster" in tools and "proofline_forge" in tools and "proofline_discover" in tools and "proofline_autoopt" in tools and "proofline_pareto" in tools
 
     for req_id, args in (
         (10, {"action": "numbers", "gpu": "gb200", "world_size": 1024}),

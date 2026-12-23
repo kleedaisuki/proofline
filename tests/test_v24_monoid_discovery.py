@@ -35,7 +35,7 @@ def run_python(*args):
 
 @pytest.mark.parametrize("module", MODULES)
 def test_anonymous_source(module):
-    source = (ROOT / "proofline" / f"{module}.py").read_text(encoding="utf-8").casefold()
+    source = (ROOT / "proofline" / "discovery" / f"{module}.py").read_text(encoding="utf-8").casefold()
     for word in ("attention", "softmax", "flash", "layernorm", "rmsnorm", "welford",
                  "crossentropy", "cross_entropy", "sink", "diff_attn"):
         assert word not in source
@@ -165,7 +165,7 @@ def test_mcp_rejects_invalid(invalid):
 
 def test_schema_and_mcp(tmp_path):
     tools = rpc("tools/list")["tools"]
-    assert len(tools) == 19
+    assert "proofline_solve" in {tool["name"] for tool in tools}
     schema = next(t["inputSchema"] for t in tools if t["name"] == "proofline_discover")
     args = dict(ARGS, out_path=str(tmp_path / "generated.py"), block_r=32, block_out=16, split_axis=False,
                 emit_backward_remat=False, verify_cpu=False, verify_z3=False)

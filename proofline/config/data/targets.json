@@ -1,0 +1,7 @@
+{
+  "linear": {
+    "target": "torch.nn:Linear",
+    "params": {"in_features": 512, "out_features": 512, "bias": false},
+    "input": "256,512"
+  }
+}

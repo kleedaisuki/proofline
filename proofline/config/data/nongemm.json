@@ -1,0 +1,94 @@
+{
+  "attention": {
+    "kind": "attention",
+    "decode_max_rows": 16,
+    "decode_rows": [16, 32, 64],
+    "decode_columns": [16, 32, 64, 128],
+    "decode_warps": [2, 4, 8],
+    "decode_splits": [1, 2, 4, 8, 16, 32],
+    "rows": [32, 64, 128],
+    "columns": [32, 64, 128],
+    "warps": [4, 8],
+    "splits": [1, 2, 4],
+    "async_stages": [1, 2, 3],
+    "sync_stages": [1, 2],
+    "max_split_waves": 3,
+    "register_reserve": 28,
+    "async_barrier_bytes": 256,
+    "sync_barrier_bytes": 64,
+    "overlap_min_warps": 4,
+    "overlap_min_tiles": 2,
+    "exposed_fraction": 0.35,
+    "kv_cache_fraction": 0.7,
+    "kv_reload_fraction": 0.35,
+    "query_cache_fraction": 0.5,
+    "aligned_page_factor": 1.02,
+    "unaligned_page_factor": 1.15,
+    "sfu_alert": 0.75,
+    "imbalance_alert": 1.25,
+    "oversize_floor": 32,
+    "oversize_multiple": 2
+  },
+  "moe": {
+    "kind": "moe",
+    "block_m": [16, 32, 64, 128],
+    "block_n": [64, 128, 256],
+    "block_k": [32, 64],
+    "warps": [4, 8],
+    "async_stages": [2, 3, 4],
+    "sync_stages": [1, 2],
+    "register_reserve": 44,
+    "weight_cache_fraction": 0.7
+  },
+  "reduction": {
+    "kind": "reduction",
+    "threads": [64, 128, 256, 512, 1024],
+    "split_min_width": 2048,
+    "splits": [1, 2, 4, 8],
+    "register_reserve": 28,
+    "shared_reserve": 36,
+    "online_reserve": 36,
+    "looped_reserve": 32,
+    "split_reserve": 34,
+    "fast_vector_bytes": 8,
+    "narrow_bandwidth_fraction": 0.7,
+    "bandwidth_floor_fraction": 0.05,
+    "cache_fraction": 0.5,
+    "cache_traffic_fraction": 0.25
+  },
+  "rmsnorm": {
+    "kind": "row",
+    "pattern": "normalized",
+    "alu_per_element": 5,
+    "parameter_vectors": 1,
+    "saved_vectors": 0
+  },
+  "layernorm": {
+    "kind": "row",
+    "pattern": "normalized",
+    "alu_per_element": 7,
+    "parameter_vectors": 2,
+    "saved_vectors": 0
+  },
+  "softmax": {
+    "kind": "row",
+    "pattern": "exponential",
+    "alu_per_element": 4,
+    "parameter_vectors": 0,
+    "saved_vectors": 0
+  },
+  "cross_entropy": {
+    "kind": "row",
+    "pattern": "scalar_loss",
+    "alu_per_element": 5,
+    "parameter_vectors": 0,
+    "saved_vectors": 1
+  },
+  "rmsnorm_residual_rope": {
+    "kind": "row",
+    "pattern": "paired_residual",
+    "alu_per_element": 10,
+    "parameter_vectors": 3,
+    "saved_vectors": 3
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "python_eager": {"timing": "eager", "cpu_us": 3.0},
+  "python_torch_compile": {"timing": "eager", "static_factor": 0.6, "cpu_us": 3.0, "cpu_static_us": 1.8},
+  "cpp_aot": {"timing": "graph", "extra_us": 2.5, "cpu_us": 0.1},
+  "rust_aot": {"timing": "graph", "extra_us": 2.55, "cpu_us": 0.1},
+  "cuda_graph": {"timing": "graph", "replay": true, "cpu_us": 0.1},
+  "pdl_graph": {"timing": "graph", "replay": true, "pdl": true, "overlap": 0.5, "cpu_us": 0.1}
+}

@@ -1,0 +1,130 @@
+{
+  "spec": {
+    "fmt": null,
+    "sparse_24": false,
+    "group_size": 128,
+    "keep_norms_high_precision": true,
+    "norm_dtype": "bf16"
+  },
+  "guards": {
+    "names": [
+      "layer_norm",
+      "native_layer_norm",
+      "rms_norm",
+      "batch_norm",
+      "native_batch_norm",
+      "group_norm",
+      "native_group_norm",
+      "instance_norm",
+      "softmax",
+      "_softmax",
+      "_safe_softmax",
+      "log_softmax",
+      "add",
+      "add_",
+      "embedding"
+    ],
+    "tokens": [
+      "norm",
+      "softmax",
+      "embedding"
+    ],
+    "kinds": [
+      "fft",
+      "ssm_scan"
+    ],
+    "reductions": [
+      "sum",
+      "mean",
+      "var",
+      "std"
+    ],
+    "quantized_kinds": [
+      "gemm",
+      "conv"
+    ],
+    "group_scaled": [
+      "fp8",
+      "int8",
+      "int4",
+      "w8a16",
+      "w4a16",
+      "w4a8"
+    ],
+    "pre_scaled": [
+      "fp8_block",
+      "mxfp8",
+      "mxfp6",
+      "nvfp4",
+      "mxfp4"
+    ],
+    "dense_formats": [
+      "fp32",
+      "tf32",
+      "bf16",
+      "fp16",
+      "fp8"
+    ]
+  },
+  "search": {
+    "verify_cpu": false,
+    "sparsity_calibrated": false,
+    "include_sparse": true,
+    "include_low_rank": true,
+    "include_winograd": true,
+    "verify_end_to_end_cpu": true,
+    "auto_tighten": true,
+    "include_cast_boundary_cost": true,
+    "use_cuda_graph": true,
+    "operator_budgets": [
+      0.0001,
+      0.001,
+      0.01,
+      0.05,
+      0.1
+    ],
+    "layer_budgets": [
+      0.001,
+      0.005,
+      0.01,
+      0.03,
+      0.05
+    ],
+    "buckets": 320,
+    "cast_traffic_ratio": 0.15,
+    "tolerance_floor": 1e-05,
+    "tolerance_factor": 2.5,
+    "sensitivity_perturbation": 0.01
+  },
+  "noise": {
+    "operand_rms": {
+      "fp64": 6.409875621278547e-17,
+      "fp32": 3.44127577060238e-08,
+      "tf32": 0.000281909311127747,
+      "fp16": 0.000281909311127747,
+      "bf16": 0.002255274489021976,
+      "int8": 0.0068,
+      "fp8_e4m3": 0.026,
+      "fp8_e5m2": 0.055,
+      "mxfp6": 0.053,
+      "int4": 0.118,
+      "fp4": 0.105
+    },
+    "crest": 3.5,
+    "tensor_penalty": 0.85,
+    "block_penalty": 0.35,
+    "e8m0_multiplier": 1.18,
+    "e4m3_multiplier": 0.88,
+    "small_block_multiplier": 0.94,
+    "sparse_rms": 0.38,
+    "calibrated_sparse_rms": 0.085,
+    "svd_tail_scale": 0.45,
+    "svd_decay": 3.0
+  },
+  "storage": {
+    "activation_overrides": {
+      "int4": 2.0
+    },
+    "scale_bytes": 2.0
+  }
+}

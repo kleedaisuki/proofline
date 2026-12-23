@@ -15,100 +15,134 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+  tag:
+    runs-on: ubuntu-24.04
+    outputs:
+      sdist: ${{ steps.version.outputs.sdist }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
-      - name: Verify release tag matches pyproject.toml version
+          python-version: "3.13"
+      - name: Require a tag matching pyproject.toml
+        id: version
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-          PUBLISH_PYPI: ${{ inputs.publish_to_pypi }}
         run: |
           python - <<'PY'
-          import os, sys, tomllib
-          with open("pyproject.toml", "rb") as f:
-              pkg_ver = tomllib.load(f)["project"]["version"]
-          event = os.environ.get("GITHUB_EVENT_NAME", "")
-          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
-          ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          rel_tag = os.environ.get("RELEASE_TAG", "")
-          publish_pypi = os.environ.get("PUBLISH_PYPI", "") == "true"
-          expected = f"v{pkg_ver}"
-          if event == "release":
-              if rel_tag != expected:
-                  sys.exit(f"Release tag {rel_tag!r} does not match pyproject.toml version {expected!r}")
-          elif event == "workflow_dispatch":
-              if ref_type != "tag" or ref_name != expected:
-                  sys.exit(
-                      f"workflow_dispatch requires matching tag {expected!r}, got {ref_type!r} {ref_name!r}"
-                  )
-          print(f"Verified version {pkg_ver} ({expected})")
-          PY
-      - name: Install Proofline (CPU PyTorch + formal extras)
-        run: |
-          python -m pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dev]"
-      - name: Run full pytest suite (CPU)
-        env:
-          CUDA_VISIBLE_DEVICES: ""
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: pytest -p no:cacheprovider -v tests
-      - name: Verify zero-NumPy core compatibility
-        env:
-          CUDA_VISIBLE_DEVICES: ""
-          PYTHONDONTWRITEBYTECODE: "1"
-          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
-        run: |
-          python -E -s -X utf8 -B -c "import sys, pytest; sys.modules['numpy'] = None; raise SystemExit(pytest.main(['-p', 'no:cacheprovider', '-v', 'tests/test_core_bounds.py', 'tests/test_readme_links.py']))"
+          import os
+          import tomllib
+          from pathlib import Path
 
-  build-and-attach:
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag')
-    needs: [verify]
-    runs-on: ubuntu-latest
+          version: str = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          expected: str = f"v{version}"
+          tag: str = os.environ["RELEASE_TAG"] or os.environ["GITHUB_REF_NAME"]
+          if os.environ["GITHUB_REF_TYPE"] != "tag" or tag != expected:
+              raise SystemExit(f"Select the {expected} tag; got {os.environ['GITHUB_REF']!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+              print(f"sdist=source/proofline-{version}.tar.gz", file=outputs)
+          PY
+
+  verify:
+    needs: tag
+    uses: ./.github/workflows/ci.yml
+    with:
+      archive-sdist: true
+
+  wheels:
+    needs: [tag, verify]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-sdist
+          path: source
+      - name: Build, repair and install every wheel from the verified sdist
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
+        with:
+          package: ${{ needs.tag.outputs.sdist }}
+        env:
+          CIBW_ARCHS: native
+          CIBW_BUILD: "cp3{10,11,12,13,14,15}-*"
+          # The declared torch dependency publishes Intel macOS wheels through cp312.
+          CIBW_SKIP: "*-musllinux_* cp3{13,14,15}-macosx_x86_64"
+          CIBW_ENVIRONMENT: "CMAKE_BUILD_PARALLEL_LEVEL=3"
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          # Exercise the native-only path; CI tests the full CPU PyTorch install.
+          CIBW_TEST_ENVIRONMENT: "PIP_NO_DEPS=1 UV_NO_DEPS=1"
+          CIBW_TEST_REQUIRES: tomli
+          CIBW_TEST_COMMAND: 'python -I "{project}/tests/packaging/check_wheel.py"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  distributions:
+    needs: wheels
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          python-version: "3.11"
-      - name: Build sdist and wheel
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Validate distribution metadata
         run: |
-          python -m pip install --upgrade pip build twine
-          python -m build
-          twine check dist/*
-      - name: Upload dist artifact
-        uses: actions/upload-artifact@v4
+          python -m pip install --upgrade twine
+          python -m twine check --strict dist/*.whl dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-package-distributions
           path: dist/
-      - name: Attach wheel and sdist to GitHub Release
+          if-no-files-found: error
+      - name: Attach distributions to GitHub Release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" dist/*.whl dist/*.tar.gz --clobber
+          python - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          target: list[str] = [os.environ["RELEASE_TAG"], "--repo", os.environ["GITHUB_REPOSITORY"]]
+          # A release can already contain verified wheels. Preserve the bytes
+          # that testers have installed, including on a workflow retry.
+          existing: set[str] = set(subprocess.check_output(
+              ["gh", "release", "view", *target, "--json", "assets", "--jq",
+               '.assets[] | select(.state == "uploaded") | .name'], text=True
+          ).splitlines())
+          dist: Path = Path("dist")
+          files: list[Path] = [*dist.glob("*.whl"), *dist.glob("*.tar.gz")]
+          missing: list[str] = [str(file) for file in files if file.name not in existing]
+          if missing:
+              subprocess.run(["gh", "release", "upload", *target, *missing], check=True)
+          PY
 
   pypi-publish:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_to_pypi == true
-    needs: [verify, build-and-attach]
-    runs-on: ubuntu-latest
+    needs: distributions
+    runs-on: ubuntu-24.04
     permissions:
       id-token: write
     environment:
       name: pypi
       url: https://pypi.org/p/proofline
     steps:
-      - name: Download dist artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-package-distributions
           path: dist/
       - name: Publish distribution to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1

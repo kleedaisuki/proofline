@@ -1,0 +1,83 @@
+{
+  "generic": {
+    "formula": "max(1, sqrt(kappa))",
+    "mechanism": "generic_algebraic_rewrite",
+    "notes": "Generic conditioning estimate."
+  },
+  "direct": {
+    "formula": 1,
+    "mechanism": "backward_stable_reference",
+    "notes": "Reference backward-stable formulation; condition amplification ~1x."
+  },
+  "direct_gemm": {"extends": "direct"},
+  "direct_conv": {"extends": "direct"},
+  "welford_variance": {"extends": "direct"},
+  "online_softmax": {"extends": "direct"},
+  "online_attention": {"extends": "direct"},
+  "matmul_reassoc": {
+    "formula": "min(kappa, max(2, sqrt(n) * 0.25))",
+    "mechanism": "associative_rounding_shift",
+    "notes": "Exact in R; in FP32-accumulated BF16/FP16, rounding shift bounded by operand conditioning."
+  },
+  "mla_weight_absorption": {"extends": "matmul_reassoc"},
+  "lora_eval_merge": {"extends": "matmul_reassoc"},
+  "distributive_factor": {"extends": "matmul_reassoc"},
+  "norm_gamma_absorb": {
+    "formula": "1 + 0.05 * log2(max(kappa, 2))",
+    "mechanism": "diagonal_scaling_exact",
+    "notes": "Diagonal/scalar absorption preserves relative accuracy up to 1 ULP."
+  },
+  "layernorm_affine_absorb": {"extends": "norm_gamma_absorb"},
+  "softmax_scale_absorb": {"extends": "norm_gamma_absorb"},
+  "kronecker_vec": {
+    "formula": "max(1, log2(max(n, 2)))",
+    "mechanism": "orthogonal_or_factorized_transform",
+    "notes": "FFT / Kronecker-vec uses unitary or factorized transforms; O(log N) rounding growth."
+  },
+  "fft_conv": {"extends": "kronecker_vec"},
+  "circulant_fft": {"extends": "kronecker_vec"},
+  "blelloch_prefix_scan": {
+    "formula": "max(1, log2(max(n, 2)) * 1.25)",
+    "mechanism": "associative_tree_reduction",
+    "notes": "Log-depth tree scan often has LOWER rounding accumulation than O(T) serial chain."
+  },
+  "chunkwise_ssd_dual": {"extends": "blelloch_prefix_scan"},
+  "woodbury_solve": {
+    "formula": "kappa * sqrt(kappa)",
+    "mechanism": "schur_complement_conditioning",
+    "notes": "Woodbury is exact in R, but ill-conditioned D or near-singular capacitance matrix amplifies error."
+  },
+  "winograd_f2x2_3x3": {
+    "formula": 4.6,
+    "mechanism": "winograd_vandermonde_f2x2",
+    "notes": "F(2x2, 3x3) transform kappa ~ 4.6; safe in BF16/FP16 when accumulated in FP32."
+  },
+  "winograd_f4x4_3x3": {
+    "formula": 220,
+    "mechanism": "winograd_vandermonde_f4x4_amplification",
+    "storage_sensitive": true,
+    "overflow_formats": ["fp16", "fp8", "fp8_e4m3"],
+    "notes": "2D Winograd F(4x4, 3x3) Vandermonde transform amplifies error by ~220x; unsafe in FP16/BF16/FP8."
+  },
+  "winograd_f6x6_3x3": {
+    "formula": 4800,
+    "mechanism": "winograd_vandermonde_f6x6_blowup",
+    "storage_sensitive": true,
+    "overflow_formats": ["fp16", "bf16", "fp8", "fp8_e4m3"],
+    "notes": "2D Winograd F(6x6, 3x3) Vandermonde transform blows up conditioning (~4800x); FP32/FP64 only."
+  },
+  "one_pass_variance": {
+    "formula": "1 + ratio * ratio",
+    "mechanism": "catastrophic_cancellation_sum_of_squares",
+    "storage_sensitive": true,
+    "overflow_formats": ["fp16"],
+    "overflow_when": "ratio * ratio > max_finite * 0.25",
+    "notes": "Naive E[x^2]-E[x]^2 cancels O((mu/sigma)^2) = {amplification}x precision; use Welford monoid."
+  },
+  "strassen_matmul": {
+    "formula": "min(1e6, 3.5 ** max(1, log2(max(n / leaf_size, 2))))",
+    "mechanism": "strassen_non_componentwise_error",
+    "storage_sensitive": true,
+    "notes": "Strassen loses componentwise stability; recursive add/sub amplifies error by ~3.5^levels."
+  }
+}

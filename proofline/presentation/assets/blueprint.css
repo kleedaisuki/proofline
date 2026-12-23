@@ -1,0 +1,22 @@
+.wrap {
+  max-width: 1180px;
+  margin: 0 auto;
+  display: grid;
+  gap: 18px;
+}
+.kpis {
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+}
+.kpi-v {
+  font-size: 17px;
+}
+pre.code {
+  margin: 0;
+  padding: 12px;
+  background: #0b0f14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-x: auto;
+  font-size: 12px;
+  color: #c9d1d9;
+}

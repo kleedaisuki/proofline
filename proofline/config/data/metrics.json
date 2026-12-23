@@ -1,0 +1,86 @@
+{
+  "T_stage_fwd_us": {
+    "label": "Stage Fwd Floor",
+    "unit": "us",
+    "higher_is_better": false,
+    "priority": 1
+  },
+  "T_stage_train_us": {
+    "label": "Stage Train Floor",
+    "unit": "us",
+    "higher_is_better": false,
+    "priority": 0
+  },
+  "T_abs_floor_fwd_us": {
+    "label": "Abs Fwd Floor",
+    "unit": "us",
+    "higher_is_better": false,
+    "priority": 0
+  },
+  "T_abs_floor_us": {
+    "label": "Abs Floor",
+    "unit": "us",
+    "higher_is_better": false,
+    "priority": 5
+  },
+  "T_microarch_us": {
+    "label": "Microarch Floor",
+    "unit": "us",
+    "higher_is_better": false,
+    "priority": 2
+  },
+  "T_microarch_floor_us": {
+    "label": "Microarch Floor",
+    "unit": "us",
+    "higher_is_better": false,
+    "priority": 3
+  },
+  "TTFT_ms": {
+    "label": "Prefill TTFT",
+    "unit": "ms",
+    "higher_is_better": false,
+    "priority": 0
+  },
+  "TPOT_mean_ms": {
+    "label": "Decode TPOT",
+    "unit": "ms",
+    "higher_is_better": false,
+    "priority": 4
+  },
+  "decode_tokens_per_sec": {
+    "label": "Decode Ceiling",
+    "unit": "tok/s",
+    "higher_is_better": true,
+    "priority": 0
+  },
+  "W_GFLOP": {
+    "label": "Work (W)",
+    "unit": "GFLOP",
+    "higher_is_better": false,
+    "priority": 0
+  },
+  "Q_fused_MB": {
+    "label": "HBM Traffic (Q)",
+    "unit": "MB",
+    "higher_is_better": false,
+    "priority": 0
+  },
+  "Q_min_MB": {
+    "label": "Min HBM (Q_min)",
+    "unit": "MB",
+    "higher_is_better": false,
+    "priority": 0
+  },
+  "vram_total_min_GiB": {
+    "label": "Min VRAM",
+    "unit": "GiB",
+    "higher_is_better": false,
+    "priority": 0
+  },
+  "wave_efficiency": {
+    "label": "SM Wave Eff",
+    "unit": "ratio",
+    "higher_is_better": true,
+    "priority": 0
+  }
+}

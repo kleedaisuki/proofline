@@ -1,0 +1,99 @@
+{
+  "default": {
+    "advice": {
+      "min_gain_us": 0.2,
+      "headroom_resolution_us": 0.1,
+      "layout_floor_us": 0.25,
+      "reuse_steps": 3,
+      "panel_factor": 0.25,
+      "small_rank": 64,
+      "panel_floor_us": 0.5,
+      "scatter_fan_in": 4,
+      "scatter_extra_transfers": 2,
+      "scatter_floor_us": 0.5
+    },
+    "search": {
+      "gemm_signatures": 6,
+      "attention_signatures": 4,
+      "reduction_signatures": 4,
+      "scaffold_candidates": 6
+    },
+    "wave": {
+      "small_rows": 16,
+      "middle_rows": 64,
+      "large_rows": 128,
+      "narrow_columns": 64,
+      "wide_columns": 128,
+      "wide_after": 2048,
+      "efficiency_floor": 0.0001,
+      "skinny_below": 0.5,
+      "min_penalty_us": 0.2,
+      "min_schedule_gain_us": 0.05,
+      "fallback_recovery": 0.5
+    },
+    "tiles": {
+      "gemm_small_rows": 64,
+      "gemm_large_rows": 128,
+      "gemm_columns": 128,
+      "attention_rows": 64,
+      "reduction_elements": 256,
+      "convolution_elements": 8192,
+      "elementwise_elements": 1024,
+      "unknown_dense_elements": 16384,
+      "unknown_other_elements": 2048
+    },
+    "footprints": {
+      "sdpa": {"cap_kib": 64, "share": 0.65, "registers": 112},
+      "gemm": {"cap_kib": 64, "share": 0.60, "registers": 96},
+      "conv": {"cap_kib": 64, "share": 0.60, "registers": 96},
+      "fft": {"cap_kib": 32, "share": 0.45, "registers": 64},
+      "reduction": {"cap_kib": 16, "share": 0.25, "registers": 48},
+      "default": {"cap_kib": 4, "share": 0.10, "registers": 32}
+    },
+    "launch": {
+      "l2_share": 0.5,
+      "overlap_share": 0.5,
+      "overlap_efficiency": 0.7,
+      "sync_floor_us": 0.45,
+      "fallback_smem_kib": 99,
+      "scheduler_base_kib": 4,
+      "scheduler_stage_kib": 0.25,
+      "scheduler_stage_cap": 64,
+      "fixed_registers": 8,
+      "extra_family_registers": 8,
+      "specialization_factor": 0.6,
+      "threads_per_block": 256,
+      "min_tax_pct": 5,
+      "high_tax_pct": 15,
+      "min_speedup": 1.05
+    },
+    "gguf": {
+      "dispatch_steps": 3,
+      "dispatch_floor_us": 2.8,
+      "rows_per_block": 64,
+      "idle_tax": 0.6,
+      "nonlinear_share": 0.3,
+      "mmvq_max_batch": 8,
+      "small_batch_tax": 0.42,
+      "large_batch_tax": 0.78,
+      "gap_share": 0.48,
+      "max_draft_length": 8,
+      "moe_scale": 0.05,
+      "dense_scale": 0.085,
+      "min_gain": 0.01
+    },
+    "detect": {
+      "cuda": [
+        ["b200", "b200"], ["h100", "h100"], ["a100", "a100"],
+        ["5090", "rtx5090_measured"], ["4090", "rtx4090"],
+        ["mi325", "mi325x"], ["mi300", "mi300x"],
+        ["l4", "l4"], ["v100", "v100"], ["t4", "t4"]
+      ],
+      "mps": [
+        ["m3 ultra", "m3_ultra"], ["m4 max", "m4_max"],
+        ["m4 pro", "apple_m4_pro_measured"], ["m3", "apple_m3_measured"],
+        ["*", "apple_m4_pro_measured"]
+      ]
+    }
+  }
+}

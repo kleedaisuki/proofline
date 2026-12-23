@@ -1,0 +1,70 @@
+.wrap {
+  max-width: 1180px;
+  margin: 0 auto;
+}
+h1 {
+  font-size: 20px;
+  margin: 0 0 6px;
+}
+h2 {
+  font-size: 15px;
+  margin: 0 0 12px;
+  color: #c9d1d9;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.sub {
+  font-size: 12px;
+  margin-bottom: 16px;
+}
+.kpis {
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.kpi {
+  padding: 12px 14px;
+}
+.kpi .k {
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.kpi .v {
+  font-size: 15px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+.card {
+  border-radius: 8px;
+  margin-bottom: 16px;
+}
+table {
+  font-size: 13px;
+}
+th,
+td {
+  padding: 8px 10px;
+}
+.badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #21262d;
+  color: #c9d1d9;
+}
+.badge.b-ok {
+  background: #143d2b;
+  color: #3fb950;
+}
+.badge.b-warn {
+  background: #3b2d12;
+  color: #d29922;
+}
+.badge.b-bad {
+  background: #42181c;
+  color: #f85149;
+}

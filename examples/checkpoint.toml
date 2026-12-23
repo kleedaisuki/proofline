@@ -1,0 +1,54 @@
+# Illustrative storage contracts, not measured rates or cloud quotes.
+# Rate, startup time and price describe one service tier; never mix columns
+# from different tiers. The number of writers can vary independently.
+version = 1
+
+[program]
+name = "checkpoint"
+
+[program.cases.shared]
+writer_Bps = 0.5e9
+aggregate_Bps = 6e9
+setup_s = 0.003
+usd_per_GiB = 0.005
+usd_per_write = 0.0001
+
+[program.cases.reserved]
+extends = "shared"
+writer_Bps = 1.5e9
+aggregate_Bps = 16e9
+usd_per_GiB = 0.012
+
+[program.cases.archive]
+writer_Bps = 0.25e9
+aggregate_Bps = 4e9
+setup_s = 0.022
+usd_per_GiB = 0.002
+usd_per_write = 0.0003
+
+[program.inputs]
+checkpoint_GiB = 32
+writers = [1, 4, 16, 64]
+
+[program.resources]
+storage = "min(writers * writer_Bps, aggregate_Bps)"
+
+[[program.stages]]
+name = "open"
+latency = "setup_s"
+repeat = "writers"
+
+[[program.stages]]
+name = "flush"
+after = ["open"]
+demand = { storage = "checkpoint_GiB * 2**30" }
+
+[program.metrics]
+usd = "checkpoint_GiB * usd_per_GiB + writers * usd_per_write"
+
+[program.constraints]
+pause_budget = "latency_s <= 10"
+
+[program.objectives]
+latency_s = "min"
+usd = "min"

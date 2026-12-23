@@ -377,17 +377,21 @@ def test_error_locator_worst_witness_layer_causal_and_root_causes() -> None:
     assert rep_ovf["summary"]["vs_fp32_ref"]["inf_count"] > 0
     assert rep_ovf["summary"]["primary_root_cause"] == "NONFINITE_NAN_OR_OVERFLOW"
 
-    # 4. Non-determinism detection (using unseeded OS randomness so isolated per-run PRNG doesn't mask it)
+    # 4. External randomness stays outside the seeded tensor RNG. Two genuine
+    # randbelow(1000) draws can coincide; make the observed divergence certain.
     import secrets
+    from unittest.mock import patch
 
-    rep_nondet = locate_operator_error(
-        lambda t: t * 2.0,
-        lambda t: t * 2.0 + (float(secrets.randbelow(1000)) + 1.0),
-        torch.ones(2, 8),
-        dtype="fp32",
-        backend="cpu",
-        allow_unisolated_callable=True,
-    )
+    with patch.object(secrets, "randbelow", side_effect=range(1000)) as external:
+        rep_nondet = locate_operator_error(
+            lambda t: t * 2.0,
+            lambda t: t * 2.0 + (float(secrets.randbelow(1000)) + 1.0),
+            torch.ones(2, 8),
+            dtype="fp32",
+            backend="cpu",
+            allow_unisolated_callable=True,
+        )
+        assert external.call_count >= 2
     assert rep_nondet["passed"] is False
     assert rep_nondet["summary"]["deterministic"] is False
     assert rep_nondet["summary"]["primary_root_cause"] == "NON_DETERMINISTIC_OR_RACE"

@@ -1,0 +1,11 @@
+{
+  "analysis": {"gpu": "rtx5090_measured", "dtype": "bf16"},
+  "solver": {
+    "resources": {"compute": "peak_flops", "memory": "bandwidth", "dispatch": {"seconds_per_unit": "tau_graph"}},
+    "objectives": {"latency_s": "min"}
+  },
+  "graph": {"sram_binding_ratio": 1.01, "sdpa_backward_ratio": 2.5},
+  "launch": {"max_fallback_seqs": 64, "vram_reserve_gib": 1.5, "minimum_weights_gib": 0.1, "max_parallel": 16},
+  "trace": {"nonzero_ratio": 0.5, "scalar_default": 1},
+  "stages": {"recurrent_l2_fraction": 0.85, "backward_traffic_ratio": 2.0, "backward_work_ratio": 2.0}
+}

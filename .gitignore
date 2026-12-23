@@ -10,3 +10,8 @@ venv/
 *.olean
 .lake/
 tmp_*/
+.temp/
+.ruff_cache/
+proofline/_native*.so
+proofline/_native*.pyd
+CMakeUserPresets.json

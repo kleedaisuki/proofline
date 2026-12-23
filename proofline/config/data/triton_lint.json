@@ -1,0 +1,26 @@
+{
+  "default":{
+    "loop_multiplier":4,
+    "sfu":["exp","exp2","log","log2","rsqrt","sqrt","sin","cos","sigmoid","tanh","erf"],
+    "reductions":["sum","max","min"],
+    "low_wave_fill":0.5,
+    "warn_wave_fill":0.75,
+    "target_wave_fill":0.85,
+    "block_m":128,
+    "block_n":1,
+    "block_k":1,
+    "stages":1,
+    "smem_bytes":"M * N * element_bytes",
+    "work":"(special * 4 + reductions * 2 + max(1, loads)) * M * N * loops",
+    "traffic":"(max(1, loads) + max(1, stores)) * M * N * element_bytes"
+  },
+  "dot":{
+    "extends":"default",
+    "block_n":128,
+    "block_k":32,
+    "stages":3,
+    "smem_bytes":"(M * K + K * N) * stages * element_bytes",
+    "work":"dots * loops * 2 * M * N * K",
+    "traffic":"(max(1, loads) * (M * K + K * N) * loops + max(1, stores) * M * N) * element_bytes"
+  }
+}

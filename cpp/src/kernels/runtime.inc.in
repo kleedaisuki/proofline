@@ -1,0 +1,5 @@
+#pragma once
+namespace {
+constexpr char dispatch_runtime_source[] = R"PROOFLINE(@kernel_dispatch@)PROOFLINE";
+constexpr char cuda_runtime_source[] = R"PROOFLINE(@kernel_cuda@)PROOFLINE";
+} // namespace

@@ -1,0 +1,11 @@
+{
+  "volta": {"priority": 50, "arch": "sm70", "fabric": "pcie3_p2p", "above_link_rate": "nvlink2_p2p", "use_device_bw": true},
+  "blackwell": {"priority": 50, "arch": "sm100", "fabric": "nvswitch_nvlink5"},
+  "hopper": {"priority": 50, "arch": "sm90", "fabric": "nvswitch_nvlink4"},
+  "ampere": {"priority": 50, "arch": "sm80", "fabric": "nvswitch_nvlink3"},
+  "cdna": {"priority": 50, "arch": "cdna3", "fabric": "amd_xgmi"},
+  "ici": {"priority": 50, "arch_prefix": "tpu_", "fabric": "tpu_ici"},
+  "desktop": {"priority": 50, "arch": "sm120", "fabric": "pcie5_p2p"},
+  "fast_host": {"priority": 10, "min_host_bw_gbs": 50.0, "fabric": "pcie5_p2p"},
+  "fallback": {"priority": 0, "fabric": "pcie4_p2p", "use_device_bw": true, "use_host_fallback": true}
+}

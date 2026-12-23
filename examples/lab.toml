@@ -1,0 +1,72 @@
+# Example assumptions for a hypothetical lab, not a hardware measurement.
+version = 1
+
+[defaults.analysis]
+gpu = "lab_h100"
+dtype = "bf16"
+
+[defaults.check]
+target = "@projection"
+
+[defaults.fit]
+target = "lab_decoder"
+prompt_len = 2048
+gen_len = 128
+quant = "fp8"
+
+[defaults.schedule]
+m = 1024
+n = 2048
+k = 512
+
+[defaults.trace]
+nonzero_ratio = 0.125
+scalar_default = -1
+
+[catalogs.devices.lab_h100]
+extends = "h100"
+name = "Lab H100"
+BW = 2.8e12          # Bytes per second
+hourly_usd = 2.50    # Per device
+
+[catalogs.models.lab_decoder]
+extends = "llama3-8b"
+name = "Lab decoder"
+n_layers = 24
+n_kv_heads = 4
+
+[catalogs.targets.projection]
+extends = "linear"
+input = "1024,512"
+
+[catalogs.targets.projection.params]
+out_features = 2048
+
+[catalogs.schedules.lab]
+extends = "gemm"
+tiles = [[64, 64], [64, 128], [128, 128]]
+
+# Independent, one-stage cold-weight model of the projection. The middle point
+# matches the PyTorch recipe and the dimensions used by the schedule search.
+[program]
+name = "lab_projection"
+
+[program.inputs]
+m = [256, 1024, 4096]
+n = 2048
+k = 512
+
+[program.let]
+work_flops = "2 * m * n * k"
+traffic_bytes = "(m * k + k * n + m * n) * element_bytes"
+
+[[program.stages]]
+name = "projection"
+demand = { compute = "work_flops", memory = "traffic_bytes", dispatch = 1 }
+
+[program.metrics]
+rows_per_second = "m / latency_s"
+
+[program.objectives]
+latency_s = "min"
+rows_per_second = "max"

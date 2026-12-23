@@ -1,0 +1,85 @@
+{
+  "mla_decode": {
+    "expr": "(X @ W_Q) @ (C_kv @ W_UK).T",
+    "tensors": {
+      "X": {"shape": ["batch_tokens", "hidden_dim"]},
+      "W_Q": {"shape": ["hidden_dim", "hidden_dim"], "const": true},
+      "C_kv": {"shape": ["seq_len", "latent_dim"]},
+      "W_UK": {"shape": ["latent_dim", "hidden_dim"], "const": true}
+    }
+  },
+  "mla_output": {
+    "expr": "(P_attn @ (C_kv @ W_UV)) @ W_O",
+    "tensors": {
+      "P_attn": {"shape": ["batch_tokens", "seq_len"]},
+      "C_kv": {"shape": ["seq_len", "latent_dim"]},
+      "W_UV": {"shape": ["latent_dim", "hidden_dim"], "const": true},
+      "W_O": {"shape": ["hidden_dim", "hidden_dim"], "const": true}
+    }
+  },
+  "lora_linear": {
+    "expr": "X @ W + (X @ A) @ B",
+    "tensors": {
+      "X": {"shape": ["batch_tokens", "hidden_dim"]},
+      "W": {"shape": ["hidden_dim", "hidden_dim"], "const": true},
+      "A": {"shape": ["hidden_dim", "rank"], "const": true},
+      "B": {"shape": ["rank", "hidden_dim"], "const": true}
+    }
+  },
+  "norm_linear_chain": {
+    "expr": "RMSNorm(X, gamma) @ W",
+    "tensors": {
+      "X": {"shape": ["batch_tokens", "hidden_dim"]},
+      "gamma": {"shape": ["hidden_dim"], "const": true},
+      "W": {"shape": ["hidden_dim", "hidden_dim"], "const": true}
+    }
+  },
+  "layernorm_linear": {
+    "expr": "LayerNorm(X, gamma, beta) @ W",
+    "tensors": {
+      "X": {"shape": ["batch_tokens", "hidden_dim"]},
+      "gamma": {"shape": ["hidden_dim"], "const": true},
+      "beta": {"shape": [1, "hidden_dim"], "const": true},
+      "W": {"shape": ["hidden_dim", "hidden_dim"], "const": true}
+    }
+  },
+  "softmax_scale_absorb": {
+    "expr": "Softmax(inv_sqrt_d * ((X @ W_Q) @ K_T))",
+    "tensors": {
+      "X": {"shape": ["batch_tokens", "hidden_dim"]},
+      "W_Q": {"shape": ["hidden_dim", "latent_dim"], "const": true},
+      "K_T": {"shape": ["latent_dim", "seq_len"], "label": "K^T"},
+      "inv_sqrt_d": {"shape": [1], "const": true}
+    }
+  },
+  "kronecker_layer": {
+    "let": {"p": "max(16,min(128,round(sqrt(hidden_dim))))"},
+    "expr": "Kronecker(A, B, X)",
+    "tensors": {
+      "A": {"shape": ["p", "p"], "const": true},
+      "B": {"shape": ["p", "p"], "const": true},
+      "X": {"shape": ["p", "p"]}
+    }
+  },
+  "woodbury_solve": {
+    "intrinsic": "woodbury_dense_solve",
+    "attributes": {"d": "max(64, hidden_dim)", "r": "min(rank, max(64, hidden_dim) // 4)", "kappa": 5}
+  },
+  "conv_winograd_stability": {
+    "intrinsic": "conv2d_direct",
+    "attributes": {"b": "min(batch_tokens, 16)", "cin": 128, "cout": 128, "h": 56, "w": 56, "k": "kernel_size"}
+  },
+  "variance_stability": {
+    "intrinsic": "variance_two_pass",
+    "attributes": {"rows": "max(64, batch_tokens)", "cols": "hidden_dim", "mean_to_std_ratio": "mean_to_std_ratio"}
+  },
+  "strassen_check": {
+    "let": {"side": "max(512, min(hidden_dim, 4096))"},
+    "expr": "A @ B",
+    "allow_strassen": true,
+    "tensors": {
+      "A": {"shape": ["side", "side"]},
+      "B": {"shape": ["side", "side"]}
+    }
+  }
+}

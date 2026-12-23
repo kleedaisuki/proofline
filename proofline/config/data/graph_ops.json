@@ -1,0 +1,162 @@
+{
+  "gemm": {
+    "label": "gemm_${B}x${M}x${N}x${K}",
+    "parameters": {"B": 1, "M": 1024, "N": 1024, "K": 1024, "input_requires_grad": 1, "requires_grad_param": 1},
+    "let": {
+      "input_bytes": "B*M*K*element_bytes",
+      "param_bytes": "K*N*element_bytes",
+      "output_bytes": "B*M*N*element_bytes"
+    },
+    "stages": [{
+      "kind": "gemm",
+      "W_fwd": "2*B*M*N*K",
+      "Q_fwd": "input_bytes+param_bytes+output_bytes",
+      "Q_hk_fwd": {"gemm": ["M", "N", "K", "B"]},
+      "W_bwd_dx": "input_requires_grad * W_fwd",
+      "W_bwd_dw": "requires_grad_param * W_fwd",
+      "Q_bwd_store": "Q_fwd + output_bytes", "Q_bwd_remat": "Q_fwd + output_bytes",
+      "Q_hk_bwd": "Q_hk_fwd * (input_requires_grad + requires_grad_param)",
+      "act_save_bytes": "input_bytes", "remat_flops": "W_fwd",
+      "requires_grad_in": "input_requires_grad", "requires_grad_param": "requires_grad_param",
+      "tau_bwd": "input_requires_grad or requires_grad_param"
+    }]
+  },
+  "sdpa": {
+    "label": "sdpa_B${B}_H${H}_N${N}_D${D}",
+    "parameters": {"B": 1, "H": 8, "N": 1024, "D": 64, "causal": 0},
+    "let": {
+      "work": "(2 if causal else 4) * B*H*N*N*D",
+      "traffic": "4*B*H*N*D*element_bytes",
+      "input_bytes": "3*traffic/4", "output_bytes": "traffic/4"
+    },
+    "stages": [{
+      "kind": "sdpa",
+      "W_fwd": "work", "Q_fwd": "traffic",
+      "Q_hk_fwd": {"sdpa": ["B*H", "N", "N", "D", "causal"]},
+      "W_bwd_dx": "sdpa_backward_ratio * work",
+      "Q_bwd_store": "sdpa_backward_ratio * traffic",
+      "Q_bwd_remat": "sdpa_backward_ratio * traffic",
+      "Q_hk_bwd": "sdpa_backward_ratio * Q_hk_fwd",
+      "act_save_bytes": "input_bytes", "remat_flops": "work",
+      "requires_grad_in": 1, "requires_grad_param": 0
+    }]
+  },
+  "recurrent_wm": {
+    "label": "RecurrentWM_T${T}_kgrad${k_grad}_H${horizon}",
+    "dtype": "fp32",
+    "parameters": {
+      "d_model": 160, "d_ff": 320, "k_m": 16, "k_e": 8, "ctx_len": 6,
+      "T": 8, "k_grad": "min(T, 2)", "horizon": 4, "B": 1,
+      "param_elems": 1038251, "step_steps": 6, "rollout_steps": 4, "state_width": 16
+    },
+    "let": {
+      "k_warm": "max(0,T-k_grad)",
+      "n_seq": "k_m+k_e+ctx_len",
+      "step_dyn_per_tok": "2*(2*(4*d_model**2 + 2*d_model*d_ff) + 4*k_m*d_model)",
+      "core_per_tok": "2*(8*d_model**2 + 4*d_model*d_ff) + 8*n_seq*d_model",
+      "w_step": "B*(ctx_len*step_dyn_per_tok + n_seq*core_per_tok)",
+      "w_roll": "B*step_dyn_per_tok",
+      "param_bytes": "param_elems*element_bytes",
+      "act_bytes": "B*n_seq*d_model*element_bytes",
+      "state_bytes": "B*state_width*element_bytes",
+      "input_bytes": "ctx_len*state_bytes", "output_bytes": "horizon*state_bytes",
+      "work": "max(1,T)*w_step + max(1,horizon)*w_roll",
+      "traffic": "param_bytes + (T+horizon)*2*act_bytes",
+      "steps": "max(1,T)*step_steps + max(1,horizon)*rollout_steps"
+    },
+    "notes": ["k_warm", "k_grad", "T", "horizon"],
+    "stages": [
+      {
+        "kind": "recurrent_step", "label": "infer_step_${i}", "repeat": "T",
+        "W_fwd": "w_step", "Q_fwd": "2*act_bytes + param_bytes*((T==1) + (i==0))",
+        "W_bwd_dx": "w_step*(i>=k_warm)", "W_bwd_dw": "w_step*(i>=k_warm)",
+        "Q_bwd_store": "(2*act_bytes + 0.25*param_bytes)*(i>=k_warm)",
+        "Q_bwd_remat": "(act_bytes + 0.25*param_bytes)*(i>=k_warm)",
+        "act_save_bytes": "act_bytes*(i>=k_warm)", "remat_flops": "w_step*(i>=k_warm)",
+        "tau_fwd": "step_steps", "tau_bwd": "step_steps*(i>=k_warm)",
+        "requires_grad_in": "i>=k_warm", "requires_grad_param": "i>=k_warm"
+      },
+      {
+        "kind": "recurrent_rollout", "label": "rollout_${i}", "after": ["recurrent_step"], "repeat": "horizon",
+        "W_fwd": "w_roll", "Q_fwd": "2*state_bytes", "W_bwd_dx": "w_roll", "W_bwd_dw": "w_roll",
+        "Q_bwd_store": "4*state_bytes+0.1*param_bytes", "Q_bwd_remat": "4*state_bytes+0.1*param_bytes",
+        "act_save_bytes": "state_bytes", "remat_flops": "w_roll",
+        "tau_fwd": "rollout_steps", "tau_bwd": "rollout_steps",
+        "requires_grad_in": 1, "requires_grad_param": 1
+      }
+    ]
+  },
+  "nsi": {
+    "label": "${op}_C${C}_${H}x${W}_K${K}_fuse${fused_steps}",
+    "parameters": {"C": 32, "H": 256, "W": 256, "K": 5, "fused_steps": 1, "B": 1, "multigrid": 0},
+    "let": {
+      "work": "B*(40 + (13 if multigrid and min(H,W)>16 else 0))*C*H*W*min(fused_steps,K)",
+      "input_bytes": "B*C*H*W*element_bytes", "output_bytes": "input_bytes",
+      "param_bytes": "9*C*element_bytes"
+    },
+    "stages": [{
+      "kind": "local_prop", "label": "${op}_pass_${i}", "repeat": "ceildiv(K,max(1,fused_steps))",
+      "W_fwd": "work", "Q_fwd": "11*input_bytes",
+      "W_bwd_dx": "work", "W_bwd_dw": "work", "Q_bwd_store": "1.8*Q_fwd", "Q_bwd_remat": "1.2*Q_fwd",
+      "act_save_bytes": "2*input_bytes", "remat_flops": "work",
+      "requires_grad_in": 1, "requires_grad_param": 1
+    }]
+  },
+  "nsi_complex": {"extends": "nsi"},
+  "mg_nsi": {"extends": "nsi", "parameters": {"multigrid": 1}},
+  "linear_attention": {
+    "parameters": {"B": 1, "N": 1024, "D": 64, "H": 1, "chunk": 512},
+    "let": {
+      "steps": "ceildiv(N,chunk)",
+      "work": "B*(4*N*H*D*D + 2*N*chunk*H*D)",
+      "traffic": "B*(4*N*D*H + steps*H*D*D)*element_bytes"
+    }
+  },
+  "dwconv": {
+    "parameters": {"B": 1, "N": 1024, "C": 64, "k": 3},
+    "let": {"work": "B*N*C*k*k*2", "traffic": "B*2*C*N*element_bytes", "steps": 1}
+  },
+  "local_prop": {
+    "parameters": {"B": 1, "N": 1024, "C": 64, "K": 5, "taps": 9},
+    "let": {"work": "B*N*taps*C*K*2", "traffic": "B*2*C*N*K*element_bytes", "steps": "K"}
+  },
+  "nsi_total": {
+    "parameters": {"B": 1, "N": 1024, "C": 64, "K": 5, "fused_steps": 1, "halo_factor": 1},
+    "let": {
+      "passes": "ceildiv(K,max(1,fused_steps))",
+      "base_work": "B*40*C*N*K",
+      "base_traffic": "B*(2*C*N*element_bytes*passes + 9*C*N*element_bytes*passes*halo_factor)",
+      "work": "base_work", "traffic": "base_traffic", "steps": "passes+1"
+    }
+  },
+  "mg_nsi_total": {
+    "extends": "nsi_total",
+    "parameters": {"coarse_size": 0, "coarse_side": 0},
+    "let": {
+      "k_coarse": "K*max(1,ceildiv(coarse_side-1,K)) if coarse_size>0 else 0",
+      "extra": "B*(4*C*N*K + C*N + 8*C*N*K + 40*C*coarse_size*k_coarse)",
+      "cross": "B*C*element_bytes*(K*coarse_size + (2*N*passes if fused_steps<K else 0))",
+      "coarse": "B*C*coarse_size*element_bytes*(2*k_coarse + 9)",
+      "work": "base_work + (extra if coarse_size>0 else 0)",
+      "traffic": "base_traffic + ((cross+coarse) if coarse_size>0 else 0)",
+      "steps": "passes+1 + ((1 if fused_steps>=K else k_coarse) if coarse_size>0 else 0)"
+    }
+  },
+  "mamba3_mimo": {
+    "parameters": {"B": 1, "N": 1024, "C": 64, "d_state": 64, "rank": 4, "chunk": 256},
+    "let": {
+      "chunks": "ceildiv(N,max(1,chunk))",
+      "work": "B*(4*N*C*d_state*rank + 2*N*chunk*d_state*rank)",
+      "traffic": "B*element_bytes*(2*N*C*(1+rank) + 2*chunks*C*d_state)",
+      "steps": "chunks+4"
+    }
+  },
+  "mlp": {
+    "parameters": {"B": 1, "N": 1024, "C": 64, "ratio": 4},
+    "let": {"work": "B*N*4*ratio*C*C", "traffic": "B*2*(C*N+ratio*C*N)*element_bytes", "steps": 1}
+  },
+  "window_attn": {
+    "parameters": {"B": 1, "N": 1024, "H": 1, "D": 64, "win": 128},
+    "let": {"work": "B*2*N*win*D*H", "traffic": "B*4*N*D*H*element_bytes", "steps": 1}
+  }
+}

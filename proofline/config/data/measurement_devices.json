@@ -1,0 +1,29 @@
+{
+  "matching": {
+    "ignored": [
+      "nvidia", "geforce", "tesla", "amd", "instinct", "radeon", "intel", "gpu",
+      "measured", "theoretical", "spec", "preset", "data", "center"
+    ],
+    "annotations": ["measured", "theoretical", "spec", "preset", "calibrated", "estimated"],
+    "joined_prefixes": ["rtx", "gtx", "rx"],
+    "joined_suffixes": ["ti", "xt", "xtx", "super", "pro", "m", "s"],
+    "models": [
+      "gh200", "gb200", "gb300", "h20", "h100", "h200", "h800", "b100", "b200", "b300",
+      "a2", "a10", "a10g", "a16", "a30", "a40", "a100", "a800", "l2", "l4", "l20", "l40",
+      "l40s", "t4", "t4g", "v100", "v100s", "p4", "p6", "p40", "p100", "k20", "k20x",
+      "k40", "k80", "m6", "m10", "m40", "m60", "mi50", "mi60", "mi100", "mi210", "mi250",
+      "mi250x", "mi300", "mi300a", "mi300x", "mi325x", "mi350x", "mi355x", "gv100", "gp100"
+    ],
+    "extra_models": [],
+    "model_pattern": "w[5679][0-9]{3}x?",
+    "families": {
+      "rtx": "a[0-9]{4}|[ab][0-9]{3}|[1-9][0-9]{2,3}[a-z]{0,2}",
+      "gtx": "a[0-9]{4}|[ab][0-9]{3}|[1-9][0-9]{2,3}[a-z]{0,2}",
+      "rx": "a[0-9]{4}|[ab][0-9]{3}|[1-9][0-9]{2,3}[a-z]{0,2}",
+      "arc": "a[0-9]{4}|[ab][0-9]{3}|[1-9][0-9]{2,3}[a-z]{0,2}",
+      "vega": "56|64|ii|vii|fe",
+      "titan": "v|x|xp|rtx|z|black",
+      "quadro": "rtx[0-9]{4}|[gkmp][0-9]{3,4}|gv100|gp100"
+    }
+  }
+}

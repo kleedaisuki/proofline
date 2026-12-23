@@ -1,0 +1,40 @@
+{
+  "workload_match": {
+    "min_ratio": 0.8,
+    "max_ratio": 1.25,
+    "min_per_op_ratio": 0.05,
+    "min_memory_only_ratio": 0.25,
+    "zero_work_gflop": 0.001,
+    "reduction_ratio": 0.98
+  },
+  "optimization_shapes": {
+    "triton_config": {"batch": 1, "M": 1024, "N": 1024, "K": 1024},
+    "gemm": {"batch": 1},
+    "attention": {"batch": 1, "num_q_heads": 32, "q_len": 128, "kv_len": 128, "head_dim": 128, "causal": true, "mla_rope_dim": 64},
+    "reduction": {"num_rows": 256, "hidden_dim": 1024, "op_kind": "rmsnorm"},
+    "moe": {"num_experts": 8, "total_tokens": 128, "top_k_experts": 2, "hidden_dim": 1024, "ffn_dim": 2048, "gated_mlp": true, "skew_factor": 1.0}
+  },
+  "optimization_tiles": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 128,
+    "BLOCK_K": 32,
+    "num_warps": 4,
+    "num_stages": 2,
+    "split_k": 1,
+    "base_registers": 24,
+    "registers_per_stage": 8,
+    "register_stage_cap": 4,
+    "wave_floor": 0.05,
+    "selector_pool_size": 10000
+  },
+  "gap_attribution": {
+    "floor_ratio": 0.98,
+    "min_action_share_pct": 5.0,
+    "low_occupancy_pct": 35.0,
+    "signal_limit": 5,
+    "inductor_kernel_structure": 0.20,
+    "register_spill_or_pressure": 0.35,
+    "smem_bank_conflicts": 0.25,
+    "gmem_uncoalesced_or_scalar_loads": 0.25
+  }
+}

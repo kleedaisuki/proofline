@@ -1,0 +1,24 @@
+{
+  "hardware": {
+    "tau_graph": 9.3e-7,
+    "smem_per_sm_kb": 128.0,
+    "regfile_per_sm_kb": 256.0,
+    "sparse_24_multiplier": 2.0,
+    "tau_grid_sync_us": 2.0,
+    "tau_cluster_sync_us": 0.25,
+    "supports_bf16": true,
+    "supports_fp8": true,
+    "supports_fp4": false,
+    "vendor": "nvidia",
+    "vram_gb": 80.0,
+    "host_bw_gbs": 56.0,
+    "hourly_usd": 0.0,
+    "sfu_approx_multiplier": 2.0
+  },
+  "custom_device": {
+    "bandwidth_bps": 1.0e12,
+    "tau_graph": 1.0e-6,
+    "tau_eager": 1.0e-5,
+    "sram_mb": 40.0
+  }
+}

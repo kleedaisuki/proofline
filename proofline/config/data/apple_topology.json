@@ -1,0 +1,26 @@
+{
+  "ultra": {
+    "min_cores": 60,
+    "cores": 80,
+    "sram_bytes": 96000000,
+    "smem_per_sm_kb": 32
+  },
+  "max": {
+    "min_cores": 30,
+    "cores": 40,
+    "sram_bytes": 48000000,
+    "smem_per_sm_kb": 32
+  },
+  "pro": {
+    "min_cores": 14,
+    "cores": 16,
+    "sram_bytes": 24000000,
+    "smem_per_sm_kb": 32
+  },
+  "base": {
+    "min_cores": 0,
+    "cores": 10,
+    "sram_bytes": 8000000,
+    "smem_per_sm_kb": 32
+  }
+}

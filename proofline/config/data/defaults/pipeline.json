@@ -1,0 +1,7 @@
+{
+  "pipeline": {
+    "policy": "default",
+    "rewrites": "default",
+    "canonical_dtype": "fp32"
+  }
+}

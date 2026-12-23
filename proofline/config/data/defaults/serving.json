@@ -1,0 +1,15 @@
+{
+  "serving": {
+    "policy": "inference",
+    "routing": "default",
+    "gguf": "default",
+    "prompt_len": 1024,
+    "gen_len": 256,
+    "batch_size": 1,
+    "quant": "bf16",
+    "moe_mode": "balanced_uniform",
+    "gguf_kv_dtype": "q4_0",
+    "gguf_gen_len": 512,
+    "certificate_gen_len": 64
+  }
+}

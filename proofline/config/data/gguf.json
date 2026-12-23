@@ -1,0 +1,17 @@
+{
+  "default": {
+    "architecture": "llama",
+    "layers": 32,
+    "width": 4096,
+    "ffn_expansion": 4,
+    "heads": 32,
+    "context": 32768,
+    "top_k": 8,
+    "vocabulary": 128256,
+    "fallback_layout": "f16",
+    "draft_architectures": ["dflash"],
+    "dense_markers": ["shexp", "shared_expert", "gate_inp"],
+    "expert_markers": ["_exps.", ".experts.", "routed_experts"],
+    "external_markers": ["ngram", "ple_", "per_layer_emb", "ext_embd"]
+  }
+}

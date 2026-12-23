@@ -1,0 +1,23 @@
+{
+  "sequential": {
+    "work": "4 * batch * hidden * state",
+    "traffic": "batch * (2 * hidden * state + 2 * hidden + 2 * state) * item",
+    "scratch": "min(64 * 1024, hidden * state * item)"
+  },
+  "nonlinear": {
+    "work": "2 * batch * hidden * hidden",
+    "traffic": "(2 * batch * hidden + hidden * hidden) * item",
+    "scratch": "batch * hidden * item"
+  },
+  "blelloch": {
+    "work": "8 * length * batch * hidden * state",
+    "traffic": "batch * length * (2 * hidden + 2 * state + 2 * hidden * min(state, 8)) * item",
+    "overhead_us": "depth * max(min_sync_us, step_us * sync_factor)"
+  },
+  "chunked": {
+    "work": "2 * batch * blocks * chunk * chunk * (state + hidden) + 4 * batch * length * state * hidden + 2 * batch * blocks * state * hidden",
+    "traffic": "batch * (length * (2 * hidden + 2 * state + 1) + 2 * blocks * state * hidden) * item",
+    "scratch": "(chunk * chunk + 2 * chunk * min(state, state_tile_cap)) * item",
+    "overhead_us": "launches * step_us + block_overhead_us * blocks"
+  }
+}

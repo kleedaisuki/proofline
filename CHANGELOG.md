@@ -2,6 +2,53 @@
 
 All notable changes to Proofline are documented here.
 
+## v2.3.0 — Native engine and editable PyTorch source
+
+### Installation and migration
+
+- Install a platform wheel or run `python -m pip install -e .` from the checkout
+  with Python 3.10+ and a C++23 compiler. Reinstall after editing native sources.
+  The [standalone CMake target](docs/architecture.md#c-without-python) also
+  supports C++ consumers independently of Python.
+- Python modules are organized by domain. Existing public imports and saved
+  record identities remain available. Edit presets through [scoped overlays](docs/configuration.md)
+  instead of modifying the packaged lookup tables in place.
+
+### Added
+
+- `proofline skill` reads the [bundled agent guide](proofline/skills/proofline/SKILL.md).
+  Select a workflow by command name or use `--list`, `--json` and `--path`
+  for agent discovery from the local installation.
+- The [C++23 engine](cpp/include/proofline/proofline.hpp) exposes typed use cases
+  for seven [bounded contexts](docs/domain-map.md). The installed
+  `proofline::engine` and original `proofline::kernel` share one static library.
+  The Python extension activates context bindings on demand.
+- `proofline.Engine` and `proofline.capture` support repeated analysis and
+  optimization of a pinned program. `plan_source`, `compile`, `export_source`,
+  the `proofline compile` command and the `proofline_compile` MCP tool expose
+  [editable source, Git patches and independent replay](docs/source-export.md).
+- [Guarded Triton and CUDA implementations](docs/specialization.md) preserve
+  the original branch predicate, select variants from weighted workloads
+  and execute the original expression on misses. Training exports can
+  select checkpoint regions under a saved-activation budget.
+- `proofline config show` and `config validate` resolve TOML and JSON overlays;
+  `--field` traces a value back to its source. Use `proofline solve`,
+  `compile_program()`, or the `proofline_solve` MCP tool for
+  [new cost models](docs/program.md), including correlated cases, independent
+  axes, resource constraints and multiple objectives.
+
+### Changed
+
+- Graph partitioning, transformation selection, backward replay, target
+  scheduling, deployment planning and evidence attribution consume typed
+  native decisions. The CLI, MCP server and library share host adapters.
+- Incomplete PyTorch traces produce diagnostics and a failing `check` exit
+  status. A comparison requiring a partial trace reports insufficient evidence
+  rather than ranking partial work against a completed run.
+- Forward certificates use the requested phase and storage format. Calibrated
+  profiles preserve price and capabilities. Prefill-only studies use input
+  throughput and time to first token instead of pricing nonexistent output.
+
 ## v2.2.0
 
 ### Added

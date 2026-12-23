@@ -1,0 +1,25 @@
+{
+  "default": {
+    "pdl_archs": ["sm90", "sm90a", "sm100", "sm100a", "sm103", "sm120", "sm120a", "sm120f"],
+    "graph_vendors": ["nvidia", "amd"],
+    "graph_prefixes": ["sm", "cdna"],
+    "cpu_preset": "cpu_avx512",
+    "baseline_backend": "cuda_cpp_cute",
+    "triton_python_wrapper_us": 18.0,
+    "cpp_aot_wrapper_us": 4.2,
+    "node_step_factor": 0.25,
+    "cpp_eager_factor": 0.45,
+    "bucket_copy_us": 1.8,
+    "pdl_drain_factor": 0.4,
+    "group_descriptor_us": 1.2,
+    "persistent_sync_us": 0.22,
+    "launch_tax_pct": 20.0,
+    "joint_tax_pct": 15.0,
+    "roi_ratio": 1.25,
+    "upgrade_ratio": 1.12,
+    "anchors": {
+      "v100_measured": {"tau_eager_us": 10.09, "tau_graph_us": 1.69},
+      "1CatRT": "Pure Rust 2024 host + AOT CUDA 12.8 SM70: 13.88 ms decode, 86.3% HBM2. This measures CUDA kernels, not Rust-generated PTX."
+    }
+  }
+}

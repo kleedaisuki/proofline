@@ -1,0 +1,176 @@
+#include "proofline/resources/profile.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <stdexcept>
+
+namespace proofline::resources {
+namespace {
+
+// Stable, order-independent revision tag for replay diagnostics, not a cache key.
+// Encode lengths and binary64 fields explicitly to keep locale/ABI out of the ID.
+class Fingerprint {
+public:
+    void
+    append(std::string_view text) {
+        word(text.size());
+        for (const unsigned char c : text)
+            byte(c);
+    }
+
+    void
+    append(double x) {
+        word(std::bit_cast<std::uint64_t>(x));
+    }
+
+    [[nodiscard]] std::string
+    label() const {
+        return "physical-v1:" + std::to_string(value_);
+    }
+
+private:
+    void
+    byte(std::uint8_t octet) {
+        value_ ^= octet;
+        value_ *= 1099511628211ULL;
+    }
+
+    void
+    word(std::uint64_t bits) {
+        for (int i = 0; i != 8; ++i) {
+            byte(static_cast<std::uint8_t>(bits));
+            bits >>= 8;
+        }
+    }
+
+    std::uint64_t value_{14695981039346656037ULL};
+};
+
+std::string
+physical_revision(const ResourceProfile& profile) {
+    const Device& d = profile.device();
+    Fingerprint tag;
+    tag.append(d.vendor);
+    tag.append(d.architecture);
+    for (const double quantity :
+         {d.bandwidth,
+          d.dispatch_seconds,
+          d.graph_seconds,
+          d.eager_seconds,
+          d.cache_capacity,
+          d.cache_bandwidth,
+          d.vram_bytes,
+          d.available_bytes.value_or(-1.),
+          d.host_bandwidth,
+          d.interconnect_bandwidth,
+          double(d.unified_memory),
+          d.sms,
+          d.cluster_size,
+          d.array_width,
+          d.sm_sram_bytes,
+          d.shared_bytes,
+          d.register_file_bytes,
+          d.tensor_memory_bytes,
+          d.grid_sync_seconds,
+          d.cluster_sync_seconds})
+        tag.append(quantity);
+    const std::map<std::string, double> channels(d.channels.begin(), d.channels.end());
+    for (const auto& [key, value] : channels) {
+        tag.append(key);
+        tag.append(value);
+    }
+    tag.append("formats");
+    for (const auto& [name, rate] : profile.rates()) {
+        tag.append(name);
+        tag.append(rate.dense);
+        tag.append(rate.sparse);
+        tag.append(rate.storage_bytes);
+    }
+    return tag.label();
+}
+} // namespace
+
+ResourceProfile::ResourceProfile(Device device, const FormatPolicy& policy)
+    : device_(std::move(device)) {
+    const hardware::Channels& channels = device_.channels;
+    if (!channels.contains("F"))
+        throw std::invalid_argument("missing base throughput channel F");
+    const double base = channels.at("F");
+    const auto factor = channels.find("sparse_24_multiplier");
+    const double sparse_factor = factor == channels.end() ? 1. : std::max(1., factor->second);
+    fallback_ = {base, base * sparse_factor, 2.};
+    hardware::Channels dense = policy.plan.evaluate(channels, base);
+    for (const auto& [key, value] : device_.overrides) {
+        const auto alias = policy.aliases.find(key);
+        dense.insert_or_assign(alias == policy.aliases.end() ? key : alias->second, value);
+    }
+    for (const auto& [name, format] : policy.formats) {
+        const double value = dense.contains(name) ? dense.at(name) : base;
+        rates_.emplace(
+            name,
+            Rate{value, format.sparse ? value * sparse_factor : value, format.storage_bytes}
+        );
+    }
+    // A standalone measured profile may advertise an additional channel even
+    // when the application has no storage convention for that format yet.
+    for (const auto& [key, value] : dense) {
+        rates_.try_emplace(key, Rate{value, value * sparse_factor, fallback_.storage_bytes});
+    }
+    for (const auto& [alias, key] : policy.aliases) {
+        if (!rates_.contains(key))
+            throw std::invalid_argument("unknown format " + key + " for alias " + alias);
+        rates_.insert_or_assign(alias, rates_.at(key));
+    }
+    revision_ = physical_revision(*this);
+}
+
+double
+available_bytes(
+    double capacity_bytes,
+    std::optional<double> wired_limit_bytes,
+    double reserve_gib,
+    double frac_cap
+) noexcept {
+    const double cap = capacity_bytes * frac_cap;
+    const double available = wired_limit_bytes.value_or(0.);
+    const double limit = available > 0 ? std::min(cap, available) : cap;
+    return std::max(0., limit - std::max(0., reserve_gib) * 1073741824.);
+}
+
+double
+ResourceProfile::usable_vram_bytes(double reserve_gib, double frac_cap) const noexcept {
+    return available_bytes(device_.vram_bytes, device_.available_bytes, reserve_gib, frac_cap);
+}
+
+double
+ResourceProfile::spill_bandwidth(double unified_spill_bps) const noexcept {
+    const double host = std::max(device_.host_bandwidth, 1.);
+    return device_.unified_memory ? std::min(host, unified_spill_bps) : host;
+}
+
+double
+ResourceProfile::peak_flops(std::string_view format, bool sparse) const {
+    const auto match = rates_.find(format);
+    const Rate& rate = match == rates_.end() ? fallback_ : match->second;
+    return sparse ? rate.sparse : rate.dense;
+}
+
+double
+ResourceProfile::storage_bytes(std::string_view format) const {
+    const auto match = rates_.find(format);
+    return match == rates_.end() ? fallback_.storage_bytes : match->second.storage_bytes;
+}
+
+double
+ResourceProfile::sfu_flops(double fallback_ratio) const {
+    const auto rate = device_.channels.find("F_sfu");
+    return rate == device_.channels.end() ? peak_flops("fp32") * fallback_ratio : rate->second;
+}
+
+bool
+ResourceProfile::supports(std::string_view feature) const {
+    const auto it = device_.channels.find(std::string(feature));
+    return it != device_.channels.end() && it->second != 0.;
+}
+} // namespace proofline::resources

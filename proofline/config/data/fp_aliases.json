@@ -1,0 +1,47 @@
+{
+  "f64": {
+    "format": "fp64"
+  },
+  "float64": {
+    "format": "fp64"
+  },
+  "f32": {
+    "format": "fp32"
+  },
+  "float32": {
+    "format": "fp32"
+  },
+  "f16": {
+    "format": "fp16"
+  },
+  "float16": {
+    "format": "fp16"
+  },
+  "half": {
+    "format": "fp16"
+  },
+  "bfloat16": {
+    "format": "bf16"
+  },
+  "fp8": {
+    "format": "fp8_e4m3"
+  },
+  "float8_e4m3fn": {
+    "format": "fp8_e4m3"
+  },
+  "float8_e5m2": {
+    "format": "fp8_e5m2"
+  },
+  "e4m3": {
+    "format": "fp8_e4m3"
+  },
+  "e4m3fn": {
+    "format": "fp8_e4m3"
+  },
+  "e5m2": {
+    "format": "fp8_e5m2"
+  },
+  "e2m1": {
+    "format": "fp4"
+  }
+}

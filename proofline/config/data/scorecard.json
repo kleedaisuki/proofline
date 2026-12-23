@@ -1,0 +1,79 @@
+{
+  "rtx5090_bf16": {
+    "workload": "GEMM (4096^3, bf16)",
+    "spec_preset": "rtx5090",
+    "cal_preset": "rtx5090_measured",
+    "dtype": "bf16",
+    "W_GFLOP": 137.439,
+    "Q_MB": 100.663,
+    "stages": 1,
+    "measured_us": 702.3,
+    "source": "RTX 5090 sm120 cuBLAS calibration"
+  },
+  "rtx5090_fp32": {
+    "workload": "GEMM (4096^3, fp32)",
+    "spec_preset": "rtx5090",
+    "cal_preset": "rtx5090_measured",
+    "dtype": "fp32",
+    "W_GFLOP": 137.439,
+    "Q_MB": 201.327,
+    "stages": 1,
+    "measured_us": 1446.7,
+    "source": "RTX 5090 sm120 FP32 calibration"
+  },
+  "rtx5090_copy": {
+    "workload": "GDDR7 STREAM Copy (512 MB)",
+    "spec_preset": "rtx5090",
+    "cal_preset": "rtx5090_measured",
+    "dtype": "bf16",
+    "W_GFLOP": 0.0,
+    "Q_MB": 1024.0,
+    "stages": 1,
+    "measured_us": 679.0,
+    "source": "RTX 5090 sm120 GDDR7 calibration"
+  },
+  "m4_pro_bf16": {
+    "workload": "GEMM (4096^3, bf16)",
+    "spec_preset": "apple_m4_pro",
+    "cal_preset": "apple_m4_pro_measured",
+    "dtype": "bf16",
+    "W_GFLOP": 137.439,
+    "Q_MB": 100.663,
+    "stages": 1,
+    "measured_us": 22956.0,
+    "source": "profiles/apple-m4-pro.json (Issue #2, 16-core MPS)"
+  },
+  "m4_pro_copy": {
+    "workload": "Unified Memory Copy (256 MB)",
+    "spec_preset": "apple_m4_pro",
+    "cal_preset": "apple_m4_pro_measured",
+    "dtype": "bf16",
+    "W_GFLOP": 0.0,
+    "Q_MB": 512.0,
+    "stages": 1,
+    "measured_us": 2398.3,
+    "source": "profiles/apple-m4-pro.json (Issue #2, 213.5 GB/s)"
+  },
+  "m3_bf16": {
+    "workload": "GEMM (4096^3, bf16)",
+    "spec_preset": "apple_m3",
+    "cal_preset": "apple_m3_measured",
+    "dtype": "bf16",
+    "W_GFLOP": 137.439,
+    "Q_MB": 100.663,
+    "stages": 1,
+    "measured_us": 54217.0,
+    "source": "profiles/apple-m3.json (PR #1, 10-core MPS)"
+  },
+  "m3_copy": {
+    "workload": "Unified Memory Copy (256 MB)",
+    "spec_preset": "apple_m3",
+    "cal_preset": "apple_m3_measured",
+    "dtype": "bf16",
+    "W_GFLOP": 0.0,
+    "Q_MB": 512.0,
+    "stages": 1,
+    "measured_us": 5967.4,
+    "source": "profiles/apple-m3.json (PR #1, 85.8 GB/s)"
+  }
+}

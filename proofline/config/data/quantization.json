@@ -1,0 +1,23 @@
+{
+  "default": {
+    "kv_dtype": "bf16",
+    "group_metadata_bytes": 0.0,
+    "sparse_metadata_bytes": 0.125,
+    "native_capability": "",
+    "weight_only": false,
+    "unpack_cost": 0.0
+  },
+  "fp32": {"extends": "default", "kv_dtype": "fp32"},
+  "fp16": {"extends": "default", "kv_dtype": "fp16"},
+  "int8": {"extends": "default", "kv_dtype": "fp8", "group_metadata_bytes": 2.0},
+  "fp8_block": {"extends": "default", "native_capability": "supports_fp8", "unpack_cost": 0.525},
+  "fp8": {"extends": "fp8_block", "kv_dtype": "fp8", "group_metadata_bytes": 2.0},
+  "mxfp8": {"extends": "fp8_block"},
+  "mxfp6": {"extends": "fp8_block"},
+  "nvfp4": {"extends": "default", "native_capability": "supports_fp4", "unpack_cost": 1.05},
+  "mxfp4": {"extends": "nvfp4"},
+  "int4": {"extends": "nvfp4", "kv_dtype": "fp8", "group_metadata_bytes": 2.0},
+  "w4a16": {"extends": "nvfp4", "weight_only": true, "group_metadata_bytes": 2.0},
+  "w4a8": {"extends": "nvfp4"},
+  "w8a16": {"extends": "default", "weight_only": true, "group_metadata_bytes": 2.0}
+}
