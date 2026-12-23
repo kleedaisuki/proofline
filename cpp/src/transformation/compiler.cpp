@@ -1,4 +1,5 @@
 #include "proofline/compiler.hpp"
+#include "product_order.hpp"
 #include "proofline/formula.hpp"
 
 #include <algorithm>
@@ -31,8 +32,10 @@ elements(Dimension rows, Dimension columns) {
     return static_cast<double>(rows) * static_cast<double>(columns);
 }
 
+} // namespace
+
 double
-multiply_work(
+detail::multiply_work(
     const expression::Expression& contraction,
     Dimension m,
     Dimension k,
@@ -47,24 +50,22 @@ multiply_work(
     return work;
 }
 
-// A fixed chain, expression and batch define the cache lifetime. Repeated
+namespace {
+
+// A fixed chain and price function define the cache lifetime. Repeated
 // widths make many independent cuts use the same (M,K,N). Cache only when
 // the cube of distinct widths fits in the DP space bound. Fill on demand:
 // an unreachable shape might lie outside a user formula's domain.
+template <typename Price>
 class ProductCosts {
 public:
-    ProductCosts(
-        std::span<const Dimension> dimensions,
-        const expression::Expression& contraction,
-        Dimension batch
-    )
+    ProductCosts(std::span<const Dimension> dimensions, const Price& price)
         : dimensions_(dimensions),
-          contraction_(contraction),
-          batch_(batch) {
-        const Index n = dimensions.size() - 1;
-        if (n <= 3) {
+          price_(price) {
+        if (dimensions.size() <= 4) {
             return;
         }
+        const Index n = dimensions.size() - 1;
         std::vector<Dimension> unique;
         ids_.reserve(dimensions.size());
         for (const Dimension dim : dimensions) {
@@ -83,15 +84,7 @@ public:
 
     double
     operator()(Index i, Index k, Index j) {
-        const auto compute = [&] {
-            return multiply_work(
-                contraction_,
-                dimensions_[i],
-                dimensions_[k],
-                dimensions_[j],
-                batch_
-            );
-        };
+        const auto compute = [&] { return price_(dimensions_[i], dimensions_[k], dimensions_[j]); };
         if (costs_.empty()) {
             return compute();
         }
@@ -103,8 +96,7 @@ public:
 
 private:
     std::span<const Dimension> dimensions_;
-    const expression::Expression& contraction_;
-    Dimension batch_;
+    const Price& price_;
     std::vector<Index> ids_;
     std::vector<double> costs_;
     Index width_{};
@@ -117,15 +109,9 @@ check_write_cost(double cost) {
     }
 }
 
-} // namespace
-
+template <typename Costs>
 ChainPlan
-matrix_chain(
-    std::span<const Dimension> dimensions,
-    double write_cost,
-    const expression::Expression& contraction,
-    Dimension batch
-) {
+order(std::span<const Dimension> dimensions, double write_cost, Costs& costs, Dimension batch) {
     check_write_cost(write_cost);
     if (dimensions.size() <= 2) {
         return {};
@@ -134,8 +120,6 @@ matrix_chain(
     if (n > std::vector<Interval>().max_size() / n) {
         throw std::length_error("matrix chain exceeds the addressable interval table");
     }
-
-    ProductCosts costs(dimensions, contraction, batch);
 
     // For [i,j], all possible splits write the same output. Penalize the
     // materialized intermediates inside each child, not that common output.
@@ -203,14 +187,35 @@ matrix_chain(
     }
     return plan;
 }
+} // namespace
+
+ChainPlan
+matrix_chain(
+    std::span<const Dimension> dimensions,
+    double write_cost,
+    const expression::Expression& contraction,
+    Dimension batch
+) {
+    const auto price = [&](Dimension m, Dimension k, Dimension n) {
+        return detail::multiply_work(contraction, m, k, n, batch);
+    };
+    ProductCosts costs(dimensions, price);
+    return order(dimensions, write_cost, costs, batch);
+}
+
+std::vector<Edge>
+detail::order_products(std::span<const Dimension> dimensions, const Price& price) {
+    ProductCosts costs(dimensions, price);
+    return order(dimensions, 0., costs, 1).steps;
+}
+
+std::vector<Edge>
+detail::order_intervals(std::span<const Dimension> dimensions, const IntervalPrice& price) {
+    return order(dimensions, 0., price, 1).steps;
+}
 
 std::vector<ProductTree>
-plan_products(
-    std::span<const Product> products,
-    double write_cost,
-    const expression::Expression& contraction
-) {
-    check_write_cost(write_cost);
+detail::product_forest(std::span<const Product> products) {
     std::vector<bool> internal(products.size());
     for (Index i = 0; i < products.size(); ++i) {
         const Product& parent = products[i];
@@ -245,17 +250,7 @@ plan_products(
         tree.root = i;
         tree.dimensions.push_back(products[i].rows);
         const auto push_product = [&](Index id) {
-            const Product& product = products[id];
             tree.members.push_back(id);
-            tree.original_work += multiply_work(
-                contraction,
-                product.rows,
-                product.inner,
-                product.columns,
-                product.batch
-            );
-            tree.original_written_elements +=
-                static_cast<double>(product.batch) * elements(product.rows, product.columns);
             stack.emplace_back(id, 1);
             stack.emplace_back(id, 0);
         };
@@ -272,7 +267,33 @@ plan_products(
                 tree.dimensions.push_back(side == 0 ? node.inner : node.columns);
             }
         }
-        tree.plan = matrix_chain(tree.dimensions, write_cost, contraction, products[i].batch);
+    }
+    return trees;
+}
+
+std::vector<ProductTree>
+plan_products(
+    std::span<const Product> products,
+    double write_cost,
+    const expression::Expression& contraction
+) {
+    check_write_cost(write_cost);
+    auto trees = detail::product_forest(products);
+    for (auto& tree : trees) {
+        for (const Index id : tree.members) {
+            const Product& product = products[id];
+            tree.original_work += detail::multiply_work(
+                contraction,
+                product.rows,
+                product.inner,
+                product.columns,
+                product.batch
+            );
+            tree.original_written_elements +=
+                static_cast<double>(product.batch) * elements(product.rows, product.columns);
+        }
+        tree.plan =
+            matrix_chain(tree.dimensions, write_cost, contraction, products[tree.root].batch);
     }
     return trees;
 }

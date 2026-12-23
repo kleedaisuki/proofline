@@ -3,6 +3,11 @@
 #include "proofline/semantics/region.hpp"
 #include "proofline/transformation/edit_policy.hpp"
 
+namespace proofline::transformation::machine {
+struct Target;
+struct Decision;
+} // namespace proofline::transformation::machine
+
 namespace proofline::transformation::rewrites {
 
 enum class OperationKind {
@@ -64,6 +69,31 @@ struct RewritePlan {
     const semantics::Region& region,
     std::span<const Traits> traits,
     const RewritePolicy& policy
+);
+
+// A materializable family on one set of leaves. Steps use compiler slots
+// and are indexed like the corresponding decision's variants. The region
+// owner can change a choice without cloning the SSA function.
+struct ProductOrders {
+    std::vector<semantics::Id> members;
+    std::size_t decision{};
+    std::vector<compiler::ChainPlan> plans;
+};
+
+// Price the complete product forest before committing to any edit, including
+// chains for which the source order already minimizes the arithmetic count.
+struct ProductStudy {
+    const machine::Target* target;
+    std::string_view function;
+    std::vector<machine::Decision>& decisions;
+    std::vector<ProductOrders>* orders{};
+};
+
+[[nodiscard]] RewritePlan plan_rewrites(
+    const semantics::Region& region,
+    std::span<const Traits> traits,
+    const RewritePolicy& policy,
+    const ProductStudy& study
 );
 
 } // namespace proofline::transformation::rewrites

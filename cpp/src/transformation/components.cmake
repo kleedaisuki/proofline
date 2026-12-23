@@ -28,3 +28,8 @@ proofline_service(transformation scans)
 proofline_service(transformation selection)
 proofline_service(transformation specialization)
 proofline_service(transformation step_bounds)
+proofline_service(transformation tensor_launch NO_BINDING)
+proofline_service(transformation tensor_ir NO_BINDING SOURCES src/transformation/tensor_inline.cpp)
+proofline_service(transformation machine_plan NO_BINDING
+  SOURCES src/transformation/machine_gemm.cpp src/transformation/machine_dispatch.cpp
+          src/transformation/machine_chain.cpp src/transformation/machine_memory.cpp)
