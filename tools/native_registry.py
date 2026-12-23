@@ -55,4 +55,8 @@ def registry(names: list[str]) -> str:
 
 if __name__ == "__main__":
     output: Path = Path(sys.argv[1])
-    output.write_text(registry(sys.argv[2:]), encoding="utf-8")
+    # A stub signature can change without altering any binding dependency.
+    # Retain the include's timestamp so Ninja can skip module.cpp and the link.
+    content: bytes = registry(sys.argv[2:]).encode("utf-8")
+    if not output.exists() or output.read_bytes() != content:
+        output.write_bytes(content)
