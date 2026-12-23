@@ -172,13 +172,13 @@ def _emit_rowwise_reduction_kernel(
             if save_res:
                 body.append("        tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
         if red_kind == "rmsnorm":
-            body.append("        ms = tl.sum(x * x, axis=0) / float(N)")
+            body.append("        ms = tl.sum(x * x, axis=0) / N")
             body.append(f"        rstd = {_rsqrt_expr('ms + eps')}")
             body.append("        y = x * rstd")
         else:
-            body.append("        mean = tl.sum(x, axis=0) / float(N)")
+            body.append("        mean = tl.sum(x, axis=0) / N")
             body.append("        diff = tl.where(mask, x - mean, 0.0)")
-            body.append("        var = tl.sum(diff * diff, axis=0) / float(N)")
+            body.append("        var = tl.sum(diff * diff, axis=0) / N")
             body.append(f"        rstd = {_rsqrt_expr('var + eps')}")
             body.append("        y = (x - mean) * rstd")
         if has_w:
@@ -203,7 +203,7 @@ def _emit_rowwise_reduction_kernel(
                 if save_res:
                     body.append("            tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
             body.append("            ss += tl.sum(x * x, axis=0)")
-            body.append(f"        rstd = {_rsqrt_expr('ss / float(N) + eps')}")
+            body.append(f"        rstd = {_rsqrt_expr('ss / N + eps')}")
         else:
             body.append("        s1 = 0.0")
             body.append("        s2 = 0.0")
@@ -217,8 +217,8 @@ def _emit_rowwise_reduction_kernel(
                     body.append("            tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
             body.append("            s1 += tl.sum(x, axis=0)")
             body.append("            s2 += tl.sum(x * x, axis=0)")
-            body.append("        mean = s1 / float(N)")
-            body.append("        var = tl.maximum(0.0, s2 / float(N) - mean * mean)")
+            body.append("        mean = s1 / N")
+            body.append("        var = tl.maximum(0.0, s2 / N - mean * mean)")
             body.append(f"        rstd = {_rsqrt_expr('var + eps')}")
 
         body.append("        for col0 in range(0, N, BLOCK_N):")

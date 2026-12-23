@@ -1,5 +1,6 @@
 #include <pybind11/pybind11.h>
 
+#include <array>
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
@@ -12,14 +13,32 @@ namespace proofline::bindings {
 #undef PROOFLINE_BIND
 
 namespace {
+constexpr std::size_t kMaxDependencies = 16;
+
 struct Bridge {
     const char* name;
     void (*bind)(py::module_&);
-    std::initializer_list<std::size_t> dependencies;
+    std::array<std::size_t, kMaxDependencies> dependencies;
+    std::size_t dependency_count;
 };
 
+consteval Bridge
+make_bridge(
+    const char* name,
+    void (*bind)(py::module_&),
+    std::initializer_list<std::size_t> dependencies
+) {
+    if (dependencies.size() > kMaxDependencies)
+        throw "native bridge exceeds kMaxDependencies";
+    Bridge entry{name, bind, {}, dependencies.size()};
+    std::size_t i = 0;
+    for (const std::size_t dep : dependencies)
+        entry.dependencies[i++] = dep;
+    return entry;
+}
+
 constexpr Bridge registry[] = {
-#define PROOFLINE_BIND(name, ...) {#name, bind_##name, {__VA_ARGS__}},
+#define PROOFLINE_BIND(name, ...) make_bridge(#name, bind_##name, {__VA_ARGS__}),
 #include "registry.inc"
 #undef PROOFLINE_BIND
 };
@@ -30,8 +49,8 @@ activate(const py::object& parent, std::size_t index) {
     auto child = parent.attr(bridge.name).cast<py::module_>();
     const py::dict members = child.attr("__dict__");
     if (members.contains("__getattr__")) {
-        for (const std::size_t dependency : bridge.dependencies)
-            activate(parent, dependency);
+        for (std::size_t i = 0; i < bridge.dependency_count; ++i)
+            activate(parent, bridge.dependencies[i]);
 
         // pybind11 checks existing members during registration. Drop the
         // hooks first so these lookups have ordinary module semantics.

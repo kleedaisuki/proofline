@@ -138,3 +138,19 @@ def test_fx_codegen_provenance_tracks_cpu_parity_result(
         Tiny(), torch.randn(4, 8), "h100", dtype="fp32", verify_cpu=True
     )
     assert passed["provenance"] == "FX_TRITON_CODEGEN+CPU_FP32_VERIFIED"
+
+
+def test_fx_reduction_avoids_float_cast_on_triton_tensor_dim() -> None:
+    class NormBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(64))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + 1e-6) * self.weight
+
+    report: dict[str, Any] = lower_fx_module_to_triton(
+        NormBlock(), torch.randn(4, 64), "h100", dtype="fp32", verify_cpu=True
+    )
+    assert "float(N)" not in report["combined_code"]
+    assert report["cpu_semantic_parity"]["verified"] is True

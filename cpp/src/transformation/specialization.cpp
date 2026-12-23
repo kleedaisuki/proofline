@@ -61,9 +61,9 @@ select(
             return op != "constant";
         })
     );
-    const std::size_t steps = std::max<std::size_t>(
-        1, epilogue_ops + (kernel.family == "pointwise" ? 0 : 1)
-    );
+    const std::size_t base_steps =
+        (kernel.family == "rmsnorm" || kernel.family == "softmax") ? 5 : 0;
+    const std::size_t steps = std::max<std::size_t>(1, epilogue_ops + base_steps);
     double elem_bytes = target ? target->storage_bytes(kernel.dtype) : 0.;
     if (!(std::isfinite(elem_bytes) && elem_bytes > 0.))
         elem_bytes = kernel.dtype == "fp32" ? 4. : 2.;
@@ -160,6 +160,10 @@ select(
             return plan;
         }
         plan.expected_us = expected;
+    }
+    if (samples.empty() && is_gemm && epilogue_ops == 0) {
+        plan.reason = "bare GEMM without timings defers to incumbent cuBLAS";
+        return plan;
     }
     if (policy.dynamic && policy.max_variants)
         plan.variants.push_back({{}, std::move(generic)});
