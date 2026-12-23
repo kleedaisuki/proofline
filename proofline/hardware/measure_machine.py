@@ -14,7 +14,9 @@ import subprocess
 import sys
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import partial
 from typing import Any, NamedTuple, cast
 
 from proofline.hardware.profiles import (
@@ -454,27 +456,117 @@ def _measure_sfu_peak(dev_or_str: torch.device | str, it_bw: int) -> tuple[float
     return val, method
 
 
+@contextmanager
+def _matmul_precision(device: torch.device, *, tf32: bool) -> Iterator[None]:
+    """Scope CUDA matmul precision without mixing PyTorch's old and new controls."""
+    if device.type != "cuda":
+        yield
+        return
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "fp32_precision"):
+        previous = matmul.fp32_precision
+        try:
+            matmul.fp32_precision = "tf32" if tf32 else "ieee"
+            yield
+        finally:
+            matmul.fp32_precision = previous
+    else:
+        # The legacy allow_tf32 boolean cannot distinguish "high" from "medium".
+        previous = torch.get_float32_matmul_precision()
+        try:
+            torch.set_float32_matmul_precision("high" if tf32 else "highest")
+            yield
+        finally:
+            torch.set_float32_matmul_precision(previous)
+
+
+def _bench_gemm(
+    fn: Callable[[], torch.Tensor], device: torch.device, n: int, min_window_s: float
+) -> tuple[float, float]:
+    policy = CALIBRATION[device.type]
+    fn()
+    _sync(device)
+    best, _, spread = _bench_stats(
+        fn,
+        dev_obj=device,
+        it=policy.gemm_iterations,
+        rep=policy.repetitions,
+        min_window_s=min_window_s,
+        max_it=policy.max_gemm_iterations,
+        use_cuda_events=True,
+    )
+    return 2.0 * n**3 / best, spread
+
+
 def _measure_gemm_dtype(
-    dev_obj: torch.device, n_dim: int, dt: torch.dtype, it_gemm: int, min_window_s: float
+    dev_obj: torch.device, n_dim: int, dt: torch.dtype, min_window_s: float
 ) -> tuple[float | None, float]:
     try:
-        policy: Calibration = CALIBRATION[dev_obj.type]
         a: torch.Tensor = torch.randn(n_dim, n_dim, device=dev_obj, dtype=dt)
         b: torch.Tensor = torch.randn(n_dim, n_dim, device=dev_obj, dtype=dt)
-        torch.mm(a, b)
-        _sync(dev_obj)
-        t_best, _, sp_pct = _bench_stats(
-            lambda: a @ b,
-            dev_obj=dev_obj,
-            it=it_gemm,
-            rep=policy.repetitions,
-            min_window_s=min_window_s,
-            max_it=policy.max_gemm_iterations,
-            use_cuda_events=True,
-        )
-        return (2.0 * (n_dim**3)) / t_best, sp_pct
+        return _bench_gemm(lambda: a @ b, dev_obj, n_dim, min_window_s)
     except Exception:
         return None, 0.0
+
+
+def _prepare_cuda_gemm(device: torch.device, n: int, fmt: str) -> Callable[[], torch.Tensor] | None:
+    if fmt == "int8":
+        int_mm = getattr(torch, "_int_mm", None)
+        if int_mm is None or n <= 16 or n % 8:
+            return None
+        a, b = torch.randint(-128, 128, (2, n, n), dtype=torch.int8, device=device).unbind()
+        out = torch.empty((n, n), dtype=torch.int32, device=device)
+        return partial(int_mm, a, b.T, out=out)
+    if fmt in ("tf32", "fp64"):
+        dtype = torch.float32 if fmt == "tf32" else torch.float64
+        a, b = torch.randn(2, n, n, dtype=dtype, device=device).unbind()
+        return partial(torch.mm, a, b, out=torch.empty_like(a))
+
+    from proofline.hardware._scaled_gemm import prepare_scaled_mm
+
+    return prepare_scaled_mm(device, n, fmt)
+
+
+def _measure_extended_gemms(
+    device: torch.device, n: int, capability: tuple[int, int], min_window_s: float
+) -> tuple[dict[str, float], dict[str, float]]:
+    rates: dict[str, float] = {}
+    spreads: dict[str, float] = {}
+
+    def sample(fmt: str, size: int) -> None:
+        try:
+            fn = _prepare_cuda_gemm(device, size, fmt)
+            if fn is None:
+                return
+            rate, spread = _bench_gemm(fn, device, size, min_window_s)
+        except (NotImplementedError, torch.cuda.OutOfMemoryError):
+            return
+        except (RuntimeError, ValueError) as exc:
+            # Kernel coverage varies independently by CUDA and PyTorch build.
+            if not re.search(
+                r"unsupported|not[_ ]supported|only supported|not implemented|"
+                r"CUBLAS_STATUS_ARCH_MISMATCH|no kernel image|invalid scaling configuration",
+                str(exc),
+                re.IGNORECASE,
+            ):
+                raise
+            return
+        if 0 < rate < math.inf and 0 <= spread < math.inf:
+            rates[fmt] = rate
+            spreads[fmt] = round(spread, 2)
+
+    with torch.cuda.device(device):
+        if capability >= (8, 0) and n % 8 == 0 and os.getenv("NVIDIA_TF32_OVERRIDE") != "0":
+            with _matmul_precision(device, tf32=True):
+                sample("tf32", n)
+        # Native FP64 can be much slower than FP32 on consumer GPUs.
+        sample("fp64", min(n, 2048))
+        if capability >= (7, 5):
+            sample("int8", n)
+        if capability >= (10, 0):
+            for fmt in ("mxfp8", "mxfp4", "nvfp4"):
+                sample(fmt, n)
+    return rates, spreads
 
 
 class _Launch(NamedTuple):
@@ -597,8 +689,10 @@ def _measure_transfer(device: torch.device, policy: Calibration) -> float:
     return host.numel() * host.element_size() / elapsed / 1e9
 
 
-def measure(dev: str | None = None, n: int | None = None) -> dict[str, Any]:
-    """Run a hardware calibration microbenchmark on CUDA (including indexed `cuda:k`), MPS, or CPU."""
+def measure(
+    dev: str | None = None, n: int | None = None, *, extended: bool = False
+) -> dict[str, Any]:
+    """Calibrate CUDA (including indexed `cuda:k`), MPS, or CPU; optionally probe extra NVIDIA GEMMs."""
     backend_raw = dev if dev is not None else detect_backend()
     dev_obj = torch.device(backend_raw)
     dev_type = dev_obj.type
@@ -607,8 +701,8 @@ def measure(dev: str | None = None, n: int | None = None) -> dict[str, Any]:
     min_win_s: float = policy.min_window_s if n is None else 0.0
     n_gemm: int = int(n) if n is not None else policy.gemm_size
     n_vec: int = policy.vector_elements
-    it_gemm: int = policy.gemm_iterations
     it_bw: int = policy.bandwidth_iterations
+    extended_capability: tuple[int, int] | None = None
 
     vendor = "cpu"
     arch = "generic"
@@ -642,6 +736,8 @@ def measure(dev: str | None = None, n: int | None = None) -> dict[str, Any]:
         props = torch.cuda.get_device_properties(dev_idx)
         vram_bytes = int(props.total_memory)
         vendor = "amd" if getattr(torch.version, "hip", None) else "nvidia"
+        if extended and vendor == "nvidia":
+            extended_capability = (props.major, props.minor)
         arch = (
             f"sm{props.major}{props.minor}"
             if vendor == "nvidia"
@@ -660,20 +756,16 @@ def measure(dev: str | None = None, n: int | None = None) -> dict[str, Any]:
 
     bf16_ok = (dev_type != "cuda") or bool(torch.cuda.is_bf16_supported())
     f_bf16, bf16_spread = (
-        _measure_gemm_dtype(dev_obj, n_gemm, torch.bfloat16, it_gemm, min_win_s)
-        if bf16_ok
-        else (None, 0.0)
+        _measure_gemm_dtype(dev_obj, n_gemm, torch.bfloat16, min_win_s) if bf16_ok else (None, 0.0)
     )
-    f_fp16, fp16_spread = _measure_gemm_dtype(dev_obj, n_gemm, torch.float16, it_gemm, min_win_s)
+    f_fp16, fp16_spread = _measure_gemm_dtype(dev_obj, n_gemm, torch.float16, min_win_s)
 
     f_fp16_accum = None
     if dev_type == "cuda" and hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
         prev_acc = bool(torch.backends.cuda.matmul.allow_fp16_accumulation)
         try:
             torch.backends.cuda.matmul.allow_fp16_accumulation = True
-            f_fp16_accum, _ = _measure_gemm_dtype(
-                dev_obj, n_gemm, torch.float16, it_gemm, min_win_s
-            )
+            f_fp16_accum, _ = _measure_gemm_dtype(dev_obj, n_gemm, torch.float16, min_win_s)
         finally:
             torch.backends.cuda.matmul.allow_fp16_accumulation = prev_acc
 
@@ -690,19 +782,10 @@ def measure(dev: str | None = None, n: int | None = None) -> dict[str, Any]:
 
     # Apple Silicon executes FP32 at 1:1 with BF16, so keep full `n_gemm` on MPS to sustain boost clocks
     n32 = n_gemm if (dev_type == "mps" and n is None) else max(128, n_gemm // 2)
-    prev_tf32 = torch.backends.cuda.matmul.allow_tf32 if dev_type == "cuda" else None
-    if dev_type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = False
-    try:
-        f_fp32_opt, fp32_spread = _measure_gemm_dtype(
-            dev_obj, n32, torch.float32, it_gemm, min_win_s
-        )
-        if f_fp32_opt is None:
+    with _matmul_precision(dev_obj, tf32=False):
+        f_fp32, fp32_spread = _measure_gemm_dtype(dev_obj, n32, torch.float32, min_win_s)
+        if f_fp32 is None:
             raise RuntimeError(f"fp32 matmul failed on {dev_obj}")
-        f_fp32 = f_fp32_opt
-    finally:
-        if dev_type == "cuda" and prev_tf32 is not None:
-            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
     f_sfu_val, sfu_method, sfu_spread = _measure_sfu_peak_stats(
         dev_obj, it_bw, min_window_s=min_win_s
@@ -713,10 +796,6 @@ def measure(dev: str | None = None, n: int | None = None) -> dict[str, Any]:
     host_bw_gbs: float = (
         bandwidth.bytes_per_second / 1e9 if is_unified_mem else _measure_transfer(dev_obj, policy)
     )
-    if dev_type == "cuda":
-        # Transfer buffers have left scope; make their allocations reusable by other processes.
-        torch.cuda.empty_cache()
-
     timing_backend = (
         "triton_do_bench_l2_flush"
         if (
@@ -728,7 +807,7 @@ def measure(dev: str | None = None, n: int | None = None) -> dict[str, Any]:
         else ("cuda_events" if dev_type == "cuda" else "host_perf_counter")
     )
 
-    return {
+    profile: dict[str, Any] = {
         "device_name": device_name,
         "device": device_name,
         "name": device_name,
@@ -774,6 +853,14 @@ def measure(dev: str | None = None, n: int | None = None) -> dict[str, Any]:
         },
         "a0": 0.0,
     }
+    if extended_capability is not None:
+        rates, spreads = _measure_extended_gemms(dev_obj, n_gemm, extended_capability, min_win_s)
+        profile["format_rates"] = rates
+        profile["spread_pct"].update(spreads)
+    if dev_type == "cuda":
+        # Probe buffers have left scope; make their allocations reusable by other processes.
+        torch.cuda.empty_cache()
+    return profile
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -782,6 +869,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--device", default=None, help="cuda | mps | cpu (auto-detected if omitted)")
     p.add_argument("--n", type=int, default=None, help="GEMM matrix dimension")
+    p.add_argument(
+        "--extended", action="store_true", help="probe additional NVIDIA CUDA GEMM formats"
+    )
     p.add_argument("--json", action="store_true", help="print clean JSON output only")
     p.add_argument(
         "--out", "-o", default=None, help="optional file path to save the measured profile JSON"
@@ -797,7 +887,7 @@ def main(argv: list[str] | None = None) -> None:
             return [_sanitize_json_val(val) for val in v]
         return v
 
-    r = measure(dev=args.device, n=args.n)
+    r = measure(dev=args.device, n=args.n, extended=args.extended)
     for req_k in ("F", "BW", "t", "tau_eager", "tau_graph"):
         rv = r.get(req_k)
         if rv is None or isinstance(rv, bool) or not math.isfinite(float(rv)):

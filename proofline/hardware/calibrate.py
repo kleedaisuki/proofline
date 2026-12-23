@@ -157,6 +157,11 @@ def main(argv: list[str] | None = None) -> None:
         "--n", type=int, default=None, help="GEMM matrix dimension override for --measure"
     )
     p.add_argument(
+        "--extended",
+        action="store_true",
+        help="probe additional NVIDIA CUDA GEMM formats with --measure",
+    )
+    p.add_argument(
         "--out",
         "-o",
         default=None,
@@ -183,6 +188,8 @@ def main(argv: list[str] | None = None) -> None:
             fwd += ["--device", args.device]
         if args.n is not None:
             fwd += ["--n", str(args.n)]
+        if args.extended:
+            fwd.append("--extended")
         if args.out is not None:
             fwd += ["--out", args.out]
         mm_main(fwd)

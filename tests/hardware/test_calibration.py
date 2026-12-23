@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -9,8 +11,10 @@ from proofline.calibrate import (
     categorize,
     fit_category,
     fit_simple,
+    load_profile,
     predict_category,
     predict_s,
+    save_profile,
 )
 from proofline.devices import GPU
 
@@ -77,6 +81,7 @@ def test_cpu_probe_uses_catalog_buffers_and_sampling(monkeypatch: pytest.MonkeyP
     plan: dict[str, Any] = {
         "gemm_size": 64,
         "vector_elements": 32768,
+        "sfu_elements": 256,
         "launch_iterations": 7,
         "gemm_iterations": 2,
         "bandwidth_iterations": 4,
@@ -87,10 +92,79 @@ def test_cpu_probe_uses_catalog_buffers_and_sampling(monkeypatch: pytest.MonkeyP
     }
     with use_config({"catalogs": {"calibration": {"cpu": plan}}}):
         result: dict[str, Any] = measure_machine.measure("cpu")
-    assert samples[0] == (7, 2)
-    assert (2, 2) in samples
-    assert samples[-1] == (4, 3)
+        assert samples[0] == (7, 2)
+        assert (2, 2) in samples
+        assert samples[-1] == (4, 3)
+        extended = measure_machine.measure("cpu", extended=True)
+    assert "format_rates" not in result
+    assert extended.keys() == result.keys()
+    assert extended["spread_pct"].keys() == result["spread_pct"].keys()
     assert result["bw_working_set_MB"] == round(32768 * 2 * 2 / 1e6, 2)
     assert result["tau_graph"] == result["tau_eager"] / 8
     device: GPU = decode_profile(result)[0]
     assert device.F == result["F"] > 0 and device.BW == result["BW"] > 0
+
+
+_EXTENDED_ALIASES = {
+    "tf32": "tfloat32",
+    "fp64": "double",
+    "int8": "qint8",
+    "mxfp8": "mx_fp8",
+    "mxfp4": "fp4_block32",
+    "nvfp4": "fp4_block16",
+}
+
+
+def test_extended_profile_round_trip_keeps_format_overrides_distinct(tmp_path: Path) -> None:
+    base = {"F": 1e14, "F_fp32": 3e13, "BW": 1e12, "t": 8e-6, "backend": "cuda:0"}
+    rates = {name: i * 1e12 for i, name in enumerate(_EXTENDED_ALIASES, 1)}
+    device = decode_profile({**base, "format_rates": rates})[0]
+    loaded = load_profile(save_profile(device, 0.0, tmp_path / "gpu.json"))[0]
+    for name, alias in _EXTENDED_ALIASES.items():
+        assert loaded.peak_flops(alias) == loaded.peak_flops(name) == rates[name]
+    original = decode_profile(base)[0]
+    for name in ("fp32", "fp8", "fp8_block", "mxfp6", "fp4"):
+        assert loaded.peak_flops(name) == original.peak_flops(name)
+
+
+def test_extended_cuda_reports_only_measured_formats_and_restores_precision() -> None:
+    import torch
+
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("requires NVIDIA CUDA")
+    from proofline.hardware.measure_machine import measure
+
+    plan = {
+        "vector_elements": 32768,
+        "transfer_elements": 32768,
+        "launch_iterations": 4,
+        "graph_iterations": 4,
+        "triton_warmup_ms": 1,
+        "triton_min_repeat_ms": 2,
+    }
+    backend = f"cuda:{torch.cuda.current_device()}"
+    precision = torch.get_float32_matmul_precision()
+    try:
+        with use_config({"catalogs": {"calibration": {"cuda": plan}}}):
+            default = measure(backend, 256)
+            torch.set_float32_matmul_precision("medium")
+            before = torch.get_float32_matmul_precision()
+            result = measure(backend, 256, extended=True)
+            assert torch.get_float32_matmul_precision() == before
+    finally:
+        torch.set_float32_matmul_precision(precision)
+
+    assert "format_rates" not in default
+    rates = result["format_rates"]
+    assert {"fp64"} <= rates.keys() <= _EXTENDED_ALIASES.keys()
+    major, _ = torch.cuda.get_device_capability()
+    assert ("tf32" in rates) == (major >= 8 and os.getenv("NVIDIA_TF32_OVERRIDE") != "0")
+    if major >= 8 and hasattr(torch, "_int_mm"):
+        assert "int8" in rates
+    if major < 10:
+        assert rates.keys() <= {"fp64", "tf32", "int8"}
+    assert result["spread_pct"].keys() == default["spread_pct"].keys() | rates.keys()
+    device = decode_profile(result)[0]
+    for name, rate in rates.items():
+        assert device.peak_flops(name) == rate > 0
+        assert 0 <= result["spread_pct"][name] < float("inf")
