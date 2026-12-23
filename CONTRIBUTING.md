@@ -5,7 +5,7 @@ Thanks for helping improve Proofline!
 ## Local Development Setup
 
 ```bash
-git clone https://github.com/kleedaisuki/proofline.git
+git clone https://github.com/kongtou20070406/proofline.git
 cd proofline
 python -m pip install -e ".[dev]"
 ```

@@ -45,9 +45,9 @@ dev = [
 proofline = "proofline.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/kleedaisuki/proofline"
-Repository = "https://github.com/kleedaisuki/proofline.git"
-Upstream = "https://github.com/kongtou20070406/proofline"
+Homepage = "https://github.com/kongtou20070406/proofline"
+Repository = "https://github.com/kongtou20070406/proofline.git"
+Issues = "https://github.com/kongtou20070406/proofline/issues"
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"

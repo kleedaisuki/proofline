@@ -8,7 +8,7 @@ C++23 引擎负责性能建模、变换选择和特化算子生成，Python 负�
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![CI](https://github.com/kleedaisuki/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kleedaisuki/proofline/actions/workflows/ci.yml)
+[![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)
 
 **给编程智能体（agent）使用：** 让它先运行 `proofline skill`，再按任务读取一页，
 例如 `proofline skill compile` 生成源码，或 `proofline skill fit` 规划部署。
@@ -16,19 +16,18 @@ C++23 引擎负责性能建模、变换选择和特化算子生成，Python 负�
 
 ## 原生引擎与可编辑工作负载
 
-在新环境中安装本仓库的 [v2.3.0 发布版](https://github.com/kleedaisuki/proofline/releases/tag/v2.3.0)。
-下面的命令指定 GitHub 下载地址和版本号，便于区分 PyPI 上的另一个同名项目。
+在仓库根目录，用新的 Python 3.10+ 环境和支持 C++23 的编译器安装。
+pip 会准备 CMake 构建后端和 pybind11。原生引擎在 CPU 上运行。
 
 ```bash
-python -m pip install --find-links https://github.com/kleedaisuki/proofline/releases/expanded_assets/v2.3.0 "proofline==2.3.0"
+python -m pip install -e .
 proofline skill
 proofline check llama3-8b --gpu h100 --json
 ```
 
-在仓库根目录，用 Python 3.10+ 和支持 C++23 的编译器安装。pip 会准备 CMake 构建后端和 pybind11。以下命令都能在 CPU 上运行：
+用仓库中的示例替换模型、硬件或调度方案：
 
 ```bash
-python -m pip install -e .
 proofline config validate examples/lab.toml
 proofline --config examples/lab.toml check
 proofline --config examples/lab.toml fit

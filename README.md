@@ -10,7 +10,7 @@ Use vLLM, SGLang, llama.cpp or 1CatRT to run inference.
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![CI](https://github.com/kleedaisuki/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kleedaisuki/proofline/actions/workflows/ci.yml)
+[![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)
 
 **Working with a coding agent?** Ask it to run `proofline skill`, then read
 one workflow such as `proofline skill compile` or `proofline skill fit`.
@@ -19,21 +19,19 @@ The [skill](proofline/skills/proofline/SKILL.md) ships with the CLI.
 
 ## Native engine and editable workloads
 
-Install this fork's [v2.3.0 release](https://github.com/kleedaisuki/proofline/releases/tag/v2.3.0)
-in a fresh environment. The exact version and GitHub source distinguish
-this project from the unrelated package of the same name on PyPI.
+From the repository root, install in a fresh Python 3.10+ environment with a
+C++23 compiler. Pip supplies the CMake build backend and pybind11. The native
+engine runs on a CPU.
 
 ```bash
-python -m pip install --find-links https://github.com/kleedaisuki/proofline/releases/expanded_assets/v2.3.0 "proofline==2.3.0"
+python -m pip install -e .
 proofline skill
 proofline check llama3-8b --gpu h100 --json
 ```
 
-From a checkout, install once with Python 3.10+ and a C++23 compiler. Pip supplies the
-CMake build backend and pybind11. The native kernel runs on a CPU.
+Use the bundled examples to change the model, hardware or schedule:
 
 ```bash
-python -m pip install -e .
 proofline config validate examples/lab.toml
 proofline --config examples/lab.toml check
 proofline --config examples/lab.toml fit

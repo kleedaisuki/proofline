@@ -8,10 +8,11 @@ wheel built from the sdist in an isolated environment.
 
 ## Reproduce the packaging check
 
-This fork distributes its binaries on [GitHub Releases](https://github.com/kleedaisuki/proofline/releases).
+Use the [checkout installation](../README.md#native-engine-and-editable-workloads)
+to try the current code, or select a matching wheel from
+[GitHub Releases](https://github.com/kongtou20070406/proofline/releases).
 The [PyPI distribution named proofline](https://pypi.org/project/proofline/)
-belongs to a different project. Use the versioned GitHub install command
-in the [quickstart](../README.md#native-engine-and-editable-workloads).
+belongs to a different project.
 
 Run from the checkout using Python 3.13 and a C++23 compiler. Use a fresh output
 directory so that each glob selects just the artifact built in this invocation.
@@ -58,16 +59,14 @@ for Intel Macs. When adding an interpreter, check the declared dependencies as
 well as the [wheel build identifiers](https://cibuildwheel.pypa.io/en/stable/options/#build-skip).
 Update the matrix and its matching installation smoke test together.
 
-**Windows source builds of the v2.3.0 tag.** Use the Windows wheel or
-clang-cl 22 from the Visual Studio 2026 LLVM tools with Ninja. On 2026-12-22
-the [Windows comparison](https://github.com/kleedaisuki/proofline/actions/runs/51106231883/job/157814269094)
-found that MSVC 19.52 kept the lengths of the nested constant initializer
-lists but zeroed their fields, breaking all 38 built-in devices. With
-[named arrays](../cpp/src/infrastructure/catalog.cmake) and read-only spans,
-MSVC produced the same 38 physical revisions as clang-cl 22.1.3 on the
-original tag. This fix is in the subsequent checkout; the tagged source
-archive stays byte-for-byte identical. The installed-wheel check compares
-the native records with the packaged JSON on every platform.
+**Windows catalog portability.** On 2026-12-22, MSVC 19.52 preserved the
+lengths of nested constant initializer lists but zeroed their fields.
+The [catalog generator](../cpp/src/infrastructure/catalog.cmake) now emits
+named arrays referenced by read-only spans. With this representation all
+38 device revisions matched the clang-cl 22.1.3 and GCC 14 builds.
+The installed-wheel check compares each native record with the packaged JSON.
+
+### Publishing a release
 
 1. Choose a tag matching `v<project.version>`. A manual run on that tag with
    `publish_to_pypi` unset produces the `python-package-distributions` artifact
