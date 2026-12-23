@@ -24,7 +24,7 @@ struct Statistics {
 class EGraph {
 public:
     EGraph(const TensorExpression& expression, std::size_t max_nodes);
-    std::size_t saturate(const RewritePolicy& policy);
+    std::size_t saturate(const RewritePolicy& policy, bool precompute_constants);
     [[nodiscard]] Statistics stats() const;
 
     [[nodiscard]] const EquivalenceClass&
@@ -49,11 +49,13 @@ private:
     std::size_t limit_;
     Id root_{};
     std::vector<std::pair<Id, Term>> pending_;
+    std::vector<std::pair<Id, Id>> identities_;
 
     [[nodiscard]] Id canonical(Id id) const;
     Id intern(Term term, const Shape& shape, bool constant);
     bool merge(Id a, Id b);
     void rebuild();
+    void lift_scales(bool transpose, bool precompute);
     void match(Id group, const Term& term, const RewritePolicy& policy);
 };
 } // namespace proofline::transformation::equality::detail

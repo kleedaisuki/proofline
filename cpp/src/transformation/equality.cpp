@@ -335,7 +335,7 @@ discover(
     // reference, including its worst failing verdict, as diagnostic evidence.
     result.candidate = result.baseline;
     result.selected = expression;
-    result.applications = graph.saturate(policy.rewrites);
+    result.applications = graph.saturate(policy.rewrites, precompute_constants);
     const detail::Statistics counts = graph.stats();
     result.classes = counts.classes;
     result.nodes = counts.nodes;
