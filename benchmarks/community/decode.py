@@ -30,6 +30,7 @@ import proofline._native
 from proofline.source import SourceSession, compile_files
 
 from . import deploy, fixtures, programs, run
+from .compare_metrics import ratio
 
 Record = dict[str, Any]
 ROOT: Path = run.OUT / "decode"
@@ -263,6 +264,10 @@ def _observe(model: nn.Module, x: Tensor, steps: int) -> tuple[Tensor, Tensor, R
     )
 
 
+def _generated_digest(tokens: Tensor, prompt: int) -> str:
+    return hashlib.sha256(tokens[:, prompt:].numpy().tobytes()).hexdigest()
+
+
 def _agreement(expected: Tensor, actual: Tensor, prompt: int) -> Record:
     if not torch.equal(expected[:, :prompt], actual[:, :prompt]):
         raise RuntimeError("Generation altered the supplied prefix")
@@ -273,9 +278,7 @@ def _agreement(expected: Tensor, actual: Tensor, prompt: int) -> Record:
         "total": same.numel(),
         "sequences_equal": int(same.all(dim=1).sum()),
         "first_difference": first[0].tolist() if len(first) else None,
-        "generated_sha256": hashlib.sha256(
-            actual[:, prompt:].numpy().tobytes()
-        ).hexdigest(),
+        "generated_sha256": _generated_digest(actual, prompt),
     }
 
 
@@ -450,6 +453,7 @@ def _clock(
     arms: Record,
     rounds: int,
     seed: int,
+    comparisons: tuple[str, ...] = ("original", "prefix"),
 ) -> Record:
     rng: np.random.Generator = np.random.default_rng(seed)
     labels: list[str] = list(models)
@@ -481,20 +485,16 @@ def _clock(
     blocks: int = len(order) // width
     draws: np.ndarray = rng.integers(blocks, size=(5000, blocks))
     for arm in arms.values():
-        times: np.ndarray = np.asarray(arm["wall_us"])
         arm["us"] = median(arm["wall_us"])
         arm["tokens_per_second"] = case.batch * case.steps * 1e6 / arm["us"]
-        for base in ("original", "prefix"):
-            ratios: np.ndarray = (
-                np.asarray(arms.get(base, arms["original"])["wall_us"]) / times
-            )
-            boot: np.ndarray = np.median(
-                ratios.reshape(blocks, width)[draws].reshape(len(draws), -1), axis=1
-            )
+        for base in comparisons:
+            # A zero-edit prefix can share the original's timing slot.
+            reference: Record = arms[base] if base in arms else arms["original"]
+            paired: Record = ratio(reference["wall_us"], arm["wall_us"], draws)
             arm[base] = {
-                "ratio": float(np.median(ratios)),
-                "bootstrap_95": np.quantile(boot, [0.025, 0.975]).tolist(),
-                "wins": int((ratios > 1).sum()),
+                "ratio": paired["median"],
+                "bootstrap_95": paired["ci95"],
+                "wins": paired["wins"],
             }
     return {"seed": seed, "order": order}
 
