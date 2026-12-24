@@ -58,6 +58,43 @@ inputs(const InputTypes& types) {
 }
 
 py::dict
+refinements(const Refinements& projection) {
+    const auto describe = [](const RefinedType& value) {
+        return record(
+            "type"_a = value_type(value.type),
+            "tensor"_a = value.tensor,
+            "none"_a = value.none,
+            "rank"_a = value.rank,
+            "axes"_a = value.axes,
+            "cuda"_a = value.cuda,
+            "contiguous"_a = value.contiguous,
+            "dense_input_strides"_a = value.dense_input_strides,
+            "storage"_a = value.storage
+        );
+    };
+    py::list values, uses;
+    for (const auto& [id, value] : projection.values) {
+        py::dict row = describe(value);
+        row["id"] = id;
+        values.append(std::move(row));
+    }
+    for (const auto& [site, value] : projection.uses) {
+        py::dict row = describe(value);
+        row["user"] = site.first;
+        row["operand"] = site.second;
+        uses.append(std::move(row));
+    }
+    return record(
+        "values"_a = std::move(values),
+        "uses"_a = std::move(uses),
+        "unreachable_blocks"_a = std::vector<Id>(
+            projection.unreachable_blocks.begin(),
+            projection.unreachable_blocks.end()
+        )
+    );
+}
+
+py::dict
 linkage(const Linkage& linked, const Locations& loc) {
     py::list calls, functions;
     for (const CallEdge& edge : linked.calls)
@@ -97,6 +134,8 @@ linkage(const Linkage& linked, const Locations& loc) {
             "bindings"_a = fn.bindings,
             "members"_a = inputs(fn.members),
             "slots"_a = slots,
+            "refinements"_a = refinements(fn.refinements),
+            "invariants"_a = refinements(fn.invariants),
             "facts"_a = facts
         ));
     }
@@ -384,8 +423,36 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
         memory["checkpoint_saved_bytes"] = *storage.checkpoint_saved_bytes;
         memory["checkpoint_peak_bytes"] = *storage.checkpoint_peak_bytes;
     }
+    py::list regions;
+    for (const auto& region : plan.device_regions)
+        regions.append(record(
+            "symbol"_a = region.symbol,
+            "location"_a = loc(region.location),
+            "entry"_a = region.entry,
+            "inputs"_a = region.inputs,
+            "launches"_a = region.launches,
+            "kernels"_a = region.kernels,
+            "folded"_a = region.folded
+        ));
+    py::list replay_costs;
+    for (const auto& cost : plan.replay_costs)
+        replay_costs.append(record(
+            "symbol"_a = cost.symbol,
+            "operations"_a = cost.operations,
+            "input_bytes"_a = cost.input_bytes,
+            "output_bytes"_a = cost.output_bytes,
+            "submission_us"_a = cost.submission_us,
+            "boundary_us"_a = cost.boundary_us,
+            "selected"_a = cost.profitable() ? "replay" : "direct"
+        ));
     py::dict deployed = record(
         "backend"_a = name(request.settings.backend),
+        "dispatch"_a = name(request.settings.dispatch),
+        "instrument_dispatch"_a = request.settings.instrument_dispatch,
+        "cuda_graphs"_a = request.settings.cuda_graphs,
+        "replay_entries"_a = plan.replay_entries,
+        "replay_costs"_a = replay_costs,
+        "device_regions"_a = regions,
         "inference"_a = request.settings.inference,
         "frozen"_a = request.settings.frozen,
         "training"_a = request.settings.training,
@@ -664,9 +731,10 @@ instruction(std::ostream& out, const Term& term) {
 } // namespace
 
 std::string
-render(const app::Study& result, app::View view, bool diagnostics) {
+render(const app::Study& result, const app::Request& request, bool diagnostics) {
     std::ostringstream out;
     out << std::setprecision(15);
+    const app::View view = request.view;
     const app::Image& image = result.image;
     const auto at = [&](SourceSpan span) {
         if (span.known()) {
@@ -781,6 +849,17 @@ render(const app::Study& result, app::View view, bool diagnostics) {
             }
         }
         if (result.deployment) {
+            if (diagnostics)
+                out
+                    << "source dispatch: "
+                    << name(request.settings.dispatch)
+                    << ", instrumentation: "
+                    << (request.settings.instrument_dispatch ? "on" : "off")
+                    << ", CUDA graphs: "
+                    << (request.settings.cuda_graphs ? "auto" : "off")
+                    << '\n';
+            for (const auto& entry : result.deployment->replay_entries)
+                out << "source CUDA graph replay @" << entry << '\n';
             const auto& storage = result.deployment->storage;
             if (storage.priced_regions) {
                 const auto retained = result.deployment->retained_state();

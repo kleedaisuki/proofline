@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from proofline.source import compile_files
+from proofline.source import Dispatch, compile_files
 
 torch: Any = pytest.importorskip("torch")
 
@@ -52,6 +52,9 @@ class Joined(Shared):
     def forward(self, x):
         return torch.cat([self.q(x), self.k(x), self.v(x)], dim=-1)
 
+    def twice(self, x):
+        return self(x) + self(x.square())
+
 class Matrix(nn.Module):
     def __init__(self):
         super().__init__()
@@ -69,7 +72,7 @@ class Matrix(nn.Module):
 
 
 def _publish(
-    tmp_path: Path, entry: str
+    tmp_path: Path, entry: str, *, dispatch: Dispatch = "multiversion"
 ) -> tuple[torch.nn.Module, torch.nn.Module, str]:
     project: Path = tmp_path / "source"
     project.mkdir()
@@ -82,6 +85,7 @@ def _publish(
         entry=entry,
         inputs={"x": [2, 5, 12]},
         frozen=True,
+        dispatch=dispatch,
         semantics="algebraic",
         backend="torch",
         emit_source=output,
@@ -337,3 +341,54 @@ def test_symbolic_snapshot_is_an_option_not_an_estimated_memory_win(
     )
     assert chosen["selected"] == "packed_result"
     assert chosen["peak_saving_bytes"] == 7168
+
+
+@pytest.mark.parametrize("entry", ["Shared", "Public", "Matrix", "Joined"])
+def test_static_projection_layout_and_reload(tmp_path: Path, entry: str) -> None:
+    reference, selected, choice = _publish(tmp_path, entry, dispatch="static")
+    assert choice != "original"
+    source: str = (tmp_path / "optimized/network.py").read_text(encoding="utf-8")
+    assert "weights_eligible" not in source and "._version" not in source
+    assert (".split(widths" in source) == (entry != "Joined")
+    assert (".clone(memory_format=" in source) == (entry == "Public")
+    x: torch.Tensor = torch.randn(2, 5, 12)
+    with torch.inference_mode():
+        torch.testing.assert_close(selected(x), reference(x))
+        torch.testing.assert_close(selected(-x), reference(-x))
+        next(reference.parameters()).zero_()
+        selected.load_state_dict(reference.state_dict(), strict=True)
+        torch.testing.assert_close(selected(x), reference(x))
+
+
+@pytest.mark.parametrize("dispatch", ["static", "multiversion"])
+def test_cold_compiled_snapshot_outlives_cuda_graph_replays(
+    tmp_path: Path, dispatch: Dispatch
+) -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.version.hip
+        or not hasattr(torch.Tag, "cudagraph_unsafe")
+    ):
+        pytest.skip("CUDA graph partitioning required")
+    pytest.importorskip("triton")
+    reference, selected, choice = _publish(tmp_path, "Joined", dispatch=dispatch)
+    assert choice == "packed_result"
+    reference.cuda()
+    selected.cuda()
+
+    # A second use inside the cold graph must consume the transient
+    # weight, leaving the snapshot exclusively owned by the model.
+    compiled: Any = torch.compile(
+        selected.twice, mode="reduce-overhead", fullgraph=True
+    )
+    with torch.inference_mode():
+        for _ in range(3):
+            reference.k.weight.uniform_(-0.2, 0.2)
+            selected.load_state_dict(reference.state_dict(), strict=True)
+            # Cover warmup, graph recording and replay both before and after
+            # the checkpoint update. No preceding eager call to selected.
+            for _ in range(5):
+                x: torch.Tensor = torch.randn(2, 5, 12, device="cuda")
+                torch.testing.assert_close(
+                    compiled(x), reference(x) + reference(x.square())
+                )

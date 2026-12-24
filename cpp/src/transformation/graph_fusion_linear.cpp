@@ -31,30 +31,21 @@ def _linear_ready(owner: torch.nn.Module, layer: torch.nn.Module, bias: bool,
                   packed: bool, *producers: torch.nn.Module) -> bool:
     if _compiling() or owner.training or torch.is_grad_enabled() or _pl_execution_mode():
         return False
-    for module in (layer, *producers):
-        if not _pl_plain(module, torch.nn.Linear) or module.training:
-            return False
     if (layer.bias is not None) != bias:
         return False
-    return not packed or all(p.weight.shape == producers[0].weight.shape
-                             and p.weight.shape[0] == layer.weight.shape[1]
-                             for p in producers)
-
-
-def _linear(run: Callable[..., torch.Tensor], layer: torch.nn.Linear,
-            reference: Callable[..., torch.Tensor], unpacked: Callable[[], torch.Tensor] | None,
-            *values: torch.Tensor | None) -> torch.Tensor:
-    if unpacked is not None and values[0] is None:
-        return unpacked()
-
-    def original() -> torch.Tensor:
-        if unpacked is not None:
-            return reference(*values[0].split(layer.weight.shape[1], dim=-1))
-        return reference(*values)
-
-    if layer.bias is None:
-        return run(original, *values, layer.weight)
-    return run(original, *values, layer.weight, layer.bias)
+    registry = torch.nn.modules.module
+    if (registry._global_forward_hooks or registry._global_forward_pre_hooks
+            or registry._global_backward_hooks or registry._global_backward_pre_hooks):
+        return False
+    for module in (layer, *producers):
+        if (type(module) is not torch.nn.Linear or module.training or "forward" in vars(module)
+                or module._forward_hooks or module._forward_pre_hooks
+                or module._backward_hooks or module._backward_pre_hooks):
+            return False
+    if packed:
+        shape = producers[0].weight.shape
+        return shape[0] == layer.weight.shape[1] and all(p.weight.shape == shape for p in producers)
+    return True
 )PY";
 
 const Node*
@@ -206,7 +197,8 @@ product(const Terms& terms, const Users& users, const Term& matrix) {
 // A single use expression can contain repeated references to the same
 // tensor. Bind each input slot once and substitute all of its occurrences.
 struct Arguments {
-    std::string values, parameters, producers;
+    std::string parameters, producers;
+    std::vector<std::string> values, names;
     std::vector<const Term*> branches;
     std::vector<TextEdit> substitutions;
 
@@ -226,16 +218,32 @@ struct Arguments {
                 branches.push_back(leaf->projection);
                 producers += ", " + leaf->projection->receiver;
             }
-            if (!parameters.empty()) {
+            if (!parameters.empty())
                 parameters += ", ";
-                values += ", ";
-            }
             parameters += variable;
-            values += ctx.text(leaf->span);
+            names.push_back(variable);
+            values.emplace_back(ctx.text(leaf->span));
         }
         return !parameters.empty();
     }
 };
+
+// Carry lexical inputs explicitly when outlining the projection/consumer
+// region. The caller still evaluates the surrounding expression in order.
+// A local import can be a free name too, even if it resolves to torch.
+void
+capture_names(const Node& node, std::vector<std::string>& names) {
+    if (node.kind == "Name") {
+        const auto id = node.text("id");
+        if (std::ranges::find(names, id) == names.end())
+            names.emplace_back(id);
+        return;
+    }
+    for (const auto& field : node.fields)
+        for (const Node* child : field.children())
+            if (child)
+                capture_names(*child, names);
+}
 
 // Both regional quotes exclude their interface: the activation is an
 // output of the projections and an input of the tiled down projection.
@@ -311,7 +319,6 @@ offer(
     const auto expression = syntax::splice(ctx, anchor, std::move(args.substitutions));
     if (expression.empty())
         return;
-    const auto reference = "lambda " + args.parameters + ": (" + expression + ")";
     const auto key = "linear_" + std::to_string(anchor.begin);
     const Options options{
         kernels::Backend::Triton,
@@ -348,39 +355,96 @@ offer(
         }
     }
 
-    const auto render = [&](Alternative plan, DeviceSite site, bool pack) {
+    const auto render = [&](Alternative plan, Device site, bool pack) {
         plan.retention = pack ? deploy::Retention::Model : deploy::Retention::None;
-        const auto alias = site.alias();
-        const auto flag = pack ? "True" : "False";
-        const std::string condition = alias
-                                      + "._linear_ready("
-                                      + fn.parameters.front()
-                                      + ", "
-                                      + call.receiver
-                                      + (biased ? ", True, " : ", False, ")
-                                      + flag
-                                      + args.producers
-                                      + ")";
-        const auto newline = "\n" + ctx.indent(anchor);
-        const auto line = newline + "    ";
-        const auto fallback = "(" + std::string(ctx.text(anchor)) + ")";
-        std::string replacement = (pack ? "" : "(") + alias + "._linear(";
-        replacement += line + site.callable + ", " + call.receiver + ",";
-        replacement += line + reference + ",";
-        // Keep the packed activation on the expression stack. A walrus
-        // binding would pin its storage until the caller's frame returns.
+        const bool direct = ctx.settings.dispatch == deploy::Dispatch::Static;
+        const auto& alias = site->alias;
+        site->span = anchor;
+        site->result = launch->root;
+        site->captured = !direct;
+        site->linear = true;
+        const auto local = ctx.prefix(anchor.file);
+        const auto joined = local + "packed";
         if (pack) {
-            replacement += line + "lambda: " + fallback + ",";
-            replacement += line + *projected + line + "if " + condition + " else None,";
-            replacement += newline + ")";
+            // The first argument is the result of the entire packed projection,
+            // not any one of its original split outputs.
+            site->kernel.inputs.erase(
+                site->kernel.inputs.begin() + 1,
+                site->kernel.inputs.begin() + count
+            );
+            site->arguments.push_back(direct ? *projected : joined);
         } else {
-            replacement += line + "None, " + args.values + ",";
-            replacement += newline + ") if " + condition + line + "else " + fallback + ")";
+            site->arguments = direct ? args.values : args.names;
+        }
+        site->arguments.push_back(call.receiver + ".weight");
+        if (biased)
+            site->arguments.push_back(call.receiver + ".bias");
+        std::string replacement;
+        if (direct) {
+            replacement = site->expression(ctx);
+        } else {
+            // One ordinary function, defined once. Keeping the packed value
+            // in this frame avoids both a hot thunk and retaining activation
+            // storage through the rest of the user's forward.
+            const auto entry = local + site->key;
+            std::vector<std::string> inputs{fn.parameters.front()};
+            capture_names(*ctx.node(anchor), inputs);
+            replacement = entry + "(" + join(inputs) + ")";
+            const auto condition = alias
+                                   + "._linear_ready("
+                                   + fn.parameters.front()
+                                   + ", "
+                                   + call.receiver
+                                   + (biased ? ", True, " : ", False, ")
+                                   + (pack ? "True" : "False")
+                                   + args.producers
+                                   + ")";
+            std::string body = "def "
+                               + replacement
+                               + ":\n"
+                               + "    if not "
+                               + condition
+                               + ":\n"
+                               + "        return ("
+                               + std::string(ctx.text(anchor))
+                               + ")\n";
+            if (pack)
+                body += "    " + joined + " = " + *projected + "\n";
+            else
+                for (std::size_t n = 0; n < args.names.size(); ++n)
+                    body += "    " + args.names[n] + " = " + args.values[n] + "\n";
+            const auto out = local + "output";
+            body += "    "
+                    + out
+                    + " = "
+                    + alias
+                    + ".region_"
+                    + site->key
+                    + "("
+                    + join(site->arguments)
+                    + ")\n"
+                    + "    if "
+                    + out
+                    + " is not None:\n"
+                    + "        return "
+                    + out
+                    + "\n";
+            if (pack)
+                body += "    "
+                        + args.parameters
+                        + " = "
+                        + joined
+                        + ".split("
+                        + call.receiver
+                        + ".weight.shape[1], dim=-1)\n";
+            body += "    return (" + expression + ")\n";
+            plan.helpers.push_back(
+                {anchor.file, "gpu.0a.linear", std::string(helper), site->sidecar}
+            );
+            plan.helpers.push_back({anchor.file, "gpu.3." + site->key, std::move(body), {}});
         }
         plan.edits.push_back({anchor, std::move(replacement)});
-        plan.helpers.push_back({anchor.file, "gpu.0a.linear", std::string(helper), site.sidecar()});
-        for (auto& h : site.helpers)
-            plan.helpers.push_back(std::move(h));
+        plan.devices.push_back(std::move(site));
         plan.name = pack     ? "triton.packed_linear"
                     : prefix ? "triton.linear_tile"
                              : "triton.linear_epilogue";
@@ -401,10 +465,10 @@ offer(
             family.alternatives.push_back(std::move(plan));
     };
     if (auto site = emit_site(ctx, anchor.file, kernel, key, prefix))
-        render({}, std::move(*site), false);
+        render({}, std::move(site), false);
     if (projected) {
         if (auto site = emit_packed_site(ctx, anchor.file, kernel, key + "_packed", *prefix))
-            render(std::move(packed), std::move(*site), true);
+            render(std::move(packed), std::move(site), true);
     }
     if (!family.alternatives.empty())
         out.push_back(std::move(family));

@@ -184,6 +184,40 @@ tiles(fusion::Options settings) {
 }
 
 void
+staging(fusion::Options settings) {
+    // Stories260K prefill: eight prompts of length 448, a two-input gate
+    // and a 172 -> 64 down projection. K spans three 64-wide panels.
+    const semantics::Shape lhs{"3584", "172"};
+    const semantics::Shape output{"3584", "64"};
+    const auto body = std::vector<Term>{
+        op(0, "argument", {}, lhs),
+        op(1, "argument", {}, lhs),
+        op(2, "parameter", {}, {"172", "64"}),
+        op(3, "silu", {0}, lhs),
+        op(4, "mul", {3, 1}, lhs),
+        op(5, "matmul", {4, 2}, output),
+        op(6, "relu", {5}, output)
+    };
+    auto device = *settings.target;
+    settings.target = &device;
+    for (const std::string dtype : {"fp32", "fp16", "bf16"}) {
+        settings.dtype = dtype;
+        device.element_bytes = dtype == "fp32" ? 4 : 2;
+        const double panels = 2. * 64 * 64 * device.element_bytes;
+        device.shared_bytes = panels;
+        const auto plans = plan(body, {6}, settings);
+        const auto& group = find(plans, fusion::Strategy::TileRecompute);
+        const auto& fused = group.alternatives.back();
+        assert(fused.cost && fused.cost->scratch == panels);
+        assert(fused.launches.front().prelude->input_count == 2);
+        device.shared_bytes = panels - 1;
+        const auto constrained = plan(body, {6}, settings);
+        const auto& reduced = find(constrained, fusion::Strategy::LibraryGemm);
+        assert(reduced.alternatives.size() == 1);
+    }
+}
+
+void
 contract(fusion::Options settings) {
     // Two branches sharing one sink should compute the common prefix once
     // inside one kernel. The operand list must preserve repeated uses.
@@ -234,5 +268,6 @@ main() {
     settings.numerics = Policy::Numerical;
     branched(settings);
     tiles(settings);
+    staging(settings);
     contract(settings);
 }

@@ -91,6 +91,7 @@ class Layer(nn.Module):
         dtype="fp32",
         backend="triton",
         frozen=True,
+        instrument_dispatch=True,
         emit_source=output,
     )
     assert any(
@@ -118,7 +119,18 @@ with torch.no_grad():
     torch.testing.assert_close(layer(x), reference(x))
     stats = runtime.proofline_dispatch_stats()
     site, = stats.values()
-    assert site["last"].startswith("triton_interpreter:"), stats
+    assert site["last"] == "triton_interpreter:graph:16x2", stats
+    # One packed projection can see prefill, a short query and single-token
+    # decode. Count rows across every leading axis, not the packed width.
+    for batch, length, tile in (
+        (8, 448, "64x4"), (8, 1, "16x2"), (8, 2, "16x2"),
+        (1, 17, "32x4"), (8, 4, "32x4"), (1, 33, "64x4"), (8, 1, "16x2"),
+    ):
+        active = torch.randn(batch, length, 17)
+        torch.testing.assert_close(layer(active), reference(active))
+        stats = runtime.proofline_dispatch_stats()
+        site, = stats.values()
+        assert site["last"] == "triton_interpreter:graph:" + tile, stats
     hits = []
     handle = layer.up.register_forward_hook(lambda *args: hits.append(1))
     torch.testing.assert_close(layer(x), reference(x))

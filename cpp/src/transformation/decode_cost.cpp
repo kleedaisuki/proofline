@@ -1,5 +1,6 @@
 #include "decode_cost.hpp"
 
+#include "decode_graph.hpp"
 #include "demand_rows.hpp"
 #include "deployment_extent.hpp"
 #include "machine_tiles.hpp"
@@ -314,8 +315,10 @@ price(
     bool grouped
 ) {
     const auto& link = context.linked;
-    const Size steps = context.settings.decode_steps;
-    if (link.roots.size() != 1 || steps < 2)
+    if (link.roots.size() != 1 || !context.settings.decode_steps)
+        return {};
+    const Size steps = *context.settings.decode_steps;
+    if (steps < 2)
         return {};
     const auto where =
         std::ranges::find(link.program.functions, attention.symbol, &Function::symbol);
@@ -390,7 +393,7 @@ price(
             machine::sequence(costs.cached, eager(estimate.forward(1, length, Path::Compact)));
     }
 
-    if (growth >= 3) {
+    if (growth >= graph_min_growth) {
         // Zero-fill future slots before full-capacity masked graph replay.
         // Capture runs once inside this request, not once per graph launch.
         const double bias = std::ceil(double(capacity) / 8.) * 8. * target.element_bytes;

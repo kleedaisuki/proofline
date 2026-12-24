@@ -15,6 +15,7 @@ __all__ = ["SourceSession", "compile_files", "from_ir", "from_spec", "from_trace
 
 Stage = Literal["index", "extract", "compile", "link", "analyze", "optimize"]
 Backend = Literal["auto", "torch", "inductor", "triton", "cuda"]
+Dispatch = Literal["static", "multiversion", "adaptive"]
 Objective = Literal["latency", "memory"]
 _Document = dict[str, Any]
 _Paths = str | Path | Sequence[str | Path]
@@ -80,6 +81,9 @@ def _run(
     bindings: Mapping[str, float | str] | Sequence[str] | None = None,
     semantics: str = "exact",
     backend: Backend = "auto",
+    dispatch: Dispatch = "multiversion",
+    instrument_dispatch: bool = False,
+    cuda_graphs: bool = True,
     gpu: str = "",
     dtype: str = "",
     profile: Mapping[str, object] | None = None,
@@ -106,6 +110,9 @@ def _run(
         "bindings": _arguments(bindings),
         "semantics": semantics,
         "backend": backend,
+        "dispatch": dispatch,
+        "instrument_dispatch": instrument_dispatch,
+        "cuda_graphs": cuda_graphs,
         "gpu": gpu,
         "dtype": dtype,
         "profile": dict(profile) if profile is not None else {},
@@ -155,6 +162,9 @@ def compile_files(
     bindings: Mapping[str, float | str] | None = None,
     semantics: str = "exact",
     backend: Backend = "auto",
+    dispatch: Dispatch = "multiversion",
+    instrument_dispatch: bool = False,
+    cuda_graphs: bool = True,
     gpu: str = "",
     dtype: str = "",
     profile: Mapping[str, object] | None = None,
@@ -180,8 +190,17 @@ def compile_files(
     specialize names for linking and optimization, or supply numeric values
     for analysis.
 
+    Dispatch controls the generated program: "static" binds a fixed target,
+    "multiversion" selects an implementation at region entry (default), and
+    "adaptive" specializes at runtime. Set instrument_dispatch=True to emit
+    dispatch counters in generated kernel modules. The compiler enables CUDA
+    Graph replay for eligible inference entries by default. Set cuda_graphs=False
+    to disable replay. The deployment report lists selected replay_entries.
+
     Frozen weights imply inference. For autoregressive generation, decode_steps
-    gives the number of new tokens to price, with inputs describing the prompt.
+    prices a positive number of new tokens and implies inference. With one
+    token only the prompt pass is needed. By default the generation call
+    supplies the length at runtime; a profile can also supply decode_steps.
     The arithmetic dtype uses the common floating
     input type or fp32. Training enables activation checkpoint planning.
     Use objective="memory" to minimize peak extra device storage, or supply
@@ -207,6 +226,9 @@ def compile_files(
             bindings=bindings,
             semantics=semantics,
             backend=backend,
+            dispatch=dispatch,
+            instrument_dispatch=instrument_dispatch,
+            cuda_graphs=cuda_graphs,
             gpu=gpu,
             dtype=dtype,
             profile=profile,

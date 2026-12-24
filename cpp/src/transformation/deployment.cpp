@@ -1,5 +1,7 @@
 #include "proofline/transformation/deployment.hpp"
 #include "deployment_selection.hpp"
+#include "dispatch_regions.hpp"
+#include "forward_replay.hpp"
 #include "source_syntax.hpp"
 
 #include <algorithm>
@@ -164,13 +166,17 @@ materialize(Plan& plan, const Context& context, std::size_t file, Changes& edits
 Plan
 select(const Context& context, Families families) {
     Plan result;
+    detail::specialize(context, families);
     detail::schedule(context, families, result);
+    detail::route(context, families, result);
     std::map<std::size_t, Changes> files;
     for (std::size_t i = 0; i < families.size(); ++i) {
         const auto& choice = result.decisions[i].decision;
         if (choice.selected)
             add(files, context, choice.site, families[i].alternatives.at(choice.selected - 1));
     }
+    auto playback = detail::forward_replay(context, result);
+    add(files, context, "forward_replay", playback);
     for (auto& [file, changes] : files)
         materialize(result, context, file, changes);
     return result;

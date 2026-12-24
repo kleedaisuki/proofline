@@ -9,6 +9,10 @@
 
 #include <memory>
 
+namespace proofline::transformation::graph_fusion {
+struct DeviceSite;
+}
+
 namespace proofline::transformation::deploy {
 
 using semantics::Id;
@@ -18,6 +22,10 @@ using semantics::python::SourceFile;
 using GraphPlans = std::map<std::string, std::vector<graph_fusion::Choice>>;
 
 enum class Backend { Auto, Torch, Inductor, Triton, Cuda };
+
+// How an exported program resolves its execution path. These settings
+// affect publication, not semantic identity or workload linkage.
+enum class Dispatch { Static, Multiversion, Adaptive };
 
 struct Settings {
     Backend backend = Backend::Auto;
@@ -29,7 +37,19 @@ struct Settings {
     // price is per interval, above the work that reaches the device.
     bool checkpoint_early_stop{true};
     double checkpoint_us{};
-    std::size_t decode_steps{1}; // Requested new tokens, including the prediction from prefill.
+    // Missing means the caller supplies the length to generate at runtime.
+    std::optional<std::size_t> decode_steps;
+    Dispatch dispatch = Dispatch::Multiversion;
+    bool instrument_dispatch{};
+    bool cuda_graphs{true};
+
+    [[nodiscard]] bool
+    allows_cuda_graphs() const {
+        return cuda_graphs
+               && !training
+               && backend != Backend::Inductor
+               && (vendor.empty() || vendor == "nvidia");
+    }
 };
 
 // One original edge, even when it represents many slots of a ModuleList.
@@ -115,6 +135,12 @@ struct Alternative {
     Retention retention{}; // The owner is known even at a symbolic extent.
     std::vector<train_memory::Segment> checkpoints;
     bool time_unknown{}; // A known footprint need not imply a known launch or capture price.
+    // Original calls consumed on the optimized path. A replacement can
+    // still reference the Python definition in its fallback expression.
+    std::vector<Id> absorbed_calls;
+    // Keep launch ports as data until the winning cuts are known. Several
+    // independent candidates can then share one dispatch boundary.
+    std::vector<std::shared_ptr<const graph_fusion::DeviceSite>> devices;
 };
 
 // Product operands after reassociation, at the caller's original spelling.
@@ -141,6 +167,7 @@ struct Family {
     std::vector<Id> origins;
     std::optional<Product> product;
     std::vector<ActivationUse> activation_uses;
+    bool time_unknown{}; // Baseline has a footprint but lacks a comparable latency.
 };
 
 using Families = std::vector<Family>;
@@ -194,11 +221,35 @@ struct RetainedState {
     std::optional<double> model_bytes{0.}, request_bytes{0.};
 };
 
+struct DeviceRegion {
+    std::string symbol, entry;
+    SourceSpan location;
+    std::vector<std::string> inputs, launches, kernels;
+    std::vector<std::string> folded;
+};
+
+// Only the costs that differ at the call boundary. The same kernels run
+// in both programs, so their arithmetic is absent from the comparison.
+struct ReplayCost {
+    std::string symbol;
+    std::size_t operations;
+    double input_bytes, output_bytes;
+    double submission_us, boundary_us;
+
+    [[nodiscard]] bool
+    profitable() const {
+        return submission_us > boundary_us;
+    }
+};
+
 struct Plan {
     std::vector<Selection> decisions;
     std::vector<Modification> changes;
     std::vector<Revision> revisions;
     Storage storage;
+    std::vector<DeviceRegion> device_regions;
+    std::vector<std::string> replay_entries;
+    std::vector<ReplayCost> replay_costs;
 
     // Split the winning deployment only. Portfolio search compares a
     // single request and needs just the aggregate resident amount.
@@ -210,5 +261,6 @@ struct Plan {
 [[nodiscard]] Plan select(const Context&, Families);
 [[nodiscard]] Plan optimize(const Context&);
 [[nodiscard]] std::string_view name(Backend);
+[[nodiscard]] std::string_view name(Dispatch);
 
 } // namespace proofline::transformation::deploy

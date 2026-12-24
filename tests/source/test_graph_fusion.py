@@ -22,6 +22,7 @@ def _export(
     profile: dict[str, Any] | None = None,
     objective: Objective = "latency",
     budget: int | None = None,
+    instrument_dispatch: bool = False,
 ) -> dict[str, Any]:
     project: Path = root / "source"
     project.mkdir(exist_ok=True)
@@ -42,6 +43,7 @@ def _export(
         profile=profile,
         objective=objective,
         memory_budget=budget,
+        instrument_dispatch=instrument_dispatch,
     )["deployment"]
 
 
@@ -204,6 +206,7 @@ def test_published_branches_and_reassociated_epilogue_execute(tmp_path: Path) ->
             {"x": [5, 37], "y": [5, 37], "w": [37, 37]},
             strategy,
             profile={"choices": {"gpu_fanout": "triton." + strategy}},
+            instrument_dispatch=True,
         )
         assert _cut(report, "gpu_fanout")["selected"] == "triton." + strategy
         emitted: str = (tmp_path / strategy / "model.py").read_text()
@@ -213,6 +216,7 @@ def test_published_branches_and_reassociated_epilogue_execute(tmp_path: Path) ->
         "        p = x @ y\n        return torch.relu(p @ z)",
         {"x": [65, 4], "y": [4, 256], "z": [256, 8]},
         "chain",
+        instrument_dispatch=True,
     )
     tree: dict[str, Any] = _cut(chain, "gpu_product_tree")
     assert tree["selected"] == "triton.reassociate_fuse"
@@ -227,6 +231,7 @@ def test_published_branches_and_reassociated_epilogue_execute(tmp_path: Path) ->
         "        return torch.relu(torch.addmm(mat2=w, input=b, mat1=x))",
         {"x": [13, 17], "w": [17, 7], "b": [7]},
         "keyword",
+        instrument_dispatch=True,
     )
     subprocess.run(
         [
@@ -332,12 +337,14 @@ class Model(nn.Module):
         assert bool(plan["companions"]) == (budget == 4096)
         assert not any(d["rule"] == "reassociate" for d in plan["decisions"])
     # The smaller measurement site remains independently addressable.
+    # This control isolates arithmetic edits from whole-forward recording.
     pinned: dict[str, Any] = compile_files(
         model,
         stage="optimize",
         entry="Model",
         inputs={"x": [64, 96]},
         inference=True,
+        cuda_graphs=False,
         semantics="numerical",
         profile={"vendor": "nvidia", "choices": {"reassociate": "original"}},
     )

@@ -106,6 +106,135 @@ backend_name(Backend backend) {
 } // namespace
 
 namespace emission {
+namespace {
+std::string
+tuple_literal(const std::vector<std::int64_t>& values) {
+    std::string result = "(";
+    for (const auto value : values)
+        result += std::to_string(value) + ",";
+    return result + ")";
+}
+
+std::string
+scaled(std::string index, std::int64_t stride, Backend backend) {
+    if (stride == 1)
+        return index;
+    return index + " * " + std::to_string(stride) + (backend == Backend::Cuda ? "LL" : "");
+}
+
+std::string
+linear_offset(const InputMap& map, std::size_t rank, Backend backend, std::string_view linear) {
+    // Consecutive axes whose strides follow the logical radix form one
+    // coordinate, even across arbitrary strides on singleton dimensions.
+    struct Run {
+        std::int64_t extent;
+        std::int64_t stride;
+    };
+
+    std::vector<Run> runs;
+    std::int64_t elements = 1;
+    for (std::size_t i = 0; i < rank; ++i) {
+        const auto extent = map.shape[i];
+        const auto stride = map.strides[i];
+        if (extent == 1)
+            continue;
+        elements *= extent;
+        if (!runs.empty() && runs.back().stride == extent * stride) {
+            runs.back().extent *= extent;
+            runs.back().stride = stride;
+        } else {
+            runs.push_back({extent, stride});
+        }
+    }
+    const bool cuda = backend == Backend::Cuda;
+    std::int64_t inner = elements;
+    std::string sum;
+    for (const Run& run : runs) {
+        inner /= run.extent;
+        if (!run.stride)
+            continue;
+        std::string index(linear);
+        if (inner > 1)
+            index = "(" + index + (cuda ? " / " : " // ") + std::to_string(inner) + ")";
+        if (inner * run.extent < elements)
+            index = "(" + index + " % " + std::to_string(run.extent) + ")";
+        if (!sum.empty())
+            sum += " + ";
+        sum += scaled(std::move(index), run.stride, backend);
+    }
+    // Even a scalar broadcast must produce a vector pointer for Triton's mask.
+    return sum.empty() ? (cuda ? "0" : std::string(linear) + " * 0") : sum;
+}
+} // namespace
+
+Addressing::Addressing(std::span<const InputMap> inputs, const InputMap& result)
+    : ports(inputs),
+      output(result) {
+    // Pointwise operations and row reductions share one output domain.
+    // Matrix launch geometry is determined by the two factors instead.
+    const InputMap* domain = &output;
+    if (output.shape.empty()) {
+        const auto mapped =
+            std::ranges::find_if(ports, [](const InputMap& port) { return !port.shape.empty(); });
+        if (mapped == ports.end())
+            return;
+        domain = &*mapped;
+    } else {
+        strides = tuple_literal(output.strides);
+    }
+    shape = tuple_literal(domain->shape);
+    elements = 1;
+    for (const auto extent : domain->shape)
+        elements *= static_cast<std::size_t>(extent);
+    width = static_cast<std::size_t>(domain->shape.back());
+}
+
+std::string
+Addressing::offset(std::size_t port, Backend backend, std::string_view linear) const {
+    const InputMap& map = ports[port];
+    return linear_offset(map, map.shape.size(), backend, linear);
+}
+
+std::string
+Addressing::store_offset(Backend backend, std::string_view linear) const {
+    return output.shape.empty() ? std::string(linear)
+                                : linear_offset(output, output.shape.size(), backend, linear);
+}
+
+std::string
+Addressing::matrix(
+    std::size_t port,
+    Backend backend,
+    std::string_view row,
+    std::string_view column
+) const {
+    // The tile already owns both coordinates. Only the leading axes of
+    // a batched factor need to be recovered from its flattened row.
+    const InputMap& map = ports[port];
+    return linear_offset(map, map.shape.size() - 1, backend, row)
+           + " + "
+           + scaled(std::string(column), map.shape.back() == 1 ? 0 : map.strides.back(), backend);
+}
+
+std::string
+product_tile(std::span<const LaunchBucket> tiles, const std::string& rows) {
+    // Keep the final bucket unconditional: a masked product can cover any
+    // remaining row count without looking up an upper sentinel at runtime.
+    std::string expression;
+    for (std::size_t i = 0; i < tiles.size(); ++i) {
+        const auto& [limit, block, warps] = tiles[i];
+        expression += "(" + std::to_string(block) + ", " + std::to_string(warps) + ")";
+        if (i + 1 < tiles.size())
+            expression += " if " + rows + " <= " + std::to_string(limit) + " else ";
+    }
+    return expression;
+}
+
+std::string
+cuda_graph_preamble(bool reductions) {
+    return std::string(cuda_runtime_source) + cuda_prelude(reductions);
+}
+
 std::string
 scalar(double value) {
     char text[64];
@@ -171,10 +300,8 @@ kernel_spec(
 std::string
 kernel_preamble(Backend backend) {
     std::string source(dispatch_runtime_source);
-    if (backend == Backend::Cuda) {
-        source += cuda_runtime_source;
-        source += emission::cuda_prelude();
-    }
+    if (backend == Backend::Cuda)
+        source += emission::cuda_graph_preamble(true);
     return source;
 }
 

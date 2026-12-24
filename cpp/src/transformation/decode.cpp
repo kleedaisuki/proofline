@@ -1,3 +1,4 @@
+#include "cuda_capture.hpp"
 #include "decode_cost.hpp"
 #include "decode_graph.hpp"
 #include "decode_loop.hpp"
@@ -429,8 +430,9 @@ emit(
         {loop.call->location,
          state + ".step(" + callee + ", " + syntax::expression(ctx, loop.tokens) + ")"}
     );
-    std::string code = decoding::runtime(prefix, graph);
+    std::string code = decoding::runtime(prefix);
     if (graph) {
+        plan.helpers.push_back(detail::capture_helper(ctx, file));
         code += "\n" + decoding::graph_runtime(prefix, ctx.settings.dtype);
         last_token(ctx, fn, plan);
     }
@@ -500,23 +502,28 @@ offer(
     }
     emit(ctx, fn, loop, condition, false, compact);
     result.alternatives.push_back(std::move(compact));
-    if (ctx.settings.backend != Backend::Inductor
-        && ctx.settings.decode_steps >= 4
-        && (!costs || costs->graph)
-        && (ctx.settings.vendor == "nvidia"
-            || ctx.settings.backend == Backend::Cuda
-            || ctx.settings.backend == Backend::Triton)) {
+    const auto& settings = ctx.settings;
+    // A portable auto export can select CUDA at the request boundary. Keep
+    // the compact implementation for CPU, short requests and external capture.
+    if (settings.allows_cuda_graphs()
+        && (!settings.decode_steps || *settings.decode_steps > decoding::graph_min_growth)
+        && (!costs || costs->graph)) {
         graph.name = "graph_kv";
         graph.reason =
             "Request-local CUDA graph with fixed K/V slots, device cursor and causal mask";
-        graph.gain = 0.;
+        // The graph path covers both prefix reuse and the repeated host
+        // traversal. This ordinal is used only without comparable prices.
+        graph.gain = 2.;
         graph.retention = Retention::Request;
         if (costs && costs->graph) {
             graph.cost = costs->graph;
-            graph.time_unknown = !costs->calibrated_graph;
-            if (graph.time_unknown)
-                graph.reason += "; supply host_launch_us and graph_capture_us or paired timings";
+            // Device-only quotes omit the very work replay removes. Keep the
+            // footprints and device costs, but compare complete requests only
+            // with host and capture prices or paired observations.
+            result.time_unknown = graph.time_unknown = !costs->calibrated_graph;
         }
+        if (!costs || result.time_unknown)
+            graph.reason += "; default replay for repeated increments; compact K/V otherwise";
         emit(ctx, fn, loop, condition, true, graph);
         result.alternatives.push_back(std::move(graph));
     }
@@ -527,7 +534,7 @@ offer(
 
 Families
 decode(const Context& ctx) {
-    if (ctx.settings.decode_steps <= 1
+    if ((ctx.settings.decode_steps && *ctx.settings.decode_steps <= 1)
         || (!ctx.settings.inference && !ctx.settings.frozen)
         || ctx.policy.numerics == rewrites::Numerics::Exact
         || ctx.linked.roots.size() != 1)

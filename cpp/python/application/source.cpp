@@ -159,7 +159,7 @@ finish(const Options& options, const app::Study& result, const Project& project)
         std::string summary;
         {
             py::gil_scoped_release release;
-            summary = render(result, options.request.view, options.diagnostics);
+            summary = render(result, options.request, options.diagnostics);
             if (exporting(options)) {
                 summary += "export: " + std::to_string(published.files.size()) + " changed files";
                 if (!options.emit_source.empty())

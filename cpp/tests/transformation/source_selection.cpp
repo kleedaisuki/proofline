@@ -273,6 +273,51 @@ training_frontiers(const Project& project) {
 }
 
 void
+absorbed_helpers() {
+    Project project;
+    auto& link = project.linked;
+    link.roots = {"model.run"};
+    for (const char* symbol : {"weights.leaf", "model.helper", "model.run"}) {
+        link.program.functions.emplace_back(symbol);
+        link.functions.emplace_back(symbol);
+    }
+    link.calls = {
+        {"model.run", 1, "model.helper"},
+        {"model.helper", 1, "weights.leaf"},
+        {"weights.leaf", 1, "model.helper", {}, {}, true}
+    };
+    auto outer = region(0, cost(10, 4), cost(1, 2));
+    outer.alternatives.front().absorbed_calls = {1};
+    auto helper = region(1, cost(10, 64), cost(1, 16));
+    helper.symbol = "model.helper";
+    auto leaf = region(2, cost(10, 256), cost(1, 24, 8));
+    leaf.symbol = "weights.leaf";
+    leaf.alternatives.front().helpers = {{1, "kernel", "launch = 1", "gpu.py"}};
+    const deploy::Families graph{outer, helper, leaf};
+    const auto fused = project.apply(graph);
+    assert(fused.revisions.size() == 1 && fused.changes.size() == 1);
+    assert(fused.storage.peak_bytes() == 2 && fused.storage.priced_regions == 1);
+    assert(fused.retained_state().model_bytes == 0.);
+    for (const auto i : {1, 2}) {
+        const auto& site = fused.decisions[i];
+        assert(!site.calls && !site.decision.selected && !site.decision.requested);
+    }
+
+    // A second use revives the complete chain, including the sidecar.
+    // The local term ID in helper is unrelated to the absorbed ID in run.
+    link.calls.push_back({"model.run", 2, "model.helper"});
+    const auto shared = project.apply(graph);
+    assert(shared.revisions.size() == 2 && shared.revisions.back().sidecar == "gpu.py");
+    assert(shared.storage.peak_bytes() == 32 && shared.storage.priced_regions == 3);
+    assert(shared.retained_state().model_bytes == 8.);
+    assert(shared.decisions[1].calls == 1 && shared.decisions[2].calls == 1);
+    machine::Target pinned;
+    pinned.choices["model.run:layer0"] = "original";
+    const auto ordinary = project.apply(graph, pinned);
+    assert(ordinary.decisions[1].calls == 2 && ordinary.decisions[2].calls == 2);
+}
+
+void
 repeated_windows() {
     // A sliding fusion opportunity over adjacent lines forms a long path
     // rather than a clique. Preserve the earlier finishing solution on ties.
@@ -313,5 +358,6 @@ main() {
     budget(project);
     replay(project);
     training_frontiers(project);
+    absorbed_helpers();
     repeated_windows();
 }

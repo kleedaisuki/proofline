@@ -106,14 +106,28 @@ first input to be priced as `[B*T,F]`. Uniform batched products retain a
 separate batch count. With heterogeneous, broadcastable prefixes, the
 number of matrices depends on the operand interval. The planner precomputes
 that table and prices each split with the correct local multiplicity.
-For unknown dimensions of a triple, the C++
-[source emitter](../cpp/src/transformation/machine_dispatch.cpp) embeds
-shape arithmetic and resolved device constants directly in the exported
-project. Generic products in one file share a single target query, including
-calls with opposite original associations. Site-specific observations or
-explicit choices specialize only the affected selector. A bounded cache
-amortizes the choice across repeated shapes.
-No compiler service, traced graph, or benchmark runs inside the product.
+
+For a symbolic triple, [source selection](../cpp/src/transformation/ssa_source.cpp)
+first looks at operand facts at each use, including local shape guards and
+concrete shapes from direct callers. When all concrete calls agree, the
+export contains just the chosen expression. A single shared definition
+can also serve several prices:
+
+| Dispatch | When the association remains shape dependent |
+|---|---|
+| `static` | Keep the original expression. |
+| `multiversion` (default) | For divergent linked calls, look up all three operand shapes once at chain entry. Only shapes choosing the other tree occupy the constant table. Every miss runs the source tree. |
+| `adaptive` | For open shape domains, emit the device model and cache the most recent 256 hardware decisions. Generic chains in one file share a single hardware query. |
+
+With an unbound entry and `multiversion`, the [native planner](../cpp/src/transformation/machine_chain.cpp)
+prices shape-specific profile rows before publication. The generated
+predicate uses the same batch-specific precedence as a concrete query.
+An explicit association or paired generic observations can supply a
+shape-independent fallback. A GPU target with neither a known shape nor
+such evidence keeps the original association; choose `adaptive` for online
+machine modeling. Without a device model, the ordinary arithmetic
+comparison fits directly at chain entry. The [export tests](../tests/source/test_machine.py)
+exercise linked calls, unseen batch prefixes, and measured peak overrides.
 
 The [GEMM model](../cpp/src/transformation/machine_gemm.cpp) specializes
 Proofline's schedule catalog and occupancy rules once per chain. A candidate
@@ -223,6 +237,10 @@ run measured a 1.48 time ratio for these two exported choices.
 
 * [The Generalized Matrix Chain Algorithm](https://arxiv.org/abs/1804.04021):
   decouple the interval search from the kernel cost used at each split.
+* [DietCode](https://proceedings.mlsys.org/paper_files/paper/2022/file/f89b79c9a28d4cae22ef9e557d9fa191-Paper.pdf)
+  separates offline schedule selection from runtime shape dispatch. For two
+  product trees and a finite domain, the decision reduces to membership in
+  a set of constant tuples, which [CPython folds into a frozen set](https://github.com/python/cpython/blob/main/Lib/test/test_peepholer.py).
 * [NVIDIA's matrix multiplication guide](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html),
   [CUTLASS efficient GEMM](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html)
   and [Stream-K](https://arxiv.org/abs/2301.03598): quantify tile and wave

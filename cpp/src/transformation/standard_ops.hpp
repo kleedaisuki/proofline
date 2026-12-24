@@ -20,6 +20,9 @@ struct StandardOp {
     // A module hook, an in-place gate or a boundary-specific derivative
     // requires dispatch at the original call site even on a device backend.
     bool requires_module_dispatch{};
+    std::vector<Id> absorbed_calls;
+    // Original expression with any private temporary bindings restored.
+    std::string reference;
 };
 
 [[nodiscard]] std::vector<StandardOp> recognize_standard(const Context&);

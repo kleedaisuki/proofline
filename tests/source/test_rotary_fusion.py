@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,23 @@ from typing import Any
 
 import pytest
 
-from proofline.source import Backend, compile_files
+from proofline.source import Backend, Dispatch, compile_files
+
+_PAIR: str = """        qr, qi = q.float().reshape(q.shape[:-1] + (-1, 2)).unbind(-1)
+        kr, ki = k.float().reshape(k.shape[:-1] + (-1, 2)).unbind(-1)
+        qre = qr * cos - qi * sin
+        qim = qr * sin + qi * cos
+        kre = kr * cos - ki * sin
+        kim = kr * sin + ki * cos
+        qo = torch.stack([qre, qim], dim=-1).flatten(3)
+        ko = torch.stack([kre, kim], dim=-1).flatten(3)
+        return qo.type_as(q), ko.type_as(k)"""
+_PREFILL: dict[str, list[int]] = {
+    "q": [2, 128, 6, 32],
+    "k": [2, 128, 3, 32],
+    "cos": [1, 128, 1, 16],
+    "sin": [1, 128, 1, 16],
+}
 
 
 def _export(
@@ -19,6 +36,8 @@ def _export(
     *,
     backend: Backend = "triton",
     shapes: dict[str, list[int]] | None = None,
+    instrument_dispatch: bool = False,
+    dispatch: Dispatch = "multiversion",
 ) -> list[dict[str, Any]]:
     source: Path = root / "source"
     source.mkdir()
@@ -39,9 +58,50 @@ def _export(
         inference=True,
         semantics="numerical",
         backend=backend,
+        instrument_dispatch=instrument_dispatch,
+        dispatch=dispatch,
         emit_source=root / "export",
     )["deployment"]
     return [row for row in report["decisions"] if row["rule"] == "gpu_rotary"]
+
+
+@pytest.mark.parametrize("backend", ["triton", "cuda"])
+def test_direct_rotation_uses_the_same_axes_during_prefill_and_decode(
+    tmp_path: Path, backend: Backend
+) -> None:
+    cuts: list[dict[str, Any]] = _export(
+        tmp_path, _PAIR, backend=backend, shapes=_PREFILL, dispatch="static"
+    )
+    assert [cut["selected"] for cut in cuts] == [f"{backend}.rotary"] * 2
+    output: Path = tmp_path / "export"
+    helper: str = next(output.glob("_proofline_gpu_*.py")).read_text()
+    assert helper.count("def _launch_") == 1
+    assert "_layout(" not in helper and "_mapping(" not in helper
+    assert "_lookup(" not in helper and "lru_cache" not in helper
+    torch: Any = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("direct NVIDIA GPU launch required")
+    if backend == "triton":
+        pytest.importorskip("triton", minversion="3.3")
+    else:
+        pytest.importorskip("cuda.bindings.nvrtc")
+    original: Any = runpy.run_path(str(tmp_path / "source" / "model.py"))[
+        "Block"
+    ]().eval()
+    deployed: Any = runpy.run_path(str(output / "model.py"))["Block"]().eval()
+    with torch.inference_mode():
+        for tokens in (128, 1):
+            # Reuse the same artifact with a different token count. Key and
+            # query share a packed row stride but start at different offsets.
+            packed: Any = torch.randn(2, tokens, 12, 32, device="cuda")
+            phase: Any = torch.randn(1, tokens, 1, 16, device="cuda")
+            args: tuple[Any, ...] = (
+                packed[:, :, :6],
+                packed[:, :, 6:9],
+                phase.cos(),
+                phase.sin(),
+            )
+            torch.testing.assert_close(deployed(*args), original(*args), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("backend", ["triton", "cuda"])
@@ -53,22 +113,10 @@ def test_stories_rotation_wraps_frequencies_across_packed_qkv_batches(
         pytest.importorskip("triton", minversion="3.3")
     cuts: list[dict[str, Any]] = _export(
         tmp_path,
-        """        qr, qi = q.float().reshape(q.shape[:-1] + (-1, 2)).unbind(-1)
-        kr, ki = k.float().reshape(k.shape[:-1] + (-1, 2)).unbind(-1)
-        qre = qr * cos - qi * sin
-        qim = qr * sin + qi * cos
-        kre = kr * cos - ki * sin
-        kim = kr * sin + ki * cos
-        qo = torch.stack([qre, qim], dim=-1).flatten(3)
-        ko = torch.stack([kre, kim], dim=-1).flatten(3)
-        return qo.type_as(q), ko.type_as(k)""",
+        _PAIR,
         backend=backend,
-        shapes={
-            "q": [2, 128, 6, 32],
-            "k": [2, 128, 3, 32],
-            "cos": [1, 128, 1, 16],
-            "sin": [1, 128, 1, 16],
-        },
+        instrument_dispatch=True,
+        shapes=_PREFILL,
     )
     assert [cut["selected"] for cut in cuts] == [f"{backend}.rotary"] * 2
     if backend == "cuda":
@@ -124,7 +172,7 @@ with torch.inference_mode():
     )
 
 
-def test_joint_rotations_share_executable_and_keep_two_dispatch_sites(
+def test_joint_rotations_share_one_entry_and_report_both_launches(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("torch")
@@ -135,6 +183,7 @@ def test_joint_rotations_share_executable_and_keep_two_dispatch_sites(
         qi = a * s + b * c
         ki, kr = v * c + u * s, c * u - s * v
         return qr, qi, ki, kr""",
+        instrument_dispatch=True,
     )
     assert [cut["selected"] for cut in cuts] == ["triton.rotary"] * 2
     for cut in cuts:
@@ -146,6 +195,7 @@ def test_joint_rotations_share_executable_and_keep_two_dispatch_sites(
     directory: Path = tmp_path / "export"
     module: Path = directory / "model.py"
     assert "# diagonal" in module.read_text()
+    assert module.read_text().count("_proofline_gpu.region_") == 1
     sidecar: Path = next(directory.glob("_proofline_gpu_*.py"))
     assert sidecar.read_text().count("@triton.jit") == 1
     subprocess.run(

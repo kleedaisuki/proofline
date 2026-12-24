@@ -83,9 +83,10 @@ def _dispatch(record: Record, backend: str) -> str:
 def _models(root: Path, backend: str, doc: Record) -> Lines:
     folder: str = f"deployed/{backend}"
     host: str = "compiled" if doc["inductor"] else "eager"
+    mode: str = "compiled" if doc["inductor"] else "direct"
     explicit: bool = backend in ("triton", "cuda")
     lines: Lines = [
-        f"### {backend} · {host} host calls · [raw pairs]({folder}/report.json)",
+        f"### {backend} · {mode} host calls · [raw pairs]({folder}/report.json)",
         "",
         "| Case | Host µs | Host ratio [95%] | Wins | Replay µs | Replay ratio [95%] | Wins | Kernels |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -93,7 +94,11 @@ def _models(root: Path, backend: str, doc: Record) -> Lines:
     evidence: Lines = [
         "",
         "| Case | Input | Top-1 | Max abs | Rel. L2 | "
-        + ("Helper calls" if explicit else "Selected implementations")
+        + (
+            "Selected implementations · dispatch evidence"
+            if explicit
+            else "Selected implementations"
+        )
         + " | Export |",
         "|---|---|---:|---:|---:|---|---|",
     ]
@@ -102,12 +107,8 @@ def _models(root: Path, backend: str, doc: Record) -> Lines:
         kernels: str = " → ".join(
             str(item["kernels"]) for item in graph.get("inventory", [])
         )
-        observed: str = _dispatch(row["dispatch_calls"], backend)
-        case: str = name
-        if explicit and not observed.startswith("helper:"):
-            case += f" ({observed.partition(':')[0]})"
         lines.append(
-            f"| {case} | {_timing(row[host])} | {_timing(graph)} | {kernels or '—'} |"
+            f"| {name} | {_timing(row[host])} | {_timing(graph)} | {kernels or '—'} |"
         )
         checks: list[Record] = [row["accuracy"], row["replay_accuracy"], row["reload"]]
         top: str = "—"
@@ -119,19 +120,27 @@ def _models(root: Path, backend: str, doc: Record) -> Lines:
         plan: Record = json.loads(
             (root / folder / name / "plan.json").read_text(encoding="utf-8")
         )["deployment"]
-        rules: str = (
-            ", ".join(
-                dict.fromkeys(
-                    d["selected"]
-                    for d in plan["decisions"]
-                    if d["selected"] != "original"
-                )
+        selections: list[str] = list(
+            dict.fromkeys(
+                d["selected"] for d in plan["decisions"] if d["selected"] != "original"
             )
-            or "unchanged control"
         )
-        details: str = observed if explicit else rules
-        if backend == "auto" and row["dispatch_calls"]:
-            details += f" ({observed})"
+        if plan.get("replay_entries"):
+            selections.append("native replay eligible")
+        details: str = ", ".join(selections) or "unchanged control"
+        if diagnostic := row.get("diagnostic"):
+            observed: str = _dispatch(diagnostic["dispatch_calls"], backend)
+            details += (
+                f" · [host probe]({folder}/{name}/diagnostic/plan.json): {observed}"
+            )
+        elif row.get("dispatch_calls"):
+            details += f" · inline: {_dispatch(row['dispatch_calls'], backend)}"
+        elif explicit:
+            details += (
+                " · counters off"
+                if "dispatch_diagnostics" in doc
+                else " · no recorded calls"
+            )
         evidence.append(
             f"| {name} | {shape} | {top} | {max(r['max_abs'] for r in checks):.3g} | "
             f"{max(r['relative_l2'] for r in checks):.3g} | {details} | "
@@ -652,7 +661,8 @@ def main() -> None:
         "",
         (
             "Times are median µs per complete forward, original → exported. Host includes Python "
-            "and synchronization; CUDA graph replay measures device time. Ratios are medians of "
+            "and synchronization, including native replay when active. The separate CUDA graph "
+            "clock measures common external replay on both routes. Ratios are medians of "
             "paired original/export times with block-bootstrap 95% intervals. Wins count faster "
             "export samples. Kernels count CUDA graph nodes per forward. An unchanged control "
             "shows run-to-run variation."
@@ -672,10 +682,10 @@ def main() -> None:
                     "## Explicit kernel probes · requested backend vs observed execution",
                     "",
                     (
-                        "Calls count actual helper hits / total Python dispatches, including warm-up and "
-                        "capture. Replays bypass Python. Reference calls use the source expression. "
-                        "A reference-only row measures the remaining source changes rather than an "
-                        "execution of the requested custom kernel."
+                        "A plan describes selected implementations. Host probes count helper hits / "
+                        "total Python dispatches on separately instrumented copies after timing. "
+                        "Older inline counts include warm-up and capture. CUDA graph replay bypasses "
+                        "Python. Counters off means dispatches were not sampled."
                     ),
                     "",
                 ]

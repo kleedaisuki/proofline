@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, get_args
 
-from proofline.source import Backend, Objective, _run
+from proofline.source import Backend, Dispatch, Objective, _run
 
 
 def _optimization_options(cmd: argparse.ArgumentParser) -> None:
@@ -41,7 +41,10 @@ def _optimization_options(cmd: argparse.ArgumentParser) -> None:
         "--decode-steps",
         type=int,
         metavar="TOKENS",
-        help="Price generation of TOKENS new tokens after the input prompt; implies --inference",
+        help=(
+            "Price TOKENS new tokens after the prompt (1 for prefill only); "
+            "implies --inference. By default the generation call supplies the length"
+        ),
     )
     target.add_argument(
         "--objective",
@@ -80,6 +83,26 @@ def _optimization_options(cmd: argparse.ArgumentParser) -> None:
         help="Use device rates, per-site or whole-program measurements, and choices from JSON",
     )
     export: argparse._ArgumentGroup = cmd.add_argument_group("project export")
+    export.add_argument(
+        "--dispatch",
+        choices=get_args(Dispatch),
+        default="multiversion",
+        help=(
+            "Bind a fixed target (static), choose once at region entry "
+            "(multiversion, default), or specialize at runtime (adaptive)"
+        ),
+    )
+    export.add_argument(
+        "--instrument-dispatch",
+        action="store_true",
+        help="Emit dispatch counters in generated kernel modules (default: off)",
+    )
+    export.add_argument(
+        "--cuda-graphs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable automatic CUDA Graph replay for eligible inference entries (default: on)",
+    )
     export.add_argument(
         "--project-root",
         type=Path,

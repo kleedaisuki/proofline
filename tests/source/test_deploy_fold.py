@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from proofline.source import compile_files
+from proofline.source import Dispatch, compile_files
 
 torch: Any = pytest.importorskip("torch")
 
@@ -41,7 +41,7 @@ class Network(nn.Module):
 
 
 def _export(
-    tmp_path: Path, source: str, folds: int
+    tmp_path: Path, source: str, folds: int, *, dispatch: Dispatch = "multiversion"
 ) -> tuple[torch.nn.Module, torch.nn.Module]:
     project: Path = tmp_path / "input"
     project.mkdir()
@@ -55,6 +55,7 @@ def _export(
         entry="Network",
         semantics="algebraic",
         frozen=True,
+        dispatch=dispatch,
         backend="torch",
         emit_source=output,
     )
@@ -279,3 +280,18 @@ class Stack(nn.Module):
         },
         "forward": {"original": 4 * (2 * 4 * 8 * 8), "folded": 4 * 2 * (4 * 4 + 4)},
     }
+
+
+def test_static_fold_specializes_only_selected_layers(tmp_path: Path) -> None:
+    reference, candidate = _export(tmp_path, _MODEL, folds=2, dispatch="static")
+    source: str = (tmp_path / "output/network.py").read_text(encoding="utf-8")
+    assert "weights_eligible" not in source and "weights_fold_reference" not in source
+    assert "conv_transpose2d(" in source and "conv_transpose3d" not in source
+    x: torch.Tensor = torch.randn(3, 4, 5, 6)
+    with torch.inference_mode():
+        compiled: Any = torch.compile(candidate, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(x), reference(x))
+        reference.norm.bias.add_(2)
+        reference.encoder.normalize.running_mean.fill_(0.75)
+        candidate.load_state_dict(reference.state_dict(), strict=True)
+        torch.testing.assert_close(compiled(x), reference(x))

@@ -181,7 +181,8 @@ select_chain(
     const Geometry& shape,
     std::span<const Edge> original,
     const ChainPlan& work_optimum,
-    std::vector<compiler::ChainPlan>* capture = nullptr
+    std::vector<compiler::ChainPlan>* capture = nullptr,
+    bool specialize_batch = true
 ) {
     const auto dimensions = shape.dims;
     if (dimensions.size() < 3)
@@ -208,7 +209,7 @@ select_chain(
         };
         unbatched = generic + '@' + axes;
         specialize(unbatched);
-        if (shape.batches.empty())
+        if (specialize_batch && shape.batches.empty())
             specialize(generic + '@' + std::to_string(shape.uniform) + ',' + axes);
     }
     const Tiles domain = tiles(target);
@@ -346,6 +347,25 @@ select_chain(
 }
 
 } // namespace
+
+bool
+price_profile_shape(
+    const Target& target,
+    const std::string& site,
+    const rewrites::RewritePolicy& policy,
+    bool left,
+    Dimensions axes
+) {
+    const auto dims = axes.last(4);
+    const bool batched = axes.size() == 5;
+    const Dimension batch = batched ? axes.front() : 1;
+    const Steps original = left ? Steps{{0, 1}, {3, 2}} : Steps{{1, 2}, {0, 3}};
+    const auto work = compiler::matrix_chain(dims, policy.write_cost, policy.contraction, batch);
+    // A four-axis row applies to any batch. A separate @1,... override
+    // must not leak into its price merely because the default batch is 1.
+    const auto choice = select_chain(target, site, {dims, batch}, original, work, nullptr, batched);
+    return choice.decision.selected != 0;
+}
 
 ChainChoice
 plan_chain(

@@ -97,13 +97,118 @@ Spec, trace, saved IR ───────────↗             │
 | `--semantics algebraic` | Also allow algebraic changes, e.g. reassociating matrix products, that can round differently. |
 | `--semantics numerical` | Also allow numerical implementation substitutions such as supported fused activations and attention. |
 | `--inference` | Expose inference-only cuts. [Row demand](row-demand.md) narrows a final causal query while retaining full K/V; [activation panels](row-demand.md#stream-all-rows-under-a-working-set-limit) and [overlapping image strips](source-spatial.md) reduce live storage when the caller needs every output. |
-| `--decode-steps K` | Implies inference; price the author's [generation loop](source-decode.md) for K **new** tokens at the given prompt shape. Compare prefix replay, a request-local compact cache and [one-token CUDA graphs](decode-graph.md). |
+| `--decode-steps K` | Implies inference. Price the [generation loop](source-decode.md) for K **new** tokens. Omit K to use the requested length at runtime; pass 1 to plan a prompt forward only. |
 | `--frozen` | Implies inference; opt into [derived weights](source-weights.md): LoRA, affine chains, BatchNorm folds and packed QKV/FFN. The deployed module owns its original parameters and loads its original state dictionary. |
 | `--training` | Show [activation replay schedules](train-memory.md) for eligible regions. A time-only query usually retains ordinary autograd. |
 | `--backend torch` | Emit ordinary PyTorch expressions and named operations. |
 | `--backend inductor` | Leave downstream fusion to Inductor. The caller chooses whether and when to invoke `torch.compile`. |
 | `--backend triton` / `cuda` | Offer generated implementations on supported devices. The generated sibling contains the runtime and kernel definitions. Backend-specific launch requirements and ordinary execution paths are described in [GPU cuts](graph-fusion.md). |
 | `--backend auto` | Prefer ordinary named operations; in targeted NVIDIA inference also consider priced GPU regions. |
+| `--dispatch multiversion` (default) | Choose among the installed paths once per executable region. Keep framework semantics for other inputs. |
+| `--dispatch static` | Bind the given inference workload to its target. Emit direct calls, fixed schedules and [static weight recipes](source-weights.md). |
+| `--dispatch adaptive` | Keep an open shape domain for [matrix orders](machine-plan.md) and retain several warmed launch geometries per shape. |
+| `--cuda-graphs` (default) | Automatically place [CUDA graph replay](#ordinary-requests-and-cuda-graphs) at eligible model and decoder entries. `--no-cuda-graphs` leaves framework execution and compact KV reuse available. |
+| `--instrument-dispatch` | Link optional per-launch diagnostics into the generated GPU sibling. |
+
+### Ordinary requests and CUDA graphs
+
+Export once and call the model as usual:
+
+```python
+from proofline.source import compile_files
+
+report = compile_files(
+    "src", stage="optimize", entry="Model", frozen=True,
+    semantics="numerical", emit_source="build/model",
+)
+print(report["deployment"]["replay_entries"])
+```
+
+In the published project, load the checkpoint, call `model.eval()`, and
+issue `model(x)` under `torch.inference_mode()` or `torch.no_grad()`.
+The default auto backend also considers ordinary evaluation in a general
+export. An explicit training target keeps the training program. In
+Python, `cuda_graphs=False` opts out on both `compile_files` and `from_ir`.
+The option governs Proofline's own captures, independently of any CUDA
+graphs a downstream compiler chooses.
+
+Three report fields answer different questions:
+
+* `deployment.cuda_graphs` is the requested policy. `replay_entries` names
+  the model definitions where C++ actually installed a replay entry.
+* `deployment.replay_costs` shows any statically priced boundary. The
+  comparison charges one launch for replay, input staging, independently
+  owned outputs, both directions of device traffic and amortized capture
+  where priced. It estimates the difference between the two paths, not
+  total latency. Unknown shapes and loop counts retain a structural choice.
+* The `decode_cache` decision under `deployment.decisions` belongs to
+  `generate`. It can select [request-local replay](source-decode.md) even
+  when the ordinary forward has a different schedule. `device_regions`
+  lists generated kernels; an all-PyTorch forward can replay too.
+
+The [source analysis](../cpp/src/transformation/replay_candidates.cpp)
+follows calls and container slots to select the outer definition. It
+preserves observable Python effects, borrowed results and input writes
+on the direct path. Tiny cuts and known fronts where copying dominates
+also stay direct. A memory objective or explicit memory budget keeps
+ordinary forward pools out of the allocation plan. The Inductor target
+leaves recording to the downstream compiler.
+
+The [emitted runtime](../cpp/src/transformation/forward_replay.cpp) warms
+on the first real call and records on the next matching call. The same
+address can be read directly. When a batch moves, the entry transitions
+to its own input slot instead of specializing repeatedly on addresses.
+The caller can keep previous results. Each model and thread keeps up to
+four active forward recordings, keyed by device, stream, tensor layout
+and execution mode. Graph handles stay out of checkpoints and copies.
+The cache follows module state, weights and hooks. An enclosing capture,
+autograd, training, or `torch.compile` executes the underlying body.
+An incremental decode passes its own request and owns its distinct slots.
+
+Both entry kinds [record BLAS scratch](../cpp/src/transformation/cuda_capture.hpp)
+inside the graph-private allocator pool. Like PyTorch's
+[CUDAGraph Trees](https://github.com/pytorch/pytorch/blob/v2.11.0/torch/_inductor/cudagraph_trees.py#L141-L165),
+they clear the process BLAS workspace cache at capture boundaries. This
+matters when a model and Inductor run interleaved: a persistent launch
+must survive another client's cleanup. With automatic mixed precision,
+a [cached weight cast](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/autocast_mode.cpp#L112-L145)
+can expire when the caller leaves its autocast scope. Recording temporarily
+disables the cast cache, keeps the selected dtype, and restores the
+caller's cache setting at capture exit. This puts the cast inside the
+graph, including when a later call enters a fresh autocast scope.
+See the [mixed-backend benchmark](dispatch-benchmark.md) and
+[lifetime tests](../tests/source/test_forward_replay.py).
+
+### What the compiler knows
+
+The [refinement pass](source-refinement.md) distinguishes evidence established
+by the source at a read from evidence contributed by this request. A dominating
+`x.size(-1) == 64` fixes the reduction width even for a reusable library. An
+example input of shape `[4, 128, 64]` alone only suggests a shape. In the
+default mode a different call can still use the same masked tile, another
+legal reduction tile, or the original expression.
+
+Use **static** for a controlled serving environment: the requested accelerator
+and dependencies are present, the caller supplies the declared shapes and
+dtype on the active device, and inference runs without training, gradients,
+module overrides, hooks or autocast. Inputs are dense in the default memory
+format unless specified otherwise. The compiler tracks non-dense *internal*
+views separately and retains live sizes for operations such as prefill and
+decode. A static export fixes the dispatcher, not a CUDA toolkit or a
+particular device binary; Triton or NVRTC can still compile on the first call.
+Use the default mode for a reusable model which also sees CPU calls, gradients,
+new layouts or parameter changes. See the [weight lifetime](source-weights.md)
+for checkpoint reload and the [region ABI](graph-fusion.md#what-survives-a-warm-call)
+for the difference between binding and launching.
+
+Both `compile_files` and `from_ir` take `dispatch` and `instrument_dispatch`.
+These options change publication, so switching them can reuse the same
+source session, input program and linkage. `deployment.device_regions`
+lists the actual entry, input expressions, ordered logical launches, physical
+kernel IDs and `folded` decisions. The same kernel ID can appear twice when
+two launches share executable code. An empty list means the selected source
+has no generated device launches; an ordinary PyTorch optimization can still
+be active.
 
 The exported application keeps its existing PyTorch dependency. PyTorch-only
 exports run independently of Proofline. Explicit generated kernels use the
@@ -200,6 +305,25 @@ the modeled cuts, and allocator reservation have separate lifetimes. An
 unpriced region is reported as such. The budget is an optimization query on
 those costs, not a process-wide allocator limit. For a real capacity decision,
 see the [fixed-budget training sweep](../benchmarks/community/README.md#capacity-under-a-common-measured-allocation-cap).
+
+## Which helper calls survive fusion?
+
+Consider a weighted RMSNorm whose `forward` calls `self._norm(x.float())`,
+casts back to the input dtype and applies a gain. When the selected kernel
+absorbs that call, the [publisher](../cpp/src/transformation/deployment_context.cpp)
+keeps the Python method available for fallback and direct use. Only the
+weighted kernel needs a binding. The helper's decision records
+`selected: original`, `calls: 0` and the reason. Its workspace, generated
+helpers and private GPU code drop out of the installed plan.
+
+Each selected implementation identifies the original call edges it consumes.
+The publisher follows the remaining edges from the linked entries and
+explicitly pinned definitions, including through recursive groups. A second
+use of the same helper keeps its implementation live; its call count reflects
+the remaining uses. A library query treats each linked root as independently
+callable. This distinction also applies to callees in other files. The
+[export examples](../tests/source/test_deployment_liveness.py) exercise the
+fallback, shared use, library and pinned choices.
 
 ## Reuse a semantic image or a measurement
 

@@ -193,7 +193,21 @@ private:
         const std::string name = operation(op);
         const Effect effect = name == "in" || name == "not_in" ? Effect::Host : Effect::Pure;
         Attributes attrs;
-        if (std::ranges::all_of(inputs, [&](Id id) { return host_scalar(id); }))
+        // Even with an unranked operand, comparisons of torch.dtype and
+        // torch.layout are host predicates, not tensor launch candidates.
+        const bool metadata =
+            (name == "eq" || name == "ne") && std::ranges::any_of(inputs, [&](Id id) {
+                const Term& input = term(id);
+                return input.op == "dtype"
+                       || input.op == "layout"
+                       || input.op == "device"
+                       || input.op == "shape"
+                       || (input.op == "size" && input.inputs.size() == 1)
+                       || input.op == "shape_sequence";
+            });
+        if (metadata || name == "is" || name == "is_not" || std::ranges::all_of(inputs, [&](Id id) {
+                return host_scalar(id);
+            }))
             attrs["value_kind"] = "scalar";
         return emit(node, name, std::move(inputs), effect, std::move(attrs));
     }
@@ -236,6 +250,8 @@ private:
                 attrs["kernel"] = "triton";
             if (const Node* annotation = arg.child("annotation")) {
                 attrs["annotation"] = source(*annotation);
+                if (const auto target = resolve(*annotation); !target.empty())
+                    attrs["annotation_target"] = target;
                 const auto type = annotation->dotted();
                 if (type == "int" || type == "float" || type == "str" || type == "bool")
                     attrs["value_kind"] = "scalar";
@@ -285,6 +301,16 @@ private:
             term(value).receiver = self_;
             return value;
         }
+        if (attr == "is_cuda"
+            || attr == "layout"
+            || (attr == "type" && term(object).op == "device"))
+            return emit(
+                node,
+                attr == "type" ? "device_type" : attr,
+                {object},
+                Effect::Pure,
+                {{"value_kind", "scalar"}}
+            );
         if (attr == "shape" || attr == "dtype" || attr == "device" || attr == "ndim")
             return emit(node, attr, {object});
         if (attr == "T" || attr == "mT" || attr == "real" || attr == "imag" || attr == "data") {
@@ -759,9 +785,41 @@ private:
         Effect effect = Effect::Opaque;
         std::optional<Id> alias;
         std::vector<Id> writes;
-        if (c.tensor) {
+        if (!dynamic
+            && keywords.empty()
+            && c.inputs.size() == 1
+            && (builtin(node, "tuple") || builtin(node, "list") || c.target == "torch.Size")
+            && (term(c.inputs.front()).op == "shape"
+                || (term(c.inputs.front()).op == "size"
+                    && term(c.inputs.front()).inputs.size() == 1)
+                || (c.target == "torch.Size"
+                    && (term(c.inputs.front()).op == "tuple"
+                        || term(c.inputs.front()).op == "list")))) {
+            if (builtin(node, "tuple") || builtin(node, "list"))
+                c.target = builtin(node, "tuple") ? "builtins.tuple" : "builtins.list";
+            c.op = "shape_sequence";
+            effect = Effect::Pure;
+        } else if (
+            !dynamic
+            && keywords.empty()
+            && c.inputs.size() == 2
+            && (builtin(node, "isinstance") || c.target == "builtins.isinstance")
+            && (term(c.inputs[1]).op == "global" || term(c.inputs[1]).op == "attribute")
+            && term(c.inputs[1]).target == "torch.Tensor"
+        ) {
+            // Preserve the type operand and its source site. Local rebinding of
+            // either the builtin or Tensor leaves an ordinary Python call.
+            c.op = "is_tensor";
+            c.target = "builtins.isinstance";
+            c.attributes["value_kind"] = "scalar";
+            effect = Effect::Pure;
+        } else if (c.tensor) {
             c.op = c.tensor->name;
             effect = c.tensor->effect;
+            if (c.op == "is_tensor"
+                || c.op == "is_contiguous"
+                || (c.op == "size" && c.inputs.size() == 2 && !dynamic))
+                c.attributes["value_kind"] = "scalar";
             const Suite args = node.children("args");
             if (c.tensor->inplace_slot && args.size() > *c.tensor->inplace_slot)
                 inplace = args[*c.tensor->inplace_slot];
@@ -843,6 +901,11 @@ private:
 
     Id
     getitem(const Node& node, Id aggregate, Id index, Attributes attrs) {
+        const Term& base = term(aggregate);
+        if ((base.op == "shape" || base.op == "size")
+            && base.inputs.size() == 1
+            && term(index).op != "slice")
+            attrs["value_kind"] = "scalar";
         const Id id = emit(node, "getitem", {aggregate, index}, Effect::Pure, std::move(attrs));
         term(id).alias = aggregate;
         return id;
@@ -997,14 +1060,22 @@ private:
             term(id).target = target;
             return id;
         }
-        if (kind == "Constant")
-            return emit(
-                node,
-                "constant",
-                {},
-                Effect::Pure,
-                {{"value", source(node)}, {"kind", std::string(node.text("value_type"))}}
-            );
+        if (kind == "Constant") {
+            Attributes attrs{
+                {"value", source(node)},
+                {"kind", std::string(node.text("value_type"))}
+            };
+            // Preserve the original spelling, and reuse CPython's decoded
+            // value for e.g. 1_024, 0x40 and concatenated device names.
+            const std::string_view value = node.text("value");
+            const std::string_view spelling = attrs.at("value");
+            if ((attrs.at("kind") == "int" && value != spelling)
+                || (attrs.at("kind") == "str"
+                    && spelling.size() >= 2
+                    && value != spelling.substr(1, spelling.size() - 2)))
+                attrs["decoded"] = value;
+            return emit(node, "constant", {}, Effect::Pure, std::move(attrs));
+        }
         if (kind == "Call")
             return call(node);
         if (kind == "Attribute")
@@ -1233,6 +1304,13 @@ private:
                     assign(target, result);
             } else if (kind == "Expr") {
                 expression(*stmt->child("value"));
+            } else if (kind == "Assert") {
+                const Id condition = expression(*stmt->child("test"));
+                // The message is lazy; it never runs on the continuation.
+                Attributes attrs;
+                if (const Node* message = stmt->child("msg"))
+                    attrs["message"] = source(*message);
+                emit(*stmt, "assert", {condition}, Effect::Host, std::move(attrs));
             } else if (kind == "Return") {
                 const Node* value = stmt->child("value");
                 const Id result = value ? expression(*value)

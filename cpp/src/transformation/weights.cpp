@@ -13,20 +13,48 @@ namespace {
 // their owning module, outside state_dict(). Eager writes have version
 // counters. An exported compiled graph uses the fixed-weight contract and
 // cache replacement on checkpoint load, train transitions and device moves.
-constexpr std::string_view lifetime = R"PY(
-# Only original parameters and buffers belong to the checkpoint.
-# Derived weights are per-instance snapshots for frozen inference.
-if hasattr(@P@torch.compiler, "is_compiling"):
-    @P@compiling = @P@torch.compiler.is_compiling
-else:
-    # PyTorch 2.2 predates the public compiler query.
-    from torch._dynamo import is_compiling as @P@compiling
-
+constexpr std::string_view owner_cache = R"PY(
+@P@legacy = not hasattr(@P@torch.compiler, 'is_compiling')
+@P@compiling = @P@torch._utils.is_compiling if @P@legacy else @P@torch.compiler.is_compiling
+@P@partition = hasattr(@P@torch.Tag, 'cudagraph_unsafe')
 
 def @P@reload(owner, incompatible_keys):
     owner.@P@cache.clear()
 
+def @P@snapshot(values, device):
+    if device != 'cuda' or not @P@partition:
+        return values
+    # Register once, only while tracing the first cold CUDA recipe.
+    from torch._dynamo.comptime import comptime
+    def register(_):
+        if not hasattr(@P@torch.ops.proofline_source, 'snapshot_v1'):
+            @P@torch.library.custom_op(
+                'proofline_source::snapshot_v1', @P@torch.clone, mutates_args=(),
+                schema='(Tensor input) -> Tensor', tags=(@P@torch.Tag.cudagraph_unsafe,),
+            ).register_fake(@P@torch.clone)
+    comptime(register)
+    # Only the cache owns this copy. Feeding it back into this iteration
+    # could make it a passthrough output of a later CUDA graph partition.
+    copy = @P@torch.ops.proofline_source.snapshot_v1.default
+    return tuple(copy(t) if @P@torch.is_tensor(t) else t for t in values)
 
+def @P@read(t):
+    if not (@P@partition and @P@torch.is_tensor(t) and t.is_cuda):
+        return t
+    # A shared module can read its own snapshot again in the cold graph.
+    # Consume its source instead. In a warm graph this is just an alias.
+    from torch._dynamo.comptime import comptime
+    view = @P@torch.ops.aten.alias.default(t)
+    def use_source(ctx):
+        dst = ctx.get_local('view').as_proxy().node
+        src = dst.args[0]
+        if src.op == 'call_function' and src.target == @P@torch.ops.proofline_source.snapshot_v1.default:
+            dst.replace_input_with(src, src.args[0])
+    comptime(use_source)
+    return view
+)PY";
+
+constexpr std::string_view eligibility = R"PY(
 def @P@eligible(owner, *layers):
     if owner.training:
         cache = getattr(owner, '@P@cache', None)
@@ -39,42 +67,72 @@ def @P@eligible(owner, *layers):
     if registry._global_forward_hooks or registry._global_forward_pre_hooks:
         return False
     for layer in layers:
-        if (layer.training or layer._forward_hooks or layer._forward_pre_hooks
-                or "forward" in layer.__dict__):
+        if layer.training or layer._forward_hooks or layer._forward_pre_hooks:
+            return False
+        # Dynamo 2.2 cannot inspect a module's instance dictionary.
+        if @P@legacy and @P@compiling():
+            if type(layer.forward) is not type(owner.forward):
+                return False
+        elif "forward" in layer.__dict__:
             return False
     return True
+)PY";
 
+// All static recipes take their owner first. Read its parameters only
+// when preparing a snapshot; regular forward calls consume the value.
+constexpr std::string_view frozen = R"PY(
+def @P@cached(owner, key, build, x, *args):
+    cache = getattr(owner, '@P@cache', None)
+    if cache is None:
+        owner.@P@cache = cache = {}
+        owner._load_state_dict_post_hooks['@P@reload'] = @P@reload
+    values = cache.get(key)
+    if values is not None:
+        return tuple(@P@read(t) for t in values) if @P@compiling() else values
+    device = x.device.type
+    if device == 'meta':
+        values = build(owner, *args)
+    else:
+        with @P@torch.no_grad(), @P@torch.autocast(device, enabled=False):
+            values = build(owner, *args)
+    cache[key] = @P@snapshot(values, device) if @P@compiling() else values
+    return values
+)PY";
 
+constexpr std::string_view live = R"PY(
 def @P@cached(owner, key, build, tensors, config):
     compiling = @P@compiling()
     cache = getattr(owner, '@P@cache', None)
     if cache is None:
         owner.@P@cache = cache = {}
         if compiling:
-            # A RemovableHandle mutates a process-wide counter. Dynamo can
-            # capture a module-local registration under a private key instead.
             owner._load_state_dict_post_hooks['@P@reload'] = @P@reload
         else:
             owner.register_load_state_dict_post_hook(@P@reload)
     entry = cache.get(key)
+    if entry is not None:
+        sources, options, dtype, device, previous, prepared = entry
+        if config == options and dtype == tensors[0].dtype and device == tensors[0].device:
+            if compiling and @P@legacy:
+                # Tensor identity is opaque to Dynamo 2.2; loads clear this entry.
+                return prepared
+            for i, t in enumerate(tensors):
+                if t is not sources[i] or (not compiling and (previous is None or
+                        (previous[i] is not None and t._version != previous[i]))):
+                    break
+            else:
+                return tuple(@P@read(t) for t in prepared) if compiling else prepared
     versions = None if compiling else tuple(
         t._version if t is not None and not t.is_inference() else None for t in tensors
     )
-    if entry is not None:
-        sources, options, dtype, device, previous, prepared = entry
-        if (config == options and dtype == tensors[0].dtype and device == tensors[0].device
-                and (compiling or previous == versions)
-                and all(a is b for a, b in zip(sources, tensors))):
-            return prepared
-    # A deployment may alternate autocast and full precision. Only the
-    # actual model operation should inherit the caller's autocast scope.
     device = tensors[0].device.type
     if device == "meta":
         prepared = build(tensors, config)
     else:
         with @P@torch.autocast(device, enabled=False):
             prepared = build(tensors, config)
-    cache[key] = (tensors, config, tensors[0].dtype, tensors[0].device, versions, prepared)
+    saved = @P@snapshot(prepared, device) if compiling else prepared
+    cache[key] = (tensors, config, tensors[0].dtype, tensors[0].device, versions, saved)
     return prepared
 )PY";
 
@@ -143,7 +201,7 @@ per_invocation(
 }
 
 void
-instantiate(const Context& context, Alternative& implementation) {
+instantiate(const Context& context, Alternative& implementation, Entry entry) {
     implementation.retention = Retention::Model;
     std::set<std::size_t> files;
     const auto bind = [&](std::size_t file, std::string& source) {
@@ -159,8 +217,17 @@ instantiate(const Context& context, Alternative& implementation) {
         files.insert(helper.file);
     }
     for (std::size_t file : files) {
-        auto& helper =
-            implementation.helpers.emplace_back(file, "weights.cache", std::string(lifetime));
+        const bool fixed = context.settings.dispatch == Dispatch::Static;
+        if (!fixed && entry == Entry::Local) {
+            auto& eligible = implementation.helpers
+                                 .emplace_back(file, "weights.eligible", std::string(eligibility));
+            bind(file, eligible.source);
+        }
+        auto& helper = implementation.helpers.emplace_back(
+            file,
+            "weights.cache",
+            std::string(owner_cache) + std::string(fixed ? frozen : live)
+        );
         bind(file, helper.source);
     }
 }
@@ -179,7 +246,7 @@ weights(const Context& context) {
         weights_detail::pack(context, result);
     for (Family& family : result)
         for (auto& candidate : family.alternatives)
-            weights_detail::instantiate(context, candidate);
+            weights_detail::instantiate(context, candidate, weights_detail::Entry::Local);
     return result;
 }
 

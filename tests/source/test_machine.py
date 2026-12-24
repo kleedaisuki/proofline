@@ -294,6 +294,9 @@ def test_shape_only_dispatch_uses_paired_peaks_in_the_published_model(
     _, source = _compile(
         tmp_path, None, gpu="h100", memory_budget="1KiB", profile=profile
     )
+    text: str = source.read_text(encoding="utf-8")
+    assert "def gemm(" not in text and "lru_cache" not in text
+    assert "m, k, n, p" in text and "batch, m, k, n, p" in text
     layer: Any = runpy.run_path(str(source))["Project"]()
     rng: Any = torch.Generator().manual_seed(188)
     a: Any = torch.randn(8, 64, generator=rng)
@@ -331,7 +334,11 @@ class Project(torch.nn.Module):
     def forward(self, x, a, b, y, c, d):
         return (x @ a) @ b, y @ (c @ d)
 """
-    _, shared = _compile(tmp_path / "shared", None, source=program, gpu="h100")
+    _, default = _compile(tmp_path / "default", None, source=program, gpu="h100")
+    assert default.read_text(encoding="utf-8") == program
+    _, shared = _compile(
+        tmp_path / "shared", None, source=program, gpu="h100", dispatch="adaptive"
+    )
     assert shared.read_text(encoding="utf-8").count("def gemm(rows:") == 1
     _, specialized = _compile(
         tmp_path / "specialized",
@@ -345,6 +352,7 @@ class Project(torch.nn.Module):
             }
         },
     )
+    assert specialized.read_text(encoding="utf-8") == program
     layer: Any = runpy.run_path(str(specialized))["Project"]()
     rng: Any = torch.Generator().manual_seed(519)
     x: Any = torch.randn(32, 8, generator=rng)
@@ -366,3 +374,113 @@ class Project(torch.nn.Module):
         },
     )
     assert reference.read_text(encoding="utf-8") == program
+
+
+def test_linked_chains_dispatch_on_prepriced_shapes_once(tmp_path: Path) -> None:
+    torch: Any = pytest.importorskip("torch")
+    source: str = """import torch
+class Chain(torch.nn.Module):
+    def forward(self, x, a, b):
+        return (x @ a) @ b
+
+class Project(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.chain = Chain()
+    def forward(self, x, y, z, a, b):
+        return self.chain(x, a, b), self.chain(y, a, b), self.chain(z, a, b)
+"""
+    shapes: dict[str, list[int]] = {
+        "x": [2, 8],
+        "y": [128, 8],
+        "z": [4, 64, 8],
+        "a": [8, 64],
+        "b": [64, 8],
+    }
+    site: str = "model.Chain.forward:5"
+    profile: dict[str, Any] = {
+        "choices": {
+            site: "original",
+            site + "@128,8,64,8": "reassociate",
+            site + "@256,8,64,8": "reassociate",
+        }
+    }
+    _, path = _compile(
+        tmp_path / "finite", shapes, source=source, gpu="h100", profile=profile
+    )
+    text: str = path.read_text(encoding="utf-8")
+    assert text.count("(a.shape, b.shape, c.shape)") == 1
+    assert "def gemm(" not in text and "lru_cache" not in text
+    assert "(4, 64, 8)" in text and "(128, 8)" in text
+    layer: Any = runpy.run_path(str(path))["Project"]()
+    rng: Any = torch.Generator().manual_seed(941)
+    a: Any = torch.randn(8, 64, generator=rng)
+    b: Any = torch.randn(64, 8, generator=rng)
+    # A new broadcast prefix with the same flattened row count misses
+    # the finite table. The choice follows shapes, not call-site order.
+    args: list[Any] = [
+        torch.randn(*dims, generator=rng) for dims in ([4, 64, 8], [256, 8], [128, 8])
+    ]
+    for i, result in enumerate(layer(*args, a, b)):
+        x: Any = args[i]
+        expected: Any = (x @ a) @ b if i == 1 else x @ (a @ b)
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+    _, static = _compile(
+        tmp_path / "static",
+        shapes,
+        source=source,
+        dispatch="static",
+        gpu="h100",
+        profile=profile,
+    )
+    assert static.read_text(encoding="utf-8") == source
+    _, one = _compile(
+        tmp_path / "one",
+        shapes,
+        source=source,
+        dispatch="static",
+        gpu="h100",
+        profile={"choices": {site: "reassociate"}},
+    )
+    assert "return (x @ (a @ b))" in one.read_text(encoding="utf-8")
+
+
+def test_guarded_product_uses_lexical_shape_for_static_pricing(tmp_path: Path) -> None:
+    source: str = _PROGRAM.replace(
+        "        return (x @ a) @ b",
+        """        if x.ndim == 2:
+            if x.shape[0] == 128:
+                if x.shape[1] == 8:
+                    return (x @ a) @ b
+        return (x @ a) @ b""",
+    )
+    _, path = _compile(
+        tmp_path, {"a": [8, 64], "b": [64, 8]}, source=source, dispatch="static"
+    )
+    assert path.read_text(encoding="utf-8") == source.replace(
+        "(x @ a) @ b", "(x @ (a @ b))", 1
+    )
+
+
+def test_generic_prices_can_leave_just_the_work_comparison(tmp_path: Path) -> None:
+    torch: Any = pytest.importorskip("torch")
+    _, path = _compile(
+        tmp_path,
+        None,
+        gpu="h100",
+        profile={
+            "dispatch_us": 2,
+            "measurements": {_SITE: {"original": 10, "work": 6, "reassociate": 9}},
+        },
+    )
+    text: str = path.read_text(encoding="utf-8")
+    assert "def gemm(" not in text and "def resolve(" not in text
+    layer: Any = runpy.run_path(str(path))["Project"]()
+    rng: Any = torch.Generator().manual_seed(941)
+    a: Any = torch.randn(8, 64, generator=rng)
+    b: Any = torch.randn(64, 8, generator=rng)
+    for rows in (2, 128):
+        x: Any = torch.randn(rows, 8, generator=rng)
+        expected: Any = x @ (a @ b) if rows == 128 else (x @ a) @ b
+        torch.testing.assert_close(layer(x, a, b), expected, atol=0, rtol=0)

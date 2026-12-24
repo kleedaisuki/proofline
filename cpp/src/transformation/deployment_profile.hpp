@@ -27,6 +27,11 @@ public:
     }
 
     [[nodiscard]] bool
+    pinned_definition() const {
+        return target_.choices.contains(site_) || target_.choices.contains(group_);
+    }
+
+    [[nodiscard]] bool
     calibrated() const {
         return lookup(target_.measurements) || lookup(target_.peak_measurements);
     }

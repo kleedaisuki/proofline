@@ -84,7 +84,11 @@ CASES: dict[str, Frame] = {
 def _publish(
     frame: Frame, folder: Path, profile: Record, **query: Any
 ) -> tuple[Record, Record]:
-    files: Record = deploy._export(frame, folder, "torch", "", profile, **query)
+    # Compare strip schedules against an unchanged source baseline. The
+    # optional --graphs pass owns the separate capture and its private pool.
+    files: Record = deploy._export(
+        frame, folder, "torch", "", profile, cuda_graphs=False, **query
+    )
     plan: Record = programs._read(folder / "plan.json")["deployment"]
     return files, plan
 

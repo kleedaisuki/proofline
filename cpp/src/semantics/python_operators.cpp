@@ -25,6 +25,8 @@ inplace_slot(std::string_view name) {
 
 std::optional<Operator>
 torch_operator(std::string_view target, bool method) {
+    if (!method && target == "torch.is_tensor")
+        return Operator{"is_tensor"};
     constexpr std::string_view functional = "torch.nn.functional.";
     const bool is_functional = target.starts_with(functional);
     if (!method) {

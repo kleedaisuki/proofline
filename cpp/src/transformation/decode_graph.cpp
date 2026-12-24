@@ -9,12 +9,11 @@ graph_runtime(std::string_view prefix, std::string_view dtype) {
     std::string source = R"PY(
 import threading as @P@threading
 
-@P@capture = @P@threading.Lock()
 @P@streams = @P@threading.local()
 if hasattr(@P@torch.compiler, 'is_compiling'):
     @P@compiling_decode = @P@torch.compiler.is_compiling
 else:
-    from torch._dynamo import is_compiling as @P@compiling_decode
+    @P@compiling_decode = @P@torch._utils.is_compiling
 
 
 def @P@arena(cuda, device, request):
@@ -29,11 +28,8 @@ def @P@arena(cuda, device, request):
     # owns no model data and is never replayed. Each overlapping request
     # gets its own arena on this thread's capture stream.
     keeper = cuda.CUDAGraph()
-    keeper.capture_begin(capture_error_mode="thread_local")
-    try:
+    with @P@capture(keeper):
         @P@torch.empty((), device=device).zero_()
-    finally:
-        keeper.capture_end()
     pools.append((keeper, weakref.ref(request)))
     return keeper.pool()
 
@@ -43,7 +39,8 @@ class @P@@CLASS@(@P@Decode):
         super().__init__(owner, prompt, steps, window)
         self.stream = self.graph = self.bias = None
         self.enabled = False
-        if not (self.active and prompt.is_cuda and self.capacity - prompt.size(1) >= 3):
+        if not (self.active and prompt.is_cuda and @P@torch.version.cuda
+                and self.capacity - prompt.size(1) >= @GROWTH@):
             return
         if @P@compiling_decode():
             return
@@ -139,14 +136,10 @@ class @P@@CLASS@(@P@Decode):
                 output = self._advance(owner)
             else:
                 if self.graph is None:
-                    with @P@capture:
-                        self.graph = cuda.CUDAGraph()
-                        pool = @P@arena(cuda, tokens.device, self)
-                        self.graph.capture_begin(pool=pool, capture_error_mode="thread_local")
-                        try:
-                            self.logits = self._advance(owner)
-                        finally:
-                            self.graph.capture_end()
+                    self.graph = cuda.CUDAGraph()
+                    pool = @P@arena(cuda, tokens.device, self)
+                    with @P@capture(self.graph, pool):
+                        self.logits = self._advance(owner)
                 self.graph.replay()
                 # The author may retain a score for more than one iteration.
                 output = self.logits.clone()
@@ -155,6 +148,7 @@ class @P@@CLASS@(@P@Decode):
         return output
 )PY";
     const bool half = dtype == "fp16" || dtype == "bf16";
+    source.replace(source.find("@GROWTH@"), 8, std::to_string(graph_min_growth));
     source.replace(source.find("@CLASS@"), 7, half ? "MaskedDecode" : "GraphDecode");
     // FlashAttention's variable-length interface separates fixed storage
     // offsets from the device-side valid length. See attention.cu in
@@ -166,10 +160,10 @@ class @P@GraphDecode(@P@MaskedDecode):
     flash = None
 
     def reserve(self, tensor):
-        if tensor.dtype in (@P@torch.float16, @P@torch.bfloat16):
+        if self.enabled and tensor.dtype in (@P@torch.float16, @P@torch.bfloat16):
             # Physical [batch, capacity, group, width] lets the variable-
             # length kernel read all slots without packing the live prefix.
-            return @P@Decode.reserve(self, tensor)
+            return tensor.new_zeros((tensor.size(0), self.capacity, *tensor.shape[2:]))
         return super().reserve(tensor)
 
     def discard(self):

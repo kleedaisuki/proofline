@@ -505,7 +505,7 @@ def _replay_summary(rows: Record) -> list[str]:
             "process total for the shape. A separate profiler call counts actual cudaGraphLaunch events."
         ),
         "",
-        "| Shape | Eager | P | C | P+C | C / P+C launches | Private KiB | Max abs | Top-1 matched |",
+        "| Shape | Eager | P | C | P+C | P / C / P+C launches | Private KiB | Max abs | Top-1 matched |",
         "|---|---:|---:|---:|---:|---|---:|---:|---:|",
     ]
     for name, row in rows.items():
@@ -514,7 +514,7 @@ def _replay_summary(rows: Record) -> list[str]:
             f"{arms[k]['warm']['increment_bytes'] / 1024:,.1f}" for k in ROUTES
         )
         launches_seen: str = " / ".join(
-            str(arms[k]["profile"]["graph_launches"]) for k in COMPILED
+            str(arms[k]["profile"]["graph_launches"]) for k in ROUTES[1:]
         )
         checks: list[Record] = [arms[k]["accuracy"] for k in ROUTES[1:]]
         error: float = max(r["max_abs"] for r in checks)

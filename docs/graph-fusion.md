@@ -82,34 +82,84 @@ deployment site string instead of the rule to select one occurrence.
    single evaluation of an external expression, rewrites internal uses
    and removes private assignments as a group. A reassociated product
    supplies its two new operand expressions directly to a fused epilogue.
-   The accompanying [runtime](../cpp/src/transformation/graph_fusion_runtime.cpp)
-   binds a deduplicated Triton or CUDA implementation beside the edited
-   module. Both the project and the patch carry that file. The Python
-   project runs independently of Proofline and FX. Inspect
-   `module._proofline_gpu.proofline_dispatch_stats()` with the usual
-   generated name to distinguish launch hits from reference execution.
+   The [region linker](../cpp/src/transformation/dispatch_regions.cpp)
+   works on the **selected** edits, with their ordered ports still attached.
+   Source reachability runs first: an inner helper can remain callable from
+   a Python fallback without bringing another GPU binding into the package.
+   Identical launch programs share a physical kernel in the sibling module.
+   Both the project and the patch carry that file; the deployed Python
+   imports neither Proofline nor FX.
 
 Use the PyTorch/Inductor backends to leave kernel choice to the framework.
 Auto deployment considers generated kernels for priced NVIDIA inference.
-Explicit Triton/CUDA can bind symbolic domains, with runtime shape and
-layout dispatch. A gradient-requiring call and an enclosing `torch.compile`
-see the reference computation. Warm a specialization before CUDA graph
-capture. The training activation plan is a separate choice from this
-inference kernel cut.
+The [execution contract](source-deployment.md#what-the-compiler-knows)
+controls which runtime decisions an explicit GPU export keeps.
 
 ## What survives a warm call
 
-The static export splits binding from launch. On the first valid call it
-chooses the tile, compiles, launches once and caches the executable and
-allocation geometry. Repeated calls supply new tensor addresses, the live
-epsilon if any, a fresh output and the current stream. The per-site cache
-holds 64 specializations. A shape lookup predicts a hit; when available,
+The boundary is the largest consecutive group of supported pure assignments
+and tuple/return expressions whose input bindings can be read together. A
+branch, write, intervening Python statement or observable operand evaluation
+can create another boundary. In the example above a materialized producer
+and its two consumers can use one region, not three dispatchers. The launch
+order and physical kernel IDs in `deployment.device_regions` distinguish
+bundling from fusion. A packed Linear entry checks the owner and producers
+before computing the activation; a device miss uses the same activation.
+
+[Native specialization](../cpp/src/transformation/dispatch_specialization.cpp)
+uses [source proofs and workload facts](source-refinement.md) to prune
+unreachable kernel domains, choose tiles, and determine the remaining tensor
+ABI. [Code generation](../cpp/src/transformation/dispatch_codegen.cpp)
+substitutes the dimensions of intermediate results into the downstream
+requirements. A mismatch at the last consumer costs zero device launches.
+Only after the entire domain matches does the cold path launch each kernel
+once and retain the ordered executable schedule.
+
+* **Static** calls the target launcher directly. A fixed-width reduction
+  and an affine view can pass literal geometry into the device program.
+  Single-shape products receive literal tiles. When a selected decode or
+  row-demand rewrite changes the rows reaching a product, the launcher
+  binds its tile with the executable, without a region dispatcher.
+* **Multiversion** has one lookup on the live inputs of the region. It
+  retains the last schedule for each of up to eight first-input shapes.
+  Ordinary masked pointwise grids can reuse a workload-selected tile.
+  Open row widths, matrix row counts and paired rotary extents select
+  from the target's finite tile table on a miss.
+* **Adaptive** also selects tile size by the actual extent on a miss. It
+  retains up to four schedules per shape for 64 first-input shapes, e.g.
+  alternating layouts. The hardware planner for a symbolic matrix chain
+  is a [separate decision](machine-plan.md).
+
+Each reuse supplies fresh tensor addresses, the live epsilon where present,
+fresh outputs and the current stream. **Static Triton** keeps up to eight
+bound grids per physical kernel. The key contains the device, operand types
+and alignments, and the dimensions and strides that contribute to the grid
+or its compiled arguments. This distinguishes Q from K even when their grid
+sizes coincide. A hit calls the bound launcher directly; a miss runs the
+selected kernel once through the [Triton JIT](https://github.com/triton-lang/triton/blob/v3.6.0/python/triton/runtime/jit.py)
+and retains only code and scalar geometry. The [binding test](../tests/source/test_static_launch.py)
+changes weights, epsilon, row count and input offset while retaining earlier
+outputs. [Launcher and tile controls](dispatch-ablation.md) measure these
+two effects separately on the earlier exports.
+
+In **multiversion** and **adaptive** modes a shape lookup predicts a hit;
 [PyTorch's native tensor checks](https://github.com/pytorch/pytorch/blob/v2.11.0/torch/csrc/dynamo/guards.cpp#L167-L219)
 confirm dispatch keys, size, stride, dtype, device and gradient metadata
-in one call. Execution mode and required pointer alignment are separate
-facts. Builds without that API still use the ordinary launch-domain checks.
-This keeps the artifact independent of the Proofline extension and does
-not invoke a graph tracer.
+in one call over the boundary inputs. Execution mode and required pointer
+alignment are separate facts. Where the API is absent the cold path remains
+available. Warm the region before CUDA graph capture. During capture a cold
+region, like an autograd call or an enclosing `torch.compile`, uses the
+original expression in the two reusable modes.
+
+The [support definitions](../cpp/src/transformation/dispatch_runtime.cpp)
+are linked on demand. Add `--instrument-dispatch` (Python:
+`instrument_dispatch=True`) to emit
+`module._proofline_gpu.proofline_dispatch_stats()` and
+`reset_proofline_dispatch_stats()` with the usual generated alias. Records
+are per logical launch: Q and K can share an entry and a kernel yet have
+different head counts in `hot_shapes`. Reset clears counts and the last
+path while preserving prepared schedules. Ordinary exports omit the
+statistics API, state, locks and recording calls entirely.
 
 * [Triton emission](../cpp/src/kernels/emit_triton.cpp) retains the compiled
   grid on 3.3+ in the 3.x series. The 3.6.0 NVIDIA path can bind the
@@ -126,6 +176,105 @@ not invoke a graph tracer.
 These are different costs. As [PyGraph](https://arxiv.org/abs/2503.19779)
 illustrates, replay can amortize submission across a GPU graph. It cannot
 tell us the per-call price paid by a user running ordinary eager Python.
+
+### From five bindings to three regions
+
+On 2026-12-24 the Stories260K source from the
+[community fixture](../benchmarks/community/fixtures.py) was exported on
+an RTX 3070 Ti Laptop (PyTorch 2.11.0+cu128, Triton 3.6.0), comparing
+`feecac7` with this source path. The same [decode workload](../benchmarks/community/decode.py)
+used a batch of eight 448-token prompts, 32 new tokens, FP32, numerical
+semantics, frozen weights, the local NVIDIA pilot profile and automatic
+selection including the packed FFN. These are counts in the generated GPU
+sibling, not execution-time measurements:
+
+| Export | Dynamic selection entries | Physical Triton definitions | Python lines | Bytes |
+|---|---:|---:|---:|---:|
+| Previous default | 5 | 4 | 895 | 37,632 |
+| Multiversion | 3 | 3 | 497 | 20,388 |
+| Static | 0 | 3 | 89 | 4,629 |
+
+Three different mechanisms account for the difference:
+
+1. The weighted RMSNorm in `forward` absorbs its helper. Only one
+   normalization kernel is live; the original Python helper remains.
+2. Q and K are separate rotations with different numbers of heads. They
+   share one regional selection over six distinct inputs and one physical
+   executable. The fixed-rank ABI encodes the two broadcast axes while
+   supplying live token counts and strides. The same module runs both the
+   448-token prefill and one-token decode.
+3. For the packed FFN, the linked inner width is 172 and the output width
+   is 64. The direct launcher uses a 344-element row pitch for its two
+   panels. `M` remains live. The first call no longer chooses the feature
+   dimensions, the tile, or the number of pipeline stages.
+
+In all four new configurations (including adaptive and instrumented
+multiversion), the CUDA graph inventory for a prefill contained 11 weighted
+normalizations, 10 rotations and 5 packed FFN launches out of 88 total.
+Greedy generation and sampling at seed 1224 each matched 256/256 new
+tokens, including 30 graph replays per request. Counts in a CUDA graph
+and calls to the Python instrumented entry are different quantities.
+The [rotary](../tests/source/test_rotary_fusion.py),
+[Linear](../tests/source/test_linear_fusion.py) and
+[region](../tests/source/test_dispatch_regions.py) cases isolate the three
+boundaries with smaller examples.
+
+### Prefill and decode can share code without sharing geometry
+
+The [target table](../cpp/src/kernels/codegen.cpp) uses the product's row
+count M, independent of K, the packed pitch and the output width N. For
+Triton, the block edge and warp count are (16, 2) through M=16, (32, 4)
+through M=32 and (64, 4) above that. In Stories260K, M is 3,584 for a full
+8×448 prefill but 8 for the last prefill layer and every 8×1 decode step.
+The [paired request experiment](dispatch-ablation.md) found that 156 of
+160 launches used the small domain. An always-64 tile covers them, but
+most work is masked. Both sizes keep the single-stage prelude.
+
+The [region linker](../cpp/src/transformation/dispatch_regions.cpp) propagates
+the selected row-changing rewrites down their existing call edges. A fixed
+row count from the source still folds; a linked prefill shape alone cannot
+fix M across a generation. The [static launcher](../cpp/src/kernels/emit_triton.cpp)
+chooses the tile after a binding miss and retains the resulting grid and
+runner. RMSNorm instead depends on the trailing width, 64 in both phases.
+
+### A fixed row width and a padded tile
+
+The logical width controls row addressing and the reduction. A launch tile
+only controls how much work a block can cover. For a known width of 37,
+[Triton](../cpp/src/kernels/emit_triton.cpp) launches 64 lanes of logical
+work, masks columns 37–63, and divides the RMS sum by 37.
+[CUDA](../cpp/src/kernels/emit_cuda.cpp) uses a constant loop bound and
+allocates a static shared row of 37 floats. Both launch `numel // 37`
+blocks, so the batch and sequence lengths can still vary. Both omit the
+width argument from the kernel and any bound launch; broadcast spans and
+a live epsilon retain their own slots. A static export with a completely
+open reduction width retains the general PyTorch implementation: one
+fixed block cannot cover an arbitrarily wide row. In multiversion mode
+the same input can select a target reduction tile at entry.
+
+On 2026-12-24 UTC, direct and bound launches on an RTX 3070 Ti Laptop
+matched PyTorch 2.11.0+cu128 for FP32 softmax and broadcast-add RMSNorm
+with shapes `(2, 3, W)` at fixed W=37 and W=8192 and dynamic W=37.
+The [emission regression](../cpp/tests/kernels/emission.cpp) also checks
+the Triton dynamic-epsilon ABI for a fused broadcast.
+
+### Folding a non-dense address
+
+The default static input contract is dense; this says nothing about internal
+views. For `z = x.transpose(-2, -1)` on a dense `[7, 37]` input, the
+logical tensor `z` has shape `[37, 7]` and element strides `[1, 37]`.
+A logical output offset `i` therefore reads `i // 7 + (i % 7) * 37`,
+not `i`. The [shared address projection](../cpp/src/kernels/emission.cpp)
+folds contiguous runs, singleton dimensions and broadcast axes directly
+into Triton/CUDA code. A slice's starting displacement already belongs
+to the tensor pointer. For a matrix tile, row and column coordinates
+already exist and can be used without flattening and unflattening them.
+
+Only the static contract consumes `dense_input_strides`. A view whose
+physical map remains symbolic can be converted at the affected port
+instead. Reusable code keeps the actual stride in its region domain.
+Compare the [source-to-device cases](../tests/source/test_dispatch_views.py)
+with the [operator inference](../cpp/src/semantics/refinement_strides.cpp).
 
 ### A two-output cut with real strides
 
@@ -176,6 +325,20 @@ now has at most ceil(M/B) × ceil(N/B) independent workgroups. A narrow
 output can idle most of the machine. The planner accounts separately for
 repeated scalar work, cache requests, DRAM traffic and the matrix path.
 They are estimates, not device counters.
+
+**Pipeline storage.** On 2026-12-24 UTC, the Stories260K prefill on an RTX
+3070 Ti Laptop (PyTorch 2.11.0+cu128, Triton 3.6.0) exposed a second
+dimension of the launch plan. Packing the two SiLU-gate inputs into a
+single pointer still issues two independent panel loads. At M=3584, K=172,
+N=64, a 64-wide FP32 tile with three [software pipeline stages](https://triton-lang.org/main/python-api/generated/triton.Config.html)
+required 112 KiB of shared memory per block, above the 99 KiB limit.
+The [emitter and cost model](../cpp/src/kernels/emission_internal.hpp)
+use a single stage for tile-local preludes, so the scalar producer feeds
+the dot directly. The same tile required 32 KiB in FP32 and 16 KiB in
+FP16/BF16. FP32 preludes with one through four tensor inputs all used
+32 KiB. Plain products keep their three-stage schedule. The [resource
+boundary test](../cpp/tests/transformation/graph_fusion.cpp) checks
+eligibility at the two-panel capacity and one byte below it.
 
 **A tiled prelude can run just once.** The [native regression](../cpp/tests/transformation/graph_fusion.cpp)
 checks the selected tile boundary and the first column beyond it. For

@@ -3,12 +3,14 @@
 #include "source_syntax.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <set>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace proofline::transformation::deploy {
 namespace {
@@ -56,9 +58,17 @@ struct Definition {
 struct Leaf {
     Id id;
     std::string spelling;
+    Id user;
 };
 
 using Leaves = std::vector<Leaf>;
+
+// A joined signature can hide several fully priced shapes. Keep only the
+// shapes selecting the alternate tree: the original is also the miss path.
+struct ChainOrders {
+    std::optional<bool> common;
+    std::set<std::string> alternatives;
+};
 
 // Cost evidence belongs to a deployment offer, not the identity of the
 // defining function. A shared definition can save work on several edges.
@@ -156,10 +166,16 @@ index_names(const Node& n, std::map<std::string_view, std::vector<const Node*>>&
 
 class Body {
 public:
-    Body(const Context& ctx, const semantics::Function& source, const tensor_ir::Function& ssa)
+    Body(
+        const Context& ctx,
+        const semantics::Function& source,
+        const tensor_ir::Function& ssa,
+        const semantics::FunctionFacts* facts
+    )
         : ctx_(ctx),
           source_(source),
           ssa_(ssa),
+          facts_(facts),
           prefix_(ctx.prefix(source.location.file)) {
         for (const Term& term : source.terms) {
             original_.emplace(term.id, &term);
@@ -178,6 +194,7 @@ private:
     const Context& ctx_;
     const semantics::Function& source_;
     const tensor_ir::Function& ssa_;
+    const semantics::FunctionFacts* facts_;
     const std::string prefix_;
     std::unordered_map<Id, const Term*> original_;
     std::unordered_map<Id, Definition> definitions_;
@@ -217,7 +234,7 @@ private:
         const rewrites::ProductOrders* orders
     );
     bool matrix(const Term& term) const;
-    std::optional<bool> edge_choice(Id root, const Leaves& leaves, Saving& saving) const;
+    ChainOrders edge_choice(Id root, Id child, const Leaves& leaves, Saving& saving) const;
     void dynamic(Families& out);
 };
 
@@ -346,6 +363,9 @@ Body::erase(const Edit& change, Families& out) {
             }))
             continue;
         removed.insert(stmt);
+        for (const Term& term : source_.terms)
+            if (contains(value->location, term.location) && ctx_.function(term.target))
+                alt.absorbed_calls.push_back(term.id);
         anchor = stmt->location;
         origins.push_back(id);
         alt.edits.push_back(syntax::remove(ctx_, *stmt));
@@ -497,6 +517,8 @@ Body::reuse(Id target, const Ids& duplicates, Families& out) {
         std::string replacement = render(id, values);
         if (!origin || replacement.empty())
             return;
+        if (const auto* site = definitions_.at(id).site)
+            alt.absorbed_calls.push_back(site->call);
         alt.edits.push_back({origin->location, std::move(replacement)});
     }
     if (!named && !values.replacements.contains(target))
@@ -520,6 +542,7 @@ Body::inline_call(const InlineSite& site, Families& out) {
     Alternative alt{"expanded", {{call->location, std::move(value)}}};
     alt.gain = 0.1;
     alt.reason = "Expose a pure tensor helper to its caller's fusion region";
+    alt.absorbed_calls.push_back(site.call);
     out.push_back({"inline", source_.symbol, call->location, {std::move(alt)}, {}, {site.call}});
 }
 
@@ -550,7 +573,7 @@ Body::collect(
             std::string value = operand(id, i, values);
             if (value.empty())
                 return false;
-            leaves.push_back({child, std::move(value)});
+            leaves.push_back({child, std::move(value), id});
             continue;
         }
         const auto start = leaves.size();
@@ -635,6 +658,9 @@ Body::reassociate(
     // Every tree contracts the same ordered occurrences (including aliases).
     // Source captures and removals are shared. Only the product slots differ.
     Family family{"reassociate", source_.symbol, origin->location, {}, {}, members};
+    for (const Id id : members)
+        if (const auto* site = definitions_.at(id).site)
+            common.absorbed_calls.push_back(site->call);
     const auto append = [&](const std::vector<compiler::Edge>& steps,
                             const Saving& saving,
                             const machine::Variant* extra) {
@@ -731,16 +757,21 @@ Body::reassociate(
     out.push_back(std::move(family));
 }
 
+std::optional<std::size_t>
+axis_size(std::string_view extent) {
+    std::size_t n{};
+    const char* end = extent.data() + extent.size();
+    const auto [p, ec] = std::from_chars(extent.data(), end, n);
+    return p == end && ec == std::errc{} ? std::optional{n} : std::nullopt;
+}
+
 bool
 concrete(const semantics::ValueType& type) {
-    if (!type.shape || type.shape->size() < 2)
-        return false;
-    return std::ranges::all_of(*type.shape, [](const std::string& extent) {
-        std::size_t n{};
-        const char* end = extent.data() + extent.size();
-        const auto [p, ec] = std::from_chars(extent.data(), end, n);
-        return p == end && ec == std::errc{};
-    });
+    return type.shape
+           && type.shape->size() >= 2
+           && std::ranges::all_of(*type.shape, [](const auto& axis) {
+                  return axis_size(axis).has_value();
+              });
 }
 
 bool
@@ -770,18 +801,37 @@ Body::matrix(const Term& term) const {
 // A joined axis can be symbolic although each direct caller supplied
 // concrete dimensions. Ask the same SSA planner for each set of facts.
 // One common answer needs no runtime dispatcher or cloned definition.
-std::optional<bool>
-Body::edge_choice(Id root, const Leaves& leaves, Saving& saving) const {
-    std::optional<bool> common;
+ChainOrders
+Body::edge_choice(Id root, Id child, const Leaves& leaves, Saving& saving) const {
+    ChainOrders orders;
     bool varies = false;
     semantics::Function projection;
-    for (const auto& site : ctx_.invocations(source_.symbol)) {
-        const auto types = semantics::edge_types(*site.summary, *site.edge);
-        if (std::ranges::any_of(leaves, [&](const Leaf& leaf) {
-                return !types.contains(leaf.id) || !concrete(types.at(leaf.id));
-            })) {
-            varies = true;
-            continue;
+    const auto price = [&](const Invocation* call) {
+        std::map<Id, semantics::ValueType> types;
+        if (call)
+            types = semantics::edge_types(*call->summary, *call->edge);
+        for (const auto& leaf : leaves) {
+            const auto& term = *definitions_.at(leaf.id).term;
+            auto& type = types.try_emplace(leaf.id, term.type).first->second;
+            if (concrete(type))
+                continue;
+            // Different ranks have no common symbolic axis to substitute.
+            // The edge still carries each actual argument's full shape.
+            if (call && term.op == "argument" && term.attributes.contains("name")) {
+                const auto& inputs = call->edge->inputs;
+                if (const auto arg = inputs.find(term.attributes.at("name")); arg != inputs.end())
+                    type = arg->second;
+            }
+            // A lexical guard may establish a shape only inside this block.
+            if (facts_ && !concrete(type)) {
+                const auto* use = facts_->refinements.at_use(leaf.user, leaf.id);
+                if (use)
+                    type = use->type;
+            }
+            if (!concrete(type)) {
+                varies = true;
+                return;
+            }
         }
         if (projection.terms.empty()) {
             projection = source_;
@@ -793,8 +843,18 @@ Body::edge_choice(Id root, const Leaves& leaves, Saving& saving) const {
                     term.effect = Effect::Pure;
                 }
         }
-        for (auto& term : projection.terms)
-            term.type = types.at(term.id);
+        for (auto& term : projection.terms) {
+            auto& type = types.try_emplace(term.id, term.type).first->second;
+            if ((term.id == child || term.id == root) && !concrete(type)) {
+                const std::array<semantics::TensorFacts, 2> inputs{
+                    semantics::TensorFacts{types.at(term.inputs[0])},
+                    semantics::TensorFacts{types.at(term.inputs[1])}
+                };
+                // A previous edge's result is not a declared shape.
+                type.shape = semantics::infer_tensor(Term{.op = term.op}, inputs).type.shape;
+            }
+            term.type = type;
+        }
         const auto body = tensor_ir::optimize_function(projection, ctx_.policy, ctx_.target);
         const auto selected = std::ranges::find_if(body.edits, [&](const Edit& edit) {
             return edit.action == Action::Reassociate
@@ -802,13 +862,34 @@ Body::edge_choice(Id root, const Leaves& leaves, Saving& saving) const {
                    && edit.before.front() == root;
         });
         const bool changed = selected != body.edits.end();
-        if (changed)
-            saving.add(body, *selected, site.count);
-        if (common && *common != changed)
+        if (changed) {
+            saving.add(body, *selected, call ? call->count : 1);
+            // Preserve each batch prefix; different broadcasts can have
+            // the same GEMM dimensions but opposite preferred associations.
+            std::string key;
+            for (const auto& leaf : leaves) {
+                key += key.empty() ? "((" : ", (";
+                bool first = true;
+                for (const auto& axis : *types.at(leaf.id).shape)
+                    key += (std::exchange(first, false) ? "" : ", ")
+                           + std::to_string(*axis_size(axis));
+                key += ")";
+            }
+            key += ")";
+            orders.alternatives.insert(std::move(key));
+        }
+        if (orders.common && *orders.common != changed)
             varies = true;
-        common = changed;
-    }
-    return varies ? std::nullopt : common;
+        orders.common = changed;
+    };
+    const auto calls = ctx_.invocations(source_.symbol);
+    if (calls.empty())
+        price(nullptr);
+    for (const auto& site : calls)
+        price(&site);
+    if (varies)
+        orders.common.reset();
+    return orders;
 }
 
 void
@@ -860,12 +941,22 @@ Body::dynamic(Families& out) {
             Substitution values;
             if (!collect(t.id, members, factors, alt, values) || factors.size() != 3)
                 continue;
+            // Both the chosen tree and its miss path spell the products
+            // directly. Pure product helpers disappear on either path.
+            for (const Id member : members)
+                if (definitions_.at(member).term->op == "call")
+                    alt.absorbed_calls.push_back(member);
             const auto& inner = *definitions_.at(child).term;
             const bool mm = t.target == "torch.mm" && inner.target == "torch.mm";
             const bool bmm = t.target == "torch.bmm" && inner.target == "torch.bmm";
-            bool symbolic = false, eligible = true;
+            bool symbolic = false, eligible = true, matrices = true;
             for (const auto& leaf : factors) {
                 const auto& type = definitions_.at(leaf.id).term->type;
+                const auto* known =
+                    facts_ ? facts_->invariants.at_use(leaf.user, leaf.id) : nullptr;
+                matrices &= known && known->rank == 2;
+                if (known && known->rank)
+                    eligible &= *known->rank >= 2;
                 symbolic |= !concrete(type);
                 eligible &= !type.layout.contains("sparse");
                 if (type.shape) {
@@ -876,8 +967,18 @@ Body::dynamic(Families& out) {
             if (!symbolic || !eligible)
                 continue;
             Saving saving;
-            const auto choice = edge_choice(t.id, factors, saving);
-            if (choice && !*choice)
+            const auto orders = edge_choice(t.id, child, factors, saving);
+            auto choice = orders.common;
+            const Dispatch dispatch = ctx_.settings.dispatch;
+            std::optional<std::string> predicate;
+            if (!choice && orders.alternatives.empty() && dispatch != Dispatch::Adaptive) {
+                predicate = machine::chain_predicate(ctx_.target, site, ctx_.policy, left);
+                if (predicate && predicate->empty())
+                    continue;
+                if (predicate == "True" && (mm || bmm || matrices))
+                    choice = true;
+            }
+            if (choice == false || (!choice && dispatch == Dispatch::Static))
                 continue;
             const auto span = original_.at(t.id)->location;
             std::string function;
@@ -896,7 +997,31 @@ Body::dynamic(Families& out) {
             if (choice) {
                 alt.name = "product_tree";
                 alt.edits.push_back({span, emit(!left, a, b, c)});
-                alt.reason = "All concrete call edges chose the same matrix tree";
+                alt.reason = "A single matrix tree covers the operand domain";
+            } else if (dispatch == Dispatch::Multiversion && !orders.alternatives.empty()) {
+                const std::string name = prefix_ + "chain_" + std::to_string(span.begin);
+                std::string code = "def "
+                                   + name
+                                   + "(a, b, c):\n"
+                                     "    if (a.shape, b.shape, c.shape) ";
+                if (orders.alternatives.size() == 1) {
+                    code += "== " + *orders.alternatives.begin();
+                } else {
+                    // CPython folds membership in a constant set into a
+                    // frozenset lookup, with no table construction per call.
+                    code += "in {\n";
+                    for (const auto& key : orders.alternatives)
+                        code += "        " + key + ",\n";
+                    code += "    }";
+                }
+                code += ":\n        return "
+                        + emit(!left, "a", "b", "c")
+                        + "\n    return "
+                        + emit(left, "a", "b", "c")
+                        + "\n";
+                alt.helpers.push_back({span.file, name, std::move(code)});
+                alt.edits.push_back({span, name + "(" + a + ", " + b + ", " + c + ")"});
+                alt.reason = "Select a precomputed product tree by linked operand shapes";
             } else {
                 if (saving.before == 0.)
                     alt.gain = 1.5;
@@ -907,10 +1032,12 @@ Body::dynamic(Families& out) {
                 if (machine::chain_has_profile(ctx_.target, site))
                     domain += "_" + std::to_string(span.begin);
                 const std::string selector = domain + "_left";
-                alt.helpers.push_back(
-                    {span.file, selector, machine::chain_dispatch(selector, ctx_.target, site)}
-                );
+                if (!predicate)
+                    alt.helpers.push_back(
+                        {span.file, selector, machine::chain_dispatch(selector, ctx_.target, site)}
+                    );
                 const std::string name = domain
+                                         + (matrices && !mm ? "_2d" : "")
                                          + (mm                 ? "_mm"
                                             : bmm              ? "_bmm"
                                             : function.empty() ? "_at"
@@ -921,37 +1048,45 @@ Body::dynamic(Families& out) {
                 // Shared weights collapse leading dimensions into GEMM
                 // rows. Distinct per-batch weights increase the batch
                 // count instead; conflating these changes the best tree.
-                if (!mm && !bmm)
-                    code +=
-                        "    if a.ndim < 2 or b.ndim < 2 or c.ndim < 2:\n"
-                        "        return "
-                        + original
-                        + "\n"
-                          "    rows, batch = a.shape[-2], 1\n"
-                          "    for extent in a.shape[:-2]:\n"
-                          "        batch *= extent\n"
-                          "    if b.ndim == c.ndim == 2:\n"
-                          "        rows, batch = rows * batch, 1\n"
-                          "    elif a.shape[:-2] != b.shape[:-2] or a.shape[:-2] != c.shape[:-2]:\n"
-                          "        return "
-                        + original
-                        + "\n";
-                code += "    if ";
-                code += (left ? std::string("not ") : std::string{})
-                        + selector
-                        + (mm || bmm ? "(a.shape[-2]" : "(rows")
-                        + ", a.shape[-1], b.shape[-1], c.shape[-1], "
-                        + (left ? "True" : "False")
-                        + (mm    ? ""
-                           : bmm ? ", a.shape[0]"
-                                 : ", batch")
-                        + "):\n"
-                        + "        return "
-                        + emit(!left, "a", "b", "c")
-                        + "\n"
-                        + "    return "
-                        + original
-                        + "\n";
+                if (!mm && !bmm && !matrices) {
+                    code += "    if a.ndim < 2 or b.ndim < 2 or c.ndim < 2:\n"
+                            "        return "
+                            + original
+                            + "\n";
+                    if (predicate == "True")
+                        code += "    if not (b.ndim == c.ndim == 2 or "
+                                "a.shape[:-2] == b.shape[:-2] == c.shape[:-2]):\n";
+                    else
+                        code += "    m, batch = a.shape[-2], 1\n"
+                                "    for extent in a.shape[:-2]:\n"
+                                "        batch *= extent\n"
+                                "    if b.ndim == c.ndim == 2:\n"
+                                "        m, batch = m * batch, 1\n"
+                                "    elif a.shape[:-2] != b.shape[:-2] or a.shape[:-2] != "
+                                "c.shape[:-2]:\n";
+                    code += "        return " + original + "\n";
+                }
+                if (predicate == "True") {
+                    code += "    return " + emit(!left, "a", "b", "c") + "\n";
+                } else {
+                    if (mm || bmm || matrices)
+                        code += bmm ? "    m, batch = a.shape[-2], a.shape[0]\n"
+                                    : "    m, batch = a.shape[-2], 1\n";
+                    code += "    k, n, p = a.shape[-1], b.shape[-1], c.shape[-1]\n";
+                    const std::string test = predicate ? *predicate
+                                                       : (left ? "not " : "")
+                                                             + selector
+                                                             + "(m, k, n, p, "
+                                                             + (left ? "True" : "False")
+                                                             + ", batch)";
+                    code += "    if "
+                            + test
+                            + ":\n        return "
+                            + emit(!left, "a", "b", "c")
+                            + "\n    return "
+                            + original
+                            + "\n";
+                }
                 alt.helpers.push_back({span.file, name, std::move(code)});
                 alt.edits.push_back({span, name + "(" + a + ", " + b + ", " + c + ")"});
                 alt.reason = "Select the matrix association from varying operand shapes";
@@ -1021,13 +1156,18 @@ ssa_source(const Context& ctx) {
     std::unordered_map<std::string_view, const semantics::Function*> functions;
     for (const auto& fn : ctx.linked.program.functions)
         functions.emplace(fn.symbol, &fn);
+    std::unordered_map<std::string_view, const semantics::FunctionFacts*> facts;
+    for (const auto& summary : ctx.linked.functions)
+        facts.emplace(summary.symbol, &summary);
     for (const auto& ssa : ctx.optimized.functions) {
         const auto fn = functions.find(ssa.symbol);
         if (fn == functions.end()
             || !fn->second->location.known()
             || !ctx.node(fn->second->location))
             continue;
-        Body(ctx, *fn->second, ssa).propose(out);
+        const auto summary = facts.find(ssa.symbol);
+        Body(ctx, *fn->second, ssa, summary == facts.end() ? nullptr : summary->second)
+            .propose(out);
     }
     return out;
 }

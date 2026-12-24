@@ -62,10 +62,13 @@ class Layer(nn.Module):
 """,
         inference=False,
     )
-    assert {"torch.hardswish", "torch.hardsigmoid", "torch.silu"} <= selected
+    assert {"torch.hardswish", "torch.silu"} <= selected
+    # Ramp is now reached only by the hook fallback of the fused parent.
+    assert "torch.hardsigmoid" not in selected
     expected: Any = source["Layer"]()
     actual: Any = target["Layer"]()
     x: Any = torch.tensor([-4.0, -3.0, -0.5, 0.0, 0.5, 3.0, 4.0], requires_grad=True)
+    torch.testing.assert_close(actual.project(x), expected.project(x))
     before: Any = expected(x)
     after: Any = actual(x)
     torch.testing.assert_close(before, after)

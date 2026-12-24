@@ -47,7 +47,7 @@ price(const Context& context, const Family& family) {
     const machine::Target& target = context.target ? *context.target : fallback;
     const SourceProfile profile(target, family);
     auto requested = profile.requested();
-    variants.front().modeled = family.original.has_value();
+    variants.front().modeled = family.original.has_value() && !family.time_unknown;
     for (const auto& choice : family.alternatives) {
         if (!requested && choice.requested)
             requested = choice.name;
@@ -286,7 +286,6 @@ schedule(const Context& context, Families& families, Plan& plan) {
         const Offer& offer = offers[index];
         auto& result = results[offer.family];
         auto& decision = result.decision;
-        decision.selected = offer.variant;
         result.retention = families[offer.family].alternatives[offer.variant - 1].retention;
         const auto& winner = decision.variants[offer.variant];
         if (decision.requested)

@@ -120,6 +120,12 @@ struct Affine {
 // Emit a site-local tensor recipe. Only the original tensors and scalar
 // configuration are observable in forward; recipe operations run on a miss.
 struct Recipe {
+    explicit Recipe(bool fixed)
+        : fixed(fixed) {}
+
+    // Static builders run inside the receiver and can name its fields
+    // directly. Live builders consume the snapshot inputs checked for reuse.
+    bool fixed;
     std::vector<std::string> tensors, config, guards;
     std::set<std::string> modules;
     std::string code;
@@ -127,6 +133,8 @@ struct Recipe {
 
     std::string
     tensor(const std::string& value) {
+        if (fixed)
+            return value;
         auto it = std::ranges::find(tensors, value);
         const auto index = it - tensors.begin();
         if (it == tensors.end())
@@ -136,6 +144,8 @@ struct Recipe {
 
     std::string
     option(const std::string& value) {
+        if (fixed)
+            return value;
         const auto index = config.size();
         config.push_back(value);
         guards.push_back("type(" + value + ") in (int, float)");
@@ -181,7 +191,8 @@ struct Match {
     Match(const Body& body, const Term& root)
         : body(body),
           root(root),
-          owner(body.function.parameters.front()) {}
+          owner(body.function.parameters.front()),
+          recipe(body.context.settings.dispatch == Dispatch::Static) {}
 
     const Term&
     arg(const Term& term, std::size_t i = 0) const {
@@ -437,12 +448,13 @@ struct Match {
             const std::string module = owner + "." + member;
             recipe.modules.insert(module);
             w = recipe.tensor(module + ".weight");
-            b = recipe.tensor(module + ".bias");
             const auto* field = body.context.member(body.function.owner, member);
             if (!field
                 || !field->attributes.contains("bias")
                 || field->attributes.at("bias") != "False")
                 storage = Bias::Borrowed;
+            if (!recipe.fixed || storage != Bias::Absent)
+                b = recipe.tensor(module + ".bias");
         } else
             return {};
         ++products;
@@ -654,6 +666,8 @@ render(const Match& match, const std::string& guard, const std::string& fast) {
                 return {};
         }
     }
+    if (head == span && guard.empty())
+        return TextEdit{span, fast};
     if (head == span)
         return TextEdit{
             span,
@@ -699,6 +713,19 @@ render(const Match& match, const std::string& guard, const std::string& fast) {
     if (std::ranges::none_of(suite->fields, run))
         return {};
     const SourceSpan whole{span.file, first->location.begin, last->location.end};
+    if (guard.empty()) {
+        if (last->kind == "Return")
+            return TextEdit{whole, "return " + fast};
+        const Node* lhs = binding(last);
+        if (!lhs || lhs->kind != "Name")
+            return {};
+        return TextEdit{
+            whole,
+            std::string(context.text({span.file, last->location.begin, span.begin}))
+                + fast
+                + std::string(context.text({span.file, span.end, last->location.end}))
+        };
+    }
     const std::string original(context.text(whole));
     const std::string step = indent.back() == '\t' ? "\t" : "    ";
     const std::string newline = original.contains("\r\n") ? "\r\n"
@@ -734,8 +761,12 @@ helpers(const Match& match, const Affine& form, const std::string& key) {
     const auto& recipe = match.recipe;
     const auto& owner = match.owner;
     const std::string build = "@P@" + key;
-    std::string code = "def " + build + "_build(tensors, config):\n" + recipe.code;
+    std::string code =
+        "def " + build + "_build(" + (recipe.fixed ? owner : "tensors, config") + "):\n";
+    code += recipe.code;
     code += "    return " + form.weight + ", " + (form.bias.empty() ? "None" : form.bias) + "\n\n";
+    if (recipe.fixed)
+        return code;
     code += "def " + build + "(" + owner + "):\n";
     std::string layers;
     for (const auto& module : recipe.modules) {
@@ -759,10 +790,23 @@ propose(Match& match) {
     const auto span = match.root.location;
     const auto site = std::to_string(span.begin);
     const auto key = "affine_" + site + "_" + std::to_string(span.end);
-    const std::string local = "@P@pair_" + site;
-    std::string guard = "(" + local + " := @P@" + key + "(" + match.owner + ")) is not None";
-    if (match.rank_two)
-        guard = form->name + ".ndim == 2 and " + guard;
+    std::string local = "@P@pair_" + site;
+    std::string guard;
+    if (match.body.context.settings.dispatch == Dispatch::Static) {
+        local = "@P@cached("
+                + match.owner
+                + ", '"
+                + key
+                + "', @P@"
+                + key
+                + "_build, "
+                + form->name
+                + ")";
+    } else {
+        guard = "(" + local + " := @P@" + key + "(" + match.owner + ")) is not None";
+        if (match.rank_two)
+            guard = form->name + ".ndim == 2 and " + guard;
+    }
     const std::string fast = "@P@torch.nn.functional.linear(" + form->name + ", *" + local + ")";
     auto edit = render(match, guard, fast);
     if (!edit)

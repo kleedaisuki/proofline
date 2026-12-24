@@ -8,4 +8,8 @@ namespace proofline::transformation::deploy::detail {
 // reserved for retaining the program. Alternatives follow in family order.
 void schedule(const Context&, Families&, Plan&);
 
+// Keep linked Python definitions intact, but install accelerated bodies
+// only for calls that remain on a selected execution path.
+void prune_absorbed(const Context&, const Families&, std::vector<Selection>&);
+
 } // namespace proofline::transformation::deploy::detail
