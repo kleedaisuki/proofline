@@ -435,6 +435,10 @@ private:
                 );
             else if (target == "torch.nn.Flatten")
                 configuration(result, node, {"start_dim", "end_dim"});
+            else if (target == "torch.nn.PixelShuffle")
+                configuration(result, node, {"upscale_factor"});
+            else if (target == "torch.nn.PixelUnshuffle")
+                configuration(result, node, {"downscale_factor"});
             else if (
                 target.starts_with("torch.nn.AdaptiveAvgPool")
                 || target.starts_with("torch.nn.AdaptiveMaxPool")

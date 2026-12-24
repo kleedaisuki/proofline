@@ -10,7 +10,11 @@ proofline_service(semantics python_lowering NO_BINDING
 proofline_service(semantics dimension NO_BINDING)
 proofline_service(semantics tensor_facts NO_BINDING)
 proofline_service(semantics linkage NO_BINDING
-  SOURCES src/semantics/link_workload.cpp src/semantics/selection_facts.cpp)
+  SOURCES src/semantics/link_workload.cpp src/semantics/selection_facts.cpp
+          src/semantics/refinement.cpp src/semantics/refinement_predicates.cpp
+          src/semantics/refinement_transfer.cpp src/semantics/refinement_strides.cpp
+  HEADERS include/proofline/semantics/refinement.hpp)
+proofline_check(semantics semantics source_refinement)
 target_sources(proofline_kernel
   PRIVATE src/semantics/source_map.cpp src/semantics/semantic_program.cpp
   PUBLIC FILE_SET HEADERS FILES

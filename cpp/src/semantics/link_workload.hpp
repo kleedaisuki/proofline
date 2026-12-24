@@ -1,6 +1,7 @@
 #pragma once
 
 #include "proofline/semantics/linkage.hpp"
+#include "refinement_strides.hpp"
 
 namespace proofline::semantics::workload {
 
@@ -22,11 +23,13 @@ void join_value(TensorFacts& common, const TensorFacts& incoming);
     const Aggregates& returned
 );
 [[nodiscard]] ValueType specialize(ValueType type, const Attributes& bindings);
-void project_selection(
+[[nodiscard]] std::optional<refinement::Strides> project_selection(
     const Function& function,
     const std::map<Id, TensorFacts>& facts,
     const Aggregates& returned,
     const Term& term,
+    std::span<const TensorFacts> operands,
+    const std::optional<refinement::Strides>& source_strides,
     TensorFacts& result
 );
 [[nodiscard]] Receiver receiver(

@@ -15,7 +15,7 @@ const Term&
 definition(const Function& fn, Id id) {
     // Python and spec importers assign dense IDs. Reopened programs also
     // permit a producer's original non-dense SSA identity.
-    if (id < fn.terms.size() && fn.terms[id].id == id)
+    if (static_cast<std::size_t>(id) < fn.terms.size() && fn.terms[id].id == id)
         return fn.terms[id];
     const auto it = std::ranges::find(fn.terms, id, &Term::id);
     if (it == fn.terms.end())
@@ -110,7 +110,14 @@ slice_extent(const Term& selector, const Table& facts, const std::string& extent
 }
 
 std::optional<Shape>
-selected_shape(const Function& fn, const Table& facts, const Shape& source, const Term& index) {
+selected_shape(
+    const Function& fn,
+    const Table& facts,
+    const Shape& source,
+    const Term& index,
+    const std::optional<refinement::Strides>& strides,
+    std::optional<refinement::Strides>& steps
+) {
     std::span<const Id> selectors =
         index.op == "tuple" ? std::span<const Id>(index.inputs) : std::span<const Id>(&index.id, 1);
     const auto kind = [](const Term& term) {
@@ -127,12 +134,32 @@ selected_shape(const Function& fn, const Table& facts, const Shape& source, cons
     if (consumed > source.size())
         return {};
     Shape result;
+    if (strides && strides->size() == source.size())
+        steps.emplace();
+    const auto append = [&](std::size_t start, std::size_t stop) {
+        result.insert(result.end(), source.begin() + start, source.begin() + stop);
+        if (steps)
+            steps->insert(steps->end(), strides->begin() + start, strides->begin() + stop);
+    };
     std::size_t current = 0;
     bool ellipsis = false, gathered = false;
     for (const Id id : selectors) {
         const Term& item = definition(fn, id);
         if (kind(item) == "NoneType") {
             result.push_back("1");
+            if (steps) {
+                if (current == source.size())
+                    steps->push_back(1);
+                else if (
+                    const auto stride = refinement::stride_product(
+                        (*strides)[current],
+                        integer(source[current]).value_or(-1)
+                    )
+                )
+                    steps->push_back(*stride);
+                else
+                    steps.reset();
+            }
             continue;
         }
         if (kind(item) == "ellipsis") {
@@ -140,7 +167,7 @@ selected_shape(const Function& fn, const Table& facts, const Shape& source, cons
                 return {};
             ellipsis = true;
             const auto next = current + source.size() - consumed;
-            result.insert(result.end(), source.begin() + current, source.begin() + next);
+            append(current, next);
             current = next;
             continue;
         }
@@ -150,6 +177,15 @@ selected_shape(const Function& fn, const Table& facts, const Shape& source, cons
             if (!length)
                 return {};
             result.push_back(std::move(*length));
+            if (steps) {
+                const auto step = component(item, facts, "step", 1);
+                const auto stride =
+                    refinement::stride_product((*strides)[current - 1], step.value_or(-1));
+                if (stride)
+                    steps->push_back(*stride);
+                else
+                    steps.reset();
+            }
         } else if (
             item.op == "list"
             && !gathered
@@ -160,11 +196,12 @@ selected_shape(const Function& fn, const Table& facts, const Shape& source, cons
         ) {
             // A single integer gather preserves its axis, unlike x[:, -1].
             gathered = true;
+            steps.reset(); // Advanced indexing allocates independent storage.
             result.push_back(std::to_string(item.inputs.size()));
         } else if (!integer(facts.at(id).scalar.value_or("")))
             return {};
     }
-    result.insert(result.end(), source.begin() + current, source.end());
+    append(current, source.size());
     return result;
 }
 
@@ -266,27 +303,31 @@ returned_elements(
     return elements;
 }
 
-void
+std::optional<refinement::Strides>
 project_selection(
     const Function& function,
     const Table& facts,
     const Aggregates& returned,
     const Term& term,
+    std::span<const TensorFacts> operands,
+    const std::optional<refinement::Strides>& source_strides,
     TensorFacts& result
 ) {
     if (term.inputs.empty() || term.type.shape)
-        return;
+        return {};
     const auto& producer = definition(function, term.inputs.front());
     const Elements group(producer, facts, returned);
     if (term.op == "stack" || term.op == "cat") {
         combine(term, group, facts, result);
-        return;
+        return {};
     }
     if (term.inputs.size() < 2)
-        return;
+        return {};
     const auto& selector = definition(function, term.inputs[1]);
-    const auto& value = facts.at(producer.id);
-    const auto& index = facts.at(selector.id);
+    // The branch may have established extents or invalidated the original
+    // definition before this selection.
+    const auto& value = operands.front();
+    const auto& index = operands[1];
     if (group.size() && index.scalar) {
         // A projection borrows the producer's type, never its computation
         // cost. Otherwise tuple unpacking would charge every matmul twice.
@@ -299,7 +340,7 @@ project_selection(
     } else if (producer.op == "unbind" && index.scalar && !producer.inputs.empty()) {
         const auto& type = facts.at(producer.inputs.front()).type;
         if (!type.shape)
-            return;
+            return {};
         const auto dim = axis(
             producer.inputs.size() == 1 ? "0" : facts.at(producer.inputs[1]).scalar.value_or(""),
             type.shape->size()
@@ -313,7 +354,7 @@ project_selection(
         const auto range =
             slice(selector, facts, static_cast<std::int64_t>(value.dimensions->size()));
         if (!range)
-            return;
+            return {};
         result.dimensions.emplace();
         for (auto k = range->start; k < range->stop;) {
             result.dimensions->push_back(value.dimensions->at(k));
@@ -321,10 +362,21 @@ project_selection(
                 break;
             k += range->step;
         }
-    } else if (value.type.shape && !index.scalar) {
-        if (auto shape = selected_shape(function, facts, *value.type.shape, selector))
+    } else if (value.type.shape) {
+        std::optional<refinement::Strides> steps;
+        if (auto shape = selected_shape(
+                function,
+                facts,
+                *value.type.shape,
+                selector,
+                source_strides,
+                steps
+            )) {
             result.type = {std::move(shape), value.type.dtype, value.type.device, "strided"};
+            return steps;
+        }
     }
+    return {};
 }
 
 } // namespace proofline::semantics::workload

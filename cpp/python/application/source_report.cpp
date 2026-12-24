@@ -58,6 +58,43 @@ inputs(const InputTypes& types) {
 }
 
 py::dict
+refinements(const Refinements& projection) {
+    const auto describe = [](const RefinedType& value) {
+        return record(
+            "type"_a = value_type(value.type),
+            "tensor"_a = value.tensor,
+            "none"_a = value.none,
+            "rank"_a = value.rank,
+            "axes"_a = value.axes,
+            "cuda"_a = value.cuda,
+            "contiguous"_a = value.contiguous,
+            "dense_input_strides"_a = value.dense_input_strides,
+            "storage"_a = value.storage
+        );
+    };
+    py::list values, uses;
+    for (const auto& [id, value] : projection.values) {
+        py::dict row = describe(value);
+        row["id"] = id;
+        values.append(std::move(row));
+    }
+    for (const auto& [site, value] : projection.uses) {
+        py::dict row = describe(value);
+        row["user"] = site.first;
+        row["operand"] = site.second;
+        uses.append(std::move(row));
+    }
+    return record(
+        "values"_a = std::move(values),
+        "uses"_a = std::move(uses),
+        "unreachable_blocks"_a = std::vector<Id>(
+            projection.unreachable_blocks.begin(),
+            projection.unreachable_blocks.end()
+        )
+    );
+}
+
+py::dict
 linkage(const Linkage& linked, const Locations& loc) {
     py::list calls, functions;
     for (const CallEdge& edge : linked.calls)
@@ -97,6 +134,8 @@ linkage(const Linkage& linked, const Locations& loc) {
             "bindings"_a = fn.bindings,
             "members"_a = inputs(fn.members),
             "slots"_a = slots,
+            "refinements"_a = refinements(fn.refinements),
+            "invariants"_a = refinements(fn.invariants),
             "facts"_a = facts
         ));
     }

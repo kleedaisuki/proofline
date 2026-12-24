@@ -1,5 +1,6 @@
 #include "proofline/semantics/linkage.hpp"
 #include "link_workload.hpp"
+#include "refinement_flow.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -42,22 +43,34 @@ parameters(const Function& function) {
 struct Arguments {
     InputTypes types;
     Attributes scalars;
+    refinement::InputStrides strides;
 
     void
-    bind(const std::string& slot, const TensorFacts& value) {
+    bind(const std::string& slot, const TensorFacts& value, const RefinedType* refined) {
         types.emplace(slot, value.type);
         if (value.scalar)
             scalars.emplace(slot, *value.scalar);
+        if (refined && refined->dense_input_strides)
+            strides.emplace(slot, *refined->dense_input_strides);
     }
 };
 
 Arguments
-bind_arguments(const Function& function, const Term& call, std::span<const TensorFacts> operands) {
+bind_arguments(
+    const Function& function,
+    const Term& call,
+    std::span<const TensorFacts> operands,
+    const Refinements& projection
+) {
     Arguments arguments;
     if (call.attributes.contains("starred"))
         return arguments;
     if (call.op == "gpu.launch" && !operands.empty())
         operands = operands.subspan(1); // The launch grid is not a kernel parameter.
+    const auto ids = std::span<const Id>(call.inputs).last(operands.size());
+    const auto bind = [&](const std::string& name, std::size_t index) {
+        arguments.bind(name, operands[index], projection.at_use(call.id, ids[index]));
+    };
     const auto slots = parameters(function);
     std::string_view keywords;
     if (const auto it = call.attributes.find("keywords"); it != call.attributes.end())
@@ -68,11 +81,11 @@ bind_arguments(const Function& function, const Term& call, std::span<const Tenso
         const auto name = keywords.substr(split == std::string_view::npos ? 0 : split + 1);
         --end;
         if (std::ranges::find(slots, name) != slots.end())
-            arguments.bind(std::string(name), operands[end]);
+            bind(std::string(name), end);
         keywords = keywords.substr(0, split == std::string_view::npos ? 0 : split);
     }
     for (std::size_t i = 0; i < std::min(slots.size(), end); ++i)
-        arguments.bind(slots[i], operands[i]);
+        bind(slots[i], i);
     return arguments;
 }
 
@@ -115,7 +128,12 @@ common_types(const std::vector<const CallEdge*>& callers, InputTypes CallEdge::*
             };
             merge(type.dtype, incoming.dtype);
             merge(type.device, incoming.device);
-            merge(type.layout, incoming.layout);
+            // A shared helper receiving both x and x.T has no single stride
+            // map. Retain the possibility of a view for static dispatch.
+            if (refinement::mixed_view_layouts(type.layout, incoming.layout))
+                type.layout = "strided";
+            else
+                merge(type.layout, incoming.layout);
             if (!incoming.shape)
                 unknown = true;
             else if (!type.shape)
@@ -166,38 +184,33 @@ edge_bindings(const FunctionFacts& summary, const CallEdge& edge) {
     return bindings;
 }
 
-// A returned value may have been defined outside its guard (return x).
-// Use the lexical block of the return itself. Definitions and all runtime
-// branches stay in the IR, even when this query can choose an exit.
-std::vector<Id>
+struct Exits {
+    std::vector<Id> values;
+    std::optional<RefinedType> result;
+    bool operator==(const Exits&) const = default;
+};
+
+// A return can refer to an argument defined outside the branch. Its read
+// carries the local refinement even when both branches return the same ID.
+Exits
 reachable_outputs(const Function& fn, const FunctionFacts& summary) {
-    std::vector<Id> active;
+    Exits active;
     std::size_t n = 0;
     for (const auto& term : fn.terms) {
         if (term.op != "return")
             continue;
         if (term.inputs.size() != 1 || n >= fn.outputs.size() || fn.outputs[n++] != term.inputs[0])
-            return fn.outputs;
-        bool reachable = true;
-        Id id = term.block;
-        for (std::size_t depth = 0; id && depth < fn.blocks.size(); ++depth) {
-            if (static_cast<std::size_t>(id) >= fn.blocks.size() || fn.blocks[id].id != id)
-                break;
-            const auto& block = fn.blocks[id];
-            if (block.condition && (block.kind == "then" || block.kind == "else")) {
-                const auto& value = summary.facts.at(*block.condition).scalar;
-                if ((block.kind == "then" && (value == "0" || value == "False"))
-                    || (block.kind == "else" && (value == "1" || value == "True"))) {
-                    reachable = false;
-                    break;
-                }
-            }
-            id = block.parent;
-        }
-        if (reachable)
-            active.push_back(term.inputs.front());
+            return {fn.outputs};
+        if (summary.refinements.unreachable_blocks.contains(term.block))
+            continue;
+        const Id output = term.inputs.front();
+        const auto* read = summary.refinements.at_use(term.id, output);
+        const RefinedType unknown;
+        const auto& value = read ? *read : unknown;
+        active.result = active.result ? refinement::join(term.id, *active.result, value) : value;
+        active.values.push_back(output);
     }
-    return n == fn.outputs.size() ? std::move(active) : fn.outputs;
+    return n == fn.outputs.size() ? std::move(active) : Exits{fn.outputs};
 }
 
 // A return transfers only the value. Work and constraints remain at their
@@ -206,6 +219,7 @@ bool
 transfer_return(
     const Function& function,
     std::span<const Id> outputs,
+    const RefinedType* returned,
     const FunctionFacts& summary,
     const CallEdge& edge,
     const workload::Aggregates& source,
@@ -220,6 +234,8 @@ transfer_return(
     result.scalar = first.scalar;
     for (const auto id : outputs.subspan(1))
         workload::join_value(result, summary.facts.at(id));
+    if (returned)
+        result.type = returned->type;
     auto elements = result.type.shape
                         ? std::vector<TensorFacts>{}
                         : workload::returned_elements(function, outputs, summary, source);
@@ -269,8 +285,38 @@ class Linker {
 
     std::vector<Changes> changes_;
     std::vector<workload::Aggregates> returned_;
-    std::unordered_map<std::size_t, std::vector<Id>> exits_;
+    std::unordered_map<std::size_t, Exits> exits_;
     std::unordered_map<const CallEdge*, Attributes> scalars_;
+    std::unordered_map<const CallEdge*, refinement::InputStrides> strides_;
+
+    refinement::InputStrides
+    argument_strides(std::size_t index) const {
+        refinement::InputStrides arguments;
+        if (callers_[index].empty()) {
+            // Only the workload entry accepts the dense-input convention.
+            // A helper's actual argument may have been transposed by a caller.
+            for (const auto& [name, type] : result_.functions[index].inputs)
+                if (type.layout.empty() || type.layout == "contiguous")
+                    if (auto steps = refinement::dense_strides(type))
+                        arguments.emplace(name, std::move(*steps));
+            return arguments;
+        }
+        bool first = true;
+        for (const auto* caller : callers_[index]) {
+            const auto found = strides_.find(caller);
+            if (found == strides_.end())
+                return {};
+            if (first) {
+                arguments = found->second;
+                first = false;
+            } else
+                std::erase_if(arguments, [&](const auto& entry) {
+                    const auto other = found->second.find(entry.first);
+                    return other == found->second.end() || entry.second != other->second;
+                });
+        }
+        return arguments;
+    }
 
     std::optional<std::string>
     common_scalar(std::size_t index, const std::string& name) const {
@@ -644,17 +690,19 @@ class Linker {
         if (full && !callers_[i].empty())
             summary.inputs = common_types(callers_[i], &CallEdge::inputs);
         const auto& edges = edges_[function.symbol];
-        std::vector<TensorFacts> operands;
+        const auto strides = argument_strides(i);
+        refinement::Flow flow(function, summary.facts, summary.refinements, returned_[i], strides);
         for (auto& term : function.terms) {
+            // A changed predicate or alias also affects reads with no direct
+            // data edge to it. Straight-line functions keep the sparse walk.
             if (!full
+                && !flow.scoped()
                 && !changed.contains(term.id)
                 && std::ranges::none_of(term.inputs, [&](Id input) {
                        return changed.contains(input);
                    }))
                 continue;
-            operands.clear();
-            for (const auto input : term.inputs)
-                operands.push_back(summary.facts.at(input));
+            const auto operands = flow.read(term);
             const auto name = attribute(term.attributes, "name");
             std::optional<Member> field;
             if (term.op == "member"
@@ -700,9 +748,8 @@ class Linker {
                 if (!facts.type.shape && !scalars_.empty())
                     facts.scalar = common_scalar(i, name);
             }
-            if (term.op == "getitem" || term.op == "stack" || term.op == "cat")
-                workload::project_selection(function, summary.facts, returned_[i], term, facts);
             bool aggregate = false;
+            const RefinedType* returned = nullptr;
             facts.type.dtype = element_name(facts.type.dtype);
             if (const auto site = edges.find(term.id); site != edges.end()) {
                 auto& edge = result_.calls[site->second];
@@ -711,7 +758,17 @@ class Linker {
                     const auto index = indices_.at(edge.target);
                     auto& target = result_.functions[index];
                     const auto& fn = result_.program.functions[index];
-                    auto arguments = bind_arguments(fn, term, operands);
+                    auto arguments = bind_arguments(fn, term, operands, summary.refinements);
+                    if (!edge.recursive
+                        && (!arguments.strides.empty() || strides_.contains(&edge))) {
+                        auto& known = strides_[&edge];
+                        if (arguments.strides != known) {
+                            for (const auto& [key, _] : arguments.strides)
+                                known_arguments_.emplace(site->second, "stride." + key);
+                            known = std::move(arguments.strides);
+                            changes_[index].incoming = true;
+                        }
+                    }
                     if (!edge.recursive && edge.inputs != arguments.types)
                         changes_[index].incoming = true;
                     edge.inputs = std::move(arguments.types);
@@ -730,10 +787,14 @@ class Linker {
                             if (type.shape)
                                 known_arguments_.emplace(site->second, key);
                         const auto live = exits_.find(index);
-                        const auto& outputs = live == exits_.end() ? fn.outputs : live->second;
+                        const auto& outputs =
+                            live == exits_.end() ? fn.outputs : live->second.values;
+                        if (live != exits_.end() && live->second.result)
+                            returned = &*live->second.result;
                         aggregate = transfer_return(
                             fn,
                             outputs,
+                            returned,
                             target,
                             edge,
                             returned_[index],
@@ -743,11 +804,13 @@ class Linker {
                     }
                 }
             }
+            const bool refined = flow.define(term, facts, field ? &*field : nullptr, returned);
             if (!full) {
                 const auto& prior = summary.facts.at(term.id);
                 // Selection reads through aggregate values to their operands,
                 // even when the aggregate itself has no tensor type.
-                if (aggregate
+                if (refined
+                    || aggregate
                     || term.op == "list"
                     || term.op == "tuple"
                     || term.op == "slice"
@@ -762,7 +825,7 @@ class Linker {
             summary.facts.insert_or_assign(term.id, std::move(facts));
         }
         bool exits_changed = false;
-        if (function.outputs.size() > 1 && !callers_[i].empty()) {
+        if (!function.outputs.empty() && !callers_[i].empty()) {
             auto live = reachable_outputs(function, summary);
             auto& prior = exits_[i];
             exits_changed = prior != live;
@@ -819,6 +882,8 @@ public:
             }
         }
         receivers(request);
+        for (std::size_t i = 0; i < result_.functions.size(); ++i)
+            result_.functions[i].invariants = refinement::invariants(result_.program.functions[i]);
         // Postorder puts dependencies first. Propagate argument shapes down,
         // then return facts up. Back edges are retained as recursive calls.
         changes_.resize(result_.functions.size());

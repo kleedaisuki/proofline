@@ -1,5 +1,6 @@
 #pragma once
 
+#include "proofline/semantics/refinement.hpp"
 #include "proofline/semantics/semantic_program.hpp"
 #include "proofline/semantics/tensor_facts.hpp"
 
@@ -27,6 +28,9 @@ struct FunctionFacts {
     // Intermediate results at a Sequential call, indexed in execution
     // order up to the first child whose output shape is unknown.
     std::map<Id, std::vector<TensorFacts>> slots;
+    // Workload projection and facts that hold independently of its bindings.
+    // Only the latter can erase a guard from a reusable source export.
+    Refinements refinements, invariants;
 };
 
 struct CallEdge {

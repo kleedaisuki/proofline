@@ -1,5 +1,7 @@
 #include "proofline/semantics/tensor_facts.hpp"
 #include "proofline/semantics/dimension.hpp"
+#include "refinement_strides.hpp"
+#include "refinement_transfer.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -214,27 +216,10 @@ permute(TensorFacts& result, Dims shape, const Shape& order) {
     result.type.layout = "strided";
 }
 
-// Python evaluates keyword arguments in source order. Resolve slots locally
-// without reordering the semantic term's input occurrences.
 const TensorFacts*
 slot(Inputs args, const Attributes& attrs, std::size_t position, std::string_view key) {
-    std::string_view names;
-    if (const auto it = attrs.find("keywords"); it != attrs.end())
-        names = it->second;
-    const std::size_t count = names.empty() ? 0 : 1 + std::count(names.begin(), names.end(), ',');
-    if (count > args.size())
-        return nullptr;
-    if (position < args.size() - count)
-        return &args[position];
-    for (std::size_t i = args.size() - count; i < args.size(); ++i) {
-        const auto sep = names.find(',');
-        if (names.substr(0, sep) == key)
-            return &args[i];
-        if (sep == names.npos)
-            break;
-        names.remove_prefix(sep + 1);
-    }
-    return nullptr;
+    const auto index = refinement::option_slot(args.size(), attrs, position, key);
+    return index ? &args[*index] : nullptr;
 }
 
 // A model spec supplies attributes directly. A trace preserves the same
@@ -531,7 +516,40 @@ matches(std::string_view value, std::initializer_list<std::string_view> names) {
 }
 
 void
-module(TensorFacts& result, const Member& member, Dims shape) {
+pixel_shuffle(TensorFacts& result, const ValueType& input, const std::string& scale, bool inverse) {
+    if (!input.shape || input.shape->size() < 3 || scale.empty())
+        return;
+    const auto value = number<std::int64_t>(scale);
+    if (!value || *value <= 0) {
+        result.constraints.push_back(factor(scale) + " > 0");
+        if (value)
+            return;
+    }
+    // Both operations permute the same elements across the final C,H,W axes.
+    // PyTorch's CPU unshuffle returns a clone before resizing empty inputs.
+    Shape out = *input.shape;
+    result.flops = "0";
+    if (scale != "1"
+        && !(inverse && input.device == "cpu" && std::ranges::find(out, "0") != out.end())) {
+        const auto square = simplify_dimension(factor(scale) + "**2");
+        for (std::size_t i = out.size() - 3; i < out.size(); ++i) {
+            const bool channel = i == out.size() - 3;
+            const auto& ratio = channel ? square : scale;
+            if (channel != inverse) {
+                const auto divisor = factor(ratio);
+                require_equal(result, simplify_dimension(factor(out[i]) + "%" + divisor), "0");
+                out[i] = simplify_dimension(factor(out[i]) + "//" + divisor);
+            } else {
+                out[i] = product(Shape{ratio, out[i]});
+            }
+        }
+    }
+    result.type.shape = std::move(out);
+}
+
+void
+module(TensorFacts& result, const Member& member, const ValueType& input) {
+    const Shape& shape = *input.shape;
     std::string_view name = member.target;
     if (!name.starts_with("torch.nn."))
         return;
@@ -555,6 +573,14 @@ module(TensorFacts& result, const Member& member, Dims shape) {
         );
     } else if (name == "Flatten") {
         flatten(result, shape, attr(attrs, "start_dim", "1"), attr(attrs, "end_dim", "-1"));
+    } else if (name == "PixelShuffle" || name == "PixelUnshuffle") {
+        const bool inverse = name == "PixelUnshuffle";
+        pixel_shuffle(
+            result,
+            input,
+            attr(attrs, inverse ? "downscale_factor" : "upscale_factor"),
+            inverse
+        );
     } else if (name.ends_with("Pool1d") || name.ends_with("Pool2d") || name.ends_with("Pool3d")) {
         const auto kind = name.substr(0, name.size() - 2);
         if (matches(kind, {"AvgPool", "AdaptiveAvgPool", "MaxPool", "AdaptiveMaxPool"}))
@@ -572,29 +598,7 @@ module(TensorFacts& result, const Member& member, Dims shape) {
         result.type.shape = Shape(shape.begin(), shape.end());
         result.type.shape->push_back(attrs.at("embedding_dim"));
         result.type.dtype = member.type.dtype;
-    } else if (
-        matches(
-            name,
-            {"LayerNorm",
-             "RMSNorm",
-             "BatchNorm1d",
-             "BatchNorm2d",
-             "BatchNorm3d",
-             "GroupNorm",
-             "ReLU",
-             "ReLU6",
-             "Hardswish",
-             "Hardsigmoid",
-             "LeakyReLU",
-             "GELU",
-             "SiLU",
-             "Identity",
-             "Dropout",
-             "Softmax",
-             "Tanh",
-             "Sigmoid"}
-        )
-    ) {
+    } else if (refinement::preserves_extents(member.target)) {
         result.type.shape = Shape(shape.begin(), shape.end());
         if (name == "Identity")
             result.flops = "0";
@@ -800,6 +804,10 @@ derive(const Term& term, Inputs operands, const Member* member) {
         result.dimensions = dimensions(operands);
         return result;
     }
+    if (op == "shape_sequence" && operands.size() == 1) {
+        result.dimensions = operands.front().dimensions;
+        return result;
+    }
     if (op == "loop_arg" && operands.size() == 2) {
         result.type = operands.back().type;
         return result;
@@ -946,7 +954,7 @@ derive(const Term& term, Inputs operands, const Member* member) {
     } else if (op == "call_method" && attr(attrs, "member") == "inverse" && shape.size() >= 2) {
         require_equal(result, shape[shape.size() - 2], shape.back());
         result.type.shape = shape;
-    } else if (matches(op, {"float", "half", "bfloat16", "double"})) {
+    } else if (matches(op, {"float", "half", "bfloat16", "double", "bool", "int", "long"})) {
         result.type.shape = shape;
         result.type.dtype = element_name(op);
     } else if (op == "type_as" && !args.empty()) {
@@ -958,7 +966,7 @@ derive(const Term& term, Inputs operands, const Member* member) {
         result.type.shape = shape;
         result.type.dtype = "bool";
     } else if (op == "call_module" && member) {
-        module(result, *member, shape);
+        module(result, *member, x.type);
     } else if (
         matches(op, {"matmul", "linear", "mm", "bmm"}) && !args.empty() && args[0].type.shape
     ) {
@@ -1045,43 +1053,18 @@ derive(const Term& term, Inputs operands, const Member* member) {
     ) {
         result.type.shape = Shape(shape.begin() + 1, shape.end());
         result.type.layout = "strided";
+    } else if (op == "squeeze") {
+        if (const auto order = refinement::squeezed_axes(shape, args)) {
+            result.type.shape.emplace();
+            for (const auto i : *order)
+                result.type.shape->push_back(shape[i]);
+        }
     } else if (op == "unsqueeze") {
         if (const auto i = axis(shape.size() + 1, option(args, attrs, 0, "dim"))) {
             result.type.shape = shape;
             result.type.shape->insert(result.type.shape->begin() + *i, "1");
         }
-    } else if (
-        matches(
-            op,
-            {"contiguous",
-             "detach",
-             "clone",
-             "abs",
-             "relu",
-             "relu6",
-             "hardswish",
-             "hardsigmoid",
-             "leaky_relu",
-             "gelu",
-             "silu",
-             "sigmoid",
-             "exp",
-             "tanh",
-             "log",
-             "softmax",
-             "rsqrt",
-             "sqrt",
-             "square",
-             "neg",
-             "dropout",
-             "rms_norm",
-             "layer_norm",
-             "batch_norm",
-             "group_norm",
-             "ones_like",
-             "zeros_like"}
-        )
-    ) {
+    } else if (refinement::preserves_extents(op)) {
         result.type.shape = shape;
         if (op == "contiguous")
             result.type.layout = "contiguous";
@@ -1100,6 +1083,108 @@ derive(const Term& term, Inputs operands, const Member* member) {
 }
 
 } // namespace
+
+// Python evaluates keyword arguments in source order. Resolve slots locally
+// without reordering the semantic term's input occurrences.
+std::optional<std::size_t>
+refinement::option_slot(
+    std::size_t size,
+    const Attributes& attrs,
+    std::size_t position,
+    std::string_view key
+) {
+    std::string_view names;
+    if (const auto it = attrs.find("keywords"); it != attrs.end())
+        names = it->second;
+    const std::size_t count = names.empty() ? 0 : 1 + std::count(names.begin(), names.end(), ',');
+    if (count > size)
+        return {};
+    if (position < size - count)
+        return position;
+    for (std::size_t i = size - count; i < size; ++i) {
+        const auto sep = names.find(',');
+        if (names.substr(0, sep) == key)
+            return i;
+        if (sep == names.npos)
+            break;
+        names.remove_prefix(sep + 1);
+    }
+    return {};
+}
+
+bool
+refinement::preserves_extents(std::string_view op) {
+    if (op.starts_with("torch.nn."))
+        return matches(
+            op.substr(9),
+            {"LayerNorm",
+             "RMSNorm",
+             "BatchNorm1d",
+             "BatchNorm2d",
+             "BatchNorm3d",
+             "GroupNorm",
+             "ReLU",
+             "ReLU6",
+             "Hardswish",
+             "Hardsigmoid",
+             "LeakyReLU",
+             "GELU",
+             "SiLU",
+             "Identity",
+             "Dropout",
+             "Softmax",
+             "Tanh",
+             "Sigmoid"}
+        );
+    return matches(
+        op,
+        {"contiguous",
+         "detach",
+         "clone",
+         "abs",
+         "relu",
+         "relu6",
+         "hardswish",
+         "hardsigmoid",
+         "leaky_relu",
+         "gelu",
+         "silu",
+         "sigmoid",
+         "exp",
+         "tanh",
+         "log",
+         "softmax",
+         "log_softmax",
+         "rsqrt",
+         "sqrt",
+         "square",
+         "neg",
+         "dropout",
+         "rms_norm",
+         "layer_norm",
+         "batch_norm",
+         "group_norm",
+         "ones_like",
+         "zeros_like",
+         "full_like",
+         "rand_like",
+         "randn_like",
+         "mish",
+         "softplus",
+         "sin",
+         "cos",
+         "tan",
+         "erf",
+         "log1p",
+         "log2",
+         "log10",
+         "expm1",
+         "exp2",
+         "reciprocal",
+         "tril",
+         "triu"}
+    );
+}
 
 TensorFacts
 infer_tensor(const Term& term, Inputs operands, const Member* member) {
