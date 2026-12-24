@@ -406,3 +406,4 @@ Contributions, hardware calibration profiles (`proofline calibrate --measure --o
 ### Contributors
 
 - **[@UmocxZzZ](https://github.com/UmocxZzZ)** — Tesla V100 (`sm70`) presets, `microarch.py` FP16 fallback bugfix, PCIe 3.0 / NVLink 2.0 presets, real `2× V100-SXM2-16GB` calibration & `1CatRT` reference benchmarks ([#4](https://github.com/kongtou20070406/proofline/pull/4), [#5](https://github.com/kongtou20070406/proofline/issues/5), [#6](https://github.com/kongtou20070406/proofline/issues/6), [#7](https://github.com/kongtou20070406/proofline/issues/7)).
+- **[@konradha](https://github.com/konradha)** — Apple M3 ([#1](https://github.com/kongtou20070406/proofline/pull/1)) and NVIDIA RTX PRO 6000 Blackwell Server Edition, B300, B200 and L40S calibration profiles.

@@ -1,7 +1,5 @@
 """Fit overhead models, persist complete hardware profiles and dispatch live measurements."""
 
-from __future__ import annotations
-
 import argparse
 import json
 import math
@@ -411,6 +409,11 @@ def main(argv: list[str] | None = None) -> None:
         "--n", type=int, default=None, help="GEMM matrix dimension override for --measure"
     )
     p.add_argument(
+        "--extended",
+        action="store_true",
+        help="probe additional NVIDIA CUDA GEMM formats with --measure",
+    )
+    p.add_argument(
         "--out",
         "-o",
         default=None,
@@ -442,18 +445,15 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.measure:
-        from proofline.hardware.measure_machine import main as mm_main
+        from proofline.hardware.measure_machine import _run_measurement
 
-        fwd: list[str] = []
-        if args.device is not None:
-            fwd += ["--device", args.device]
-        if args.n is not None:
-            fwd += ["--n", str(args.n)]
-        if args.out is not None:
-            fwd += ["--out", args.out]
-        if args.hierarchy:
-            fwd += ["--hierarchy"]
-        mm_main(fwd)
+        _run_measurement(
+            args.device,
+            args.n,
+            args.out,
+            extended=args.extended,
+            include_hierarchy=args.hierarchy,
+        )
         return
 
     p.print_help(sys.stdout)
