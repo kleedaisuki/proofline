@@ -337,12 +337,14 @@ class Model(nn.Module):
         assert bool(plan["companions"]) == (budget == 4096)
         assert not any(d["rule"] == "reassociate" for d in plan["decisions"])
     # The smaller measurement site remains independently addressable.
+    # This control isolates arithmetic edits from whole-forward recording.
     pinned: dict[str, Any] = compile_files(
         model,
         stage="optimize",
         entry="Model",
         inputs={"x": [64, 96]},
         inference=True,
+        cuda_graphs=False,
         semantics="numerical",
         profile={"vendor": "nvidia", "choices": {"reassociate": "original"}},
     )

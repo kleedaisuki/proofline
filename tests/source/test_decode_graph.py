@@ -15,15 +15,11 @@ from torch.nn import functional as F
 
 
 def _graph(tmp_path: Path) -> tuple[nn.Module, nn.Module, type[Any]]:
-    original, emitted, decisions = _publish(
-        tmp_path,
-        decode_steps=8,
-        profile={"vendor": "nvidia", "choices": {"decode_cache": "graph_kv"}},
-    )
+    original, emitted, decisions = _publish(tmp_path, backend="auto")
     choice: dict[str, Any] = next(
         item for item in decisions if item["rule"] == "decode_cache"
     )
-    assert choice["selected"] == "graph_kv"
+    assert choice["selected"] == "graph_kv" and not choice["requested"]
     source: str = (tmp_path / "published" / "network.py").read_text()
     assert ".attend(q, k, v)" in source
     return (
@@ -83,6 +79,12 @@ def test_graph_replays_live_positions_and_drops_state_on_shift(
         monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", observe)
         with torch.inference_mode(), torch.cuda.stream(stream):
             tokens: Tensor = torch.randint(0, 29, (2, 5), device="cuda")
+            for steps, replays in ((2, 0), (3, 0), (4, 2)):
+                assert torch.equal(
+                    emitted.generate(tokens, steps), original.generate(tokens, steps)
+                )
+                assert len(calls) == replays
+                calls.clear()
             expected: Tensor = original.generate(tokens, 8)
             actual: Tensor = emitted.generate(tokens, 8)
             assert torch.equal(actual, expected)

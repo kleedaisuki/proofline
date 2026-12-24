@@ -8,7 +8,7 @@ namespace proofline::transformation::deploy::decoding {
 // The cache belongs to one generation, not to the model. Slots refer to
 // execution order: a repeated module instance can occur at several depths.
 inline std::string
-runtime(std::string_view prefix, bool graph) {
+runtime(std::string_view prefix) {
     std::string source = R"PY(class @P@Decode:
     def __init__(self, owner, prompt, steps, window):
         self.position = 0
@@ -41,7 +41,7 @@ runtime(std::string_view prefix, bool graph) {
         self.slots.clear()
 
     def reserve(self, tensor):
-        return tensor.@INIT@((tensor.size(0), self.capacity, *tensor.shape[2:]))
+        return tensor.new_empty((tensor.size(0), self.capacity, *tensor.shape[2:]))
 
     def offset(self, table, length):
         return table[self.position:self.position + length]
@@ -76,10 +76,6 @@ runtime(std::string_view prefix, bool graph) {
 )PY";
     for (std::size_t pos = 0; (pos = source.find("@P@", pos)) != source.npos; pos += prefix.size())
         source.replace(pos, 3, prefix);
-    // Padded graph attention reads masked lanes too, so initialize their
-    // storage. Compact decoding exposes only populated prefix views.
-    for (std::size_t pos = 0; (pos = source.find("@INIT@", pos)) != source.npos;)
-        source.replace(pos, 6, graph ? "new_zeros" : "new_empty");
     return source;
 }
 

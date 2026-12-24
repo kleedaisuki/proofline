@@ -373,16 +373,17 @@ Options::Options(const py::dict& args)
     settings.backend = backend(option<std::string>(args, "backend", "auto"));
     settings.dispatch = dispatch(option<std::string>(args, "dispatch", "multiversion"));
     settings.instrument_dispatch = option<bool>(args, "instrument_dispatch");
+    settings.cuda_graphs = option<bool>(args, "cuda_graphs", settings.cuda_graphs);
     settings.dtype = target_dtype(option<std::string>(args, "dtype"), request.link.inputs);
     settings.frozen = option<bool>(args, "frozen");
     const auto profile = option<py::dict>(args, "profile");
-    const auto steps = option<std::optional<std::size_t>>(
-        args,
-        "decode_steps",
-        option<std::optional<std::size_t>>(profile, "decode_steps")
-    );
-    settings.decode_steps = steps.value_or(1);
-    settings.inference = settings.frozen || option<bool>(args, "inference") || steps.has_value();
+    settings.decode_steps = option<std::optional<std::size_t>>(args, "decode_steps");
+    if (!settings.decode_steps)
+        settings.decode_steps = option<std::optional<std::size_t>>(profile, "decode_steps");
+    if (settings.decode_steps == 0)
+        throw std::invalid_argument("Expected a positive integer for decode_steps");
+    settings.inference =
+        settings.frozen || option<bool>(args, "inference") || settings.decode_steps.has_value();
     settings.training = option<bool>(args, "training");
     if (settings.training && settings.inference)
         throw std::invalid_argument(

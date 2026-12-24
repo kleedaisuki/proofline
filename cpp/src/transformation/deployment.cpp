@@ -1,6 +1,7 @@
 #include "proofline/transformation/deployment.hpp"
 #include "deployment_selection.hpp"
 #include "dispatch_regions.hpp"
+#include "forward_replay.hpp"
 #include "source_syntax.hpp"
 
 #include <algorithm>
@@ -174,6 +175,8 @@ select(const Context& context, Families families) {
         if (choice.selected)
             add(files, context, choice.site, families[i].alternatives.at(choice.selected - 1));
     }
+    auto playback = detail::forward_replay(context, result);
+    add(files, context, "forward_replay", playback);
     for (auto& [file, changes] : files)
         materialize(result, context, file, changes);
     return result;

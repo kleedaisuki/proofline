@@ -51,6 +51,8 @@ target_sources(proofline_kernel
     src/transformation/dispatch_codegen.cpp
     src/transformation/dispatch_runtime.cpp
     src/transformation/dispatch_specialization.cpp
+    src/transformation/replay_candidates.cpp
+    src/transformation/forward_replay.cpp
     src/transformation/train_timeline.cpp
     src/transformation/ssa_source.cpp
     src/transformation/standard_ops.cpp

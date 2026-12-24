@@ -434,10 +434,24 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
             "kernels"_a = region.kernels,
             "folded"_a = region.folded
         ));
+    py::list replay_costs;
+    for (const auto& cost : plan.replay_costs)
+        replay_costs.append(record(
+            "symbol"_a = cost.symbol,
+            "operations"_a = cost.operations,
+            "input_bytes"_a = cost.input_bytes,
+            "output_bytes"_a = cost.output_bytes,
+            "submission_us"_a = cost.submission_us,
+            "boundary_us"_a = cost.boundary_us,
+            "selected"_a = cost.profitable() ? "replay" : "direct"
+        ));
     py::dict deployed = record(
         "backend"_a = name(request.settings.backend),
         "dispatch"_a = name(request.settings.dispatch),
         "instrument_dispatch"_a = request.settings.instrument_dispatch,
+        "cuda_graphs"_a = request.settings.cuda_graphs,
+        "replay_entries"_a = plan.replay_entries,
+        "replay_costs"_a = replay_costs,
         "device_regions"_a = regions,
         "inference"_a = request.settings.inference,
         "frozen"_a = request.settings.frozen,
@@ -841,7 +855,11 @@ render(const app::Study& result, const app::Request& request, bool diagnostics) 
                     << name(request.settings.dispatch)
                     << ", instrumentation: "
                     << (request.settings.instrument_dispatch ? "on" : "off")
+                    << ", CUDA graphs: "
+                    << (request.settings.cuda_graphs ? "auto" : "off")
                     << '\n';
+            for (const auto& entry : result.deployment->replay_entries)
+                out << "source CUDA graph replay @" << entry << '\n';
             const auto& storage = result.deployment->storage;
             if (storage.priced_regions) {
                 const auto retained = result.deployment->retained_state();

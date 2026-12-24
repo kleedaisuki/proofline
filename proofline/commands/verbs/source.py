@@ -41,7 +41,10 @@ def _optimization_options(cmd: argparse.ArgumentParser) -> None:
         "--decode-steps",
         type=int,
         metavar="TOKENS",
-        help="Price generation of TOKENS new tokens after the input prompt; implies --inference",
+        help=(
+            "Price TOKENS new tokens after the prompt (1 for prefill only); "
+            "implies --inference. By default the generation call supplies the length"
+        ),
     )
     target.add_argument(
         "--objective",
@@ -93,6 +96,12 @@ def _optimization_options(cmd: argparse.ArgumentParser) -> None:
         "--instrument-dispatch",
         action="store_true",
         help="Emit dispatch counters in generated kernel modules (default: off)",
+    )
+    export.add_argument(
+        "--cuda-graphs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable automatic CUDA Graph replay for eligible inference entries (default: on)",
     )
     export.add_argument(
         "--project-root",

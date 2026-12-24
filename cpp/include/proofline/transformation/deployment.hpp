@@ -37,9 +37,19 @@ struct Settings {
     // price is per interval, above the work that reaches the device.
     bool checkpoint_early_stop{true};
     double checkpoint_us{};
-    std::size_t decode_steps{1}; // Requested new tokens, including the prediction from prefill.
+    // Missing means the caller supplies the length to generate at runtime.
+    std::optional<std::size_t> decode_steps;
     Dispatch dispatch = Dispatch::Multiversion;
     bool instrument_dispatch{};
+    bool cuda_graphs{true};
+
+    [[nodiscard]] bool
+    allows_cuda_graphs() const {
+        return cuda_graphs
+               && !training
+               && backend != Backend::Inductor
+               && (vendor.empty() || vendor == "nvidia");
+    }
 };
 
 // One original edge, even when it represents many slots of a ModuleList.
@@ -157,6 +167,7 @@ struct Family {
     std::vector<Id> origins;
     std::optional<Product> product;
     std::vector<ActivationUse> activation_uses;
+    bool time_unknown{}; // Baseline has a footprint but lacks a comparable latency.
 };
 
 using Families = std::vector<Family>;
@@ -217,12 +228,28 @@ struct DeviceRegion {
     std::vector<std::string> folded;
 };
 
+// Only the costs that differ at the call boundary. The same kernels run
+// in both programs, so their arithmetic is absent from the comparison.
+struct ReplayCost {
+    std::string symbol;
+    std::size_t operations;
+    double input_bytes, output_bytes;
+    double submission_us, boundary_us;
+
+    [[nodiscard]] bool
+    profitable() const {
+        return submission_us > boundary_us;
+    }
+};
+
 struct Plan {
     std::vector<Selection> decisions;
     std::vector<Modification> changes;
     std::vector<Revision> revisions;
     Storage storage;
     std::vector<DeviceRegion> device_regions;
+    std::vector<std::string> replay_entries;
+    std::vector<ReplayCost> replay_costs;
 
     // Split the winning deployment only. Portfolio search compares a
     // single request and needs just the aggregate resident amount.

@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from proofline.source import compile_files, from_ir
+from proofline.source import Backend, compile_files, from_ir
 
 pytest.importorskip("torch")
 import torch
@@ -124,7 +124,7 @@ def _weights() -> Iterator[None]:
 
 
 def _publish(
-    root: Path, source: str = _NET, **options: Any
+    root: Path, source: str = _NET, *, backend: Backend = "torch", **options: Any
 ) -> tuple[nn.Module, nn.Module, list[dict[str, Any]]]:
     folder: Path = root / "source"
     folder.mkdir()
@@ -137,7 +137,7 @@ def _publish(
         stage="optimize",
         entry="Net",
         inputs={"tokens": {"shape": [2, 5], "dtype": "int64"}},
-        backend="torch",
+        backend=backend,
         frozen=True,
         semantics="numerical",
         emit_source=target,
@@ -186,6 +186,42 @@ class _Calls:
         self.embeddings.clear()
         self.attention.clear()
         self.scores.clear()
+
+
+@pytest.mark.parametrize(
+    ("options", "winner"),
+    [
+        ({"backend": "auto"}, "graph_kv"),
+        ({}, "graph_kv"),
+        ({"cuda_graphs": False}, "compact_kv"),
+        ({"backend": "inductor"}, "compact_kv"),
+        ({"profile": {"vendor": "amd"}}, "compact_kv"),
+        ({"profile": {"choices": {"decode_cache": "compact_kv"}}}, "compact_kv"),
+    ],
+)
+def test_runtime_length_selects_reuse_without_inventing_a_price(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any],
+    winner: str,
+) -> None:
+    reference, exported, decisions = _publish(tmp_path, **options)
+    choice: dict[str, Any] = next(d for d in decisions if d["rule"] == "decode_cache")
+    assert choice["selected"] == winner and choice["state_owner"] == "request"
+    assert choice["latency_saving_us"] is None
+    assert choice["requested"] == ("choices" in options.get("profile", {}))
+    source: str = (tmp_path / "published" / "network.py").read_text()
+    assert ("class _proofline_GraphDecode" in source) == (winner == "graph_kv")
+    tokens: Tensor = torch.randint(0, 29, (2, 5))
+    calls: _Calls = _Calls()
+    calls.observe(monkeypatch)
+    # One exported artifact can serve both single-token and longer requests.
+    # On a CPU even the CUDA-capable variant uses live-prefix compact views.
+    for steps in (0, 1, 2, 3, 8):
+        expected: Tensor = reference.generate(tokens, steps)
+        calls.clear()
+        assert torch.equal(exported.generate(tokens, steps), expected)
+        assert calls.embeddings == ([5] + [1] * (steps - 1) if steps else [])
 
 
 @pytest.mark.parametrize(
@@ -382,10 +418,14 @@ def test_saved_ir_routes_the_request_across_distinct_file_namespaces(
         emit_patch=tmp_path / "replay.patch",
         **config,
     )
-    assert set(report["deployment"]["files"]) == {
+    deployment: dict[str, Any] = report["deployment"]
+    assert deployment["replay_entries"] == ["app.Net.forward"]
+    (companion,) = deployment["companions"]
+    assert set(deployment["files"]) == {
         "app.py",
         "_decode_cell.py",
         "_decode_mixer.py",
+        companion["name"],
     }
     assert (tmp_path / "direct.patch").read_bytes() == (
         tmp_path / "replay.patch"
@@ -442,7 +482,11 @@ def test_grouped_cache_quotes_the_consumed_prefix_and_competes_with_recomputatio
         root: Path = tmp_path / objective
         root.mkdir()
         before, after, decisions = _publish(
-            root, decode_steps=6, objective=objective, profile=profile
+            root,
+            decode_steps=6,
+            objective=objective,
+            profile=profile,
+            cuda_graphs=False,
         )
         choice: dict[str, Any] = next(
             d for d in decisions if d["rule"] == "decode_cache"
@@ -530,7 +574,7 @@ def test_graph_footprint_precedes_capture_calibration(tmp_path: Path) -> None:
         "bandwidth": 448e9,
     }
 
-    def select(length: int, **profile: float) -> dict[str, Any]:
+    def select(length: int, **profile: Any) -> dict[str, Any]:
         result: dict[str, Any] = compile_files(
             path,
             stage="optimize",
@@ -555,9 +599,20 @@ def test_graph_footprint_precedes_capture_calibration(tmp_path: Path) -> None:
         > options["compact_kv"]["cost"]["retained_bytes"]
     )
     assert graph["peak_bytes"] is not None and graph["score_us"] is None
-    assert cold["selected"] != "graph_kv"
+    assert cold["selected"] == "graph_kv" and not cold["requested"]
+    # A device-only quote describes both alternatives but can't price
+    # avoided Python submissions against a one-time capture.
+    assert options["original"]["cost"]["us"] > 0
+    assert options["original"]["score_us"] is None
+    assert cold["latency_saving_us"] is None
     assert select(5, host_launch_us=50, graph_capture_us=300)["selected"] == "graph_kv"
     assert select(5, host_launch_us=50, graph_capture_us=1e5)["selected"] == "original"
+    assert select(5, objective="memory")["selected"] == "compact_kv"
+    observed: dict[str, Any] = select(
+        5, measurements={"decode_cache": {"original": 90, "compact_kv": 20}}
+    )
+    assert observed["selected"] == "compact_kv"
+    assert observed["latency_saving_us"] == 70
     # Window 12 leaves two incremental inputs: no useful capture amortization.
     assert all(a["name"] != "graph_kv" for a in select(10)["alternatives"])
 
@@ -582,7 +637,7 @@ def test_generation_can_select_the_final_row_at_the_caller(tmp_path: Path) -> No
 @pytest.mark.parametrize(
     ("source", "settings"),
     [
-        (_NET, {}),
+        (_NET, {"decode_steps": 1}),
         (_NET.replace("is_causal=True", "is_causal=False"), {"decode_steps": 6}),
         (_NET.replace("(history, token)", "(token, history)"), {"decode_steps": 6}),
         (

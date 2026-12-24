@@ -47,7 +47,7 @@ price(const Context& context, const Family& family) {
     const machine::Target& target = context.target ? *context.target : fallback;
     const SourceProfile profile(target, family);
     auto requested = profile.requested();
-    variants.front().modeled = family.original.has_value();
+    variants.front().modeled = family.original.has_value() && !family.time_unknown;
     for (const auto& choice : family.alternatives) {
         if (!requested && choice.requested)
             requested = choice.name;

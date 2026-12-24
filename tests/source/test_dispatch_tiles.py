@@ -53,7 +53,6 @@ def test_static_packed_tiles_follow_only_selected_row_changes(tmp_path: Path) ->
             semantics="numerical",
             backend="triton",
             dispatch="static",
-            decode_steps=4,
             frozen=True,
             instrument_dispatch=True,
             profile={"choices": {"decode_cache": cache, "row_demand": rows}},

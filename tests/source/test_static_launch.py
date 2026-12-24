@@ -45,6 +45,7 @@ class Layer(torch.nn.Module):
         inputs={"x": [5, 37]},
         backend="triton",
         dispatch="static",
+        cuda_graphs=False,
         inference=True,
         semantics="algebraic",
         emit_source=target,
