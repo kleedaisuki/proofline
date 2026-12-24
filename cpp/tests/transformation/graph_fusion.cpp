@@ -122,15 +122,16 @@ branched(fusion::Options settings) {
 }
 
 void
-tiles(fusion::Options settings) {
+tile_work(fusion::Options settings, int columns, int prefix_passes) {
+    const std::string n = std::to_string(columns);
     const auto body = std::vector<Term>{
         op(0, "argument"),
         op(1, "argument"),
-        op(2, "parameter", {}, {"64", "64"}),
+        op(2, "parameter", {}, {"64", n}),
         op(3, "relu", {0}),
         op(4, "mul", {3, 1}),
-        op(5, "matmul", {4, 2}),
-        op(6, "relu", {5})
+        op(5, "matmul", {4, 2}, {"128", n}),
+        op(6, "relu", {5}, {"128", n})
     };
     const auto choices = plan(body, {6}, settings);
     const auto& group = find(choices, fusion::Strategy::TileRecompute);
@@ -142,13 +143,17 @@ tiles(fusion::Options settings) {
     assert(kernel.program.program.size() == 1);
     assert(tile.launches.front().prelude->program.size() == 2);
     assert(tile.cost && tile.cost->launches == 1 && group.original);
-    assert(tile.cost->work > group.original->work);
+    // Only the two pointwise operations on the LHS repeat across column tiles.
+    constexpr double prefix = 2. * 128 * 64;
+    const double product_and_relu = (2. * 64 + 1.) * 128 * columns;
+    assert(group.original->work == prefix + product_and_relu);
+    assert(tile.cost->work == prefix_passes * prefix + product_and_relu);
     assert(group.alternatives.size() == 3);
     const auto& library = group.alternatives[1];
     assert(library.strategy == fusion::Strategy::LibraryGemm);
     assert(library.library == Ids({5, 6}));
     assert(library.launches.size() == 1 && library.cost && library.cost->launches == 3);
-    assert(library.cost->peak_bytes == 2. * 128 * 64 * 4);
+    assert(library.cost->peak_bytes == 128. * (64 + columns) * 4);
     assert(group.alternatives.front().cost->peak_bytes == 128. * 64 * 4);
     assert(tile.cost->peak_bytes == 0.);
     auto limited = *settings.target;
@@ -162,6 +167,20 @@ tiles(fusion::Options settings) {
     for (const auto& choice : plan(body, {6}, settings))
         for (const auto& variant : choice.alternatives)
             assert(variant.strategy != fusion::Strategy::TileRecompute);
+}
+
+void
+tiles(fusion::Options settings) {
+    // The launcher selects its tile from the LHS. Probe both sides of
+    // actual tile boundaries rather than assuming a fixed width for Triton.
+    constexpr std::int64_t lhs[] = {128, 64};
+    const kernels::Guard guard =
+        kernels::plan_kernel({"gemm", "triton", settings.dtype, "numerical", {"relu"}}, lhs);
+    assert(guard.supported && guard.block > 0);
+    tile_work(settings, guard.block, 1);
+    tile_work(settings, guard.block + 1, 2);
+    tile_work(settings, 2 * guard.block, 2);
+    tile_work(settings, 2 * guard.block + 1, 3);
 }
 
 void

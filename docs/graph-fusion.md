@@ -177,6 +177,22 @@ output can idle most of the machine. The planner accounts separately for
 repeated scalar work, cache requests, DRAM traffic and the matrix path.
 They are estimates, not device counters.
 
+**A tiled prelude can run just once.** The [native regression](../cpp/tests/transformation/graph_fusion.cpp)
+checks the selected tile boundary and the first column beyond it. For
+`relu((relu(x) * y) @ z)` with M=128 and K=64, each extra column tile adds
+16,384 scalar operations. Only the two input operations repeat; the
+matrix product and final ReLU still cover the same output elements.
+
+On 2026-12-24 UTC, combining this change with the
+[updated Triton launch table](https://github.com/kongtou20070406/proofline/pull/9)
+selected B=64 for this input. We forced `triton.tile_recompute` and profiled
+the exported FP32 program on an RTX 3070 Ti Laptop with PyTorch 2.11.0+cu128,
+Triton 3.6.0 and TF32 disabled. At N=64, 65, 128 and 129, CUDA recorded one
+kernel per call with 2, 4, 4 and 6 thread blocks respectively. With two row
+tiles, this gives 1, 2, 2 and 3 prefix evaluations per element. Three input
+sets per shape matched PyTorch exactly. This checks the launch geometry;
+the earlier timing study below used the preceding launch table.
+
 **Temporary peak** is the high-water mark of tensor allocations attributable
 to the cut. Inputs, resident weights and common visible outputs are excluded.
 Allocate each result before releasing inputs at their last use. Count a
