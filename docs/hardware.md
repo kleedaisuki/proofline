@@ -236,6 +236,12 @@ their resolved values when read in another scope.
 
 `proofline calibrate --measure --out device.json` records measurements.
 `proofline calibrate --inspect device.json` reads and validates a profile.
+
+On NVIDIA GPUs, `proofline calibrate --measure --device cuda --extended --out device.json`
+probes TF32, FP64, INT8, MXFP8, MXFP4 and NVFP4. The `format_rates` field
+includes only successful measurements, omitting formats unsupported by the
+GPU or runtime. The probes time GEMM on prepacked inputs, not quantization.
+
 The [measurement catalog](../proofline/config/data/calibration.json) controls
 problem sizes, timing windows, iteration counts and graph replay heuristics.
 Each backend has its own sample budget. For example, to change the CPU copy
