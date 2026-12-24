@@ -26,7 +26,7 @@ public:
     [[nodiscard]] const LocalBindings& locals() const;
 
     [[nodiscard]] std::optional<std::vector<deploy::TextEdit>>
-        render(std::span<const Invocation>) const;
+    render(std::span<const Invocation>, std::vector<semantics::Id>& absorbed_calls) const;
 
 private:
     struct Index;

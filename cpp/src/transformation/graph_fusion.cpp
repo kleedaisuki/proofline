@@ -845,12 +845,17 @@ render(
         for (auto& helper : site->helpers)
             result.helpers.push_back(std::move(helper));
     }
-    auto edits = source.render(calls);
+    auto edits = source.render(calls, result.absorbed_calls);
     if (!edits)
         return {};
     result.edits = std::move(*edits);
     if (tree) {
         const auto& order = tree->alternatives.front();
+        result.absorbed_calls.insert(
+            result.absorbed_calls.end(),
+            order.absorbed_calls.begin(),
+            order.absorbed_calls.end()
+        );
         result.reason = order.reason + "; fuse the final product and its epilogue";
         result.gain += order.gain;
         result.saving_us = order.saving_us;

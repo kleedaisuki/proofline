@@ -115,6 +115,9 @@ struct Alternative {
     Retention retention{}; // The owner is known even at a symbolic extent.
     std::vector<train_memory::Segment> checkpoints;
     bool time_unknown{}; // A known footprint need not imply a known launch or capture price.
+    // Original calls consumed on the optimized path. A replacement can
+    // still reference the Python definition in its fallback expression.
+    std::vector<Id> absorbed_calls;
 };
 
 // Product operands after reassociation, at the caller's original spelling.

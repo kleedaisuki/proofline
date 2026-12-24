@@ -1,4 +1,6 @@
 #include "deployment_extent.hpp"
+#include "deployment_profile.hpp"
+#include "deployment_selection.hpp"
 #include "proofline/transformation/deployment.hpp"
 
 #include <algorithm>
@@ -42,16 +44,22 @@ struct Multiplicity {
 // the opposite direction: a block repeated in a ModuleList owns a different
 // derived tensor at each slot; two calls on the same slot share one.
 using Invocations = std::unordered_map<std::string_view, std::vector<Invocation>>;
+using Outgoing = std::unordered_map<std::string_view, std::vector<const semantics::CallEdge*>>;
+
+Outgoing
+outgoing_calls(const semantics::Linkage& link) {
+    Outgoing outgoing;
+    for (const auto& edge : link.calls)
+        if (!edge.target.empty())
+            outgoing[edge.caller].push_back(&edge);
+    return outgoing;
+}
 
 Invocations
-collect_invocations(const semantics::Linkage& link) {
+collect_invocations(const semantics::Linkage& link, const Outgoing& outgoing) {
     std::unordered_map<std::string_view, const semantics::FunctionFacts*> summaries;
     for (const auto& summary : link.functions)
         summaries.emplace(summary.symbol, &summary);
-    std::unordered_map<std::string_view, std::vector<const semantics::CallEdge*>> outgoing;
-    for (const auto& edge : link.calls)
-        if (!edge.recursive && !edge.target.empty())
-            outgoing[edge.caller].push_back(&edge);
 
     Invocations result;
     std::unordered_map<std::string_view, Multiplicity> parents;
@@ -62,6 +70,8 @@ collect_invocations(const semantics::Linkage& link) {
         const auto incoming = parents[fn.symbol];
         std::set<std::pair<std::string_view, std::string_view>> distinct;
         for (const auto* edge : calls->second) {
+            if (edge->recursive)
+                continue;
             Multiplicity slots = incoming;
             if (edge->receiver.ends_with("[*]")) {
                 std::string_view container = edge->receiver;
@@ -222,6 +232,80 @@ private:
 
 } // namespace
 
+void
+detail::prune_absorbed(
+    const Context& context,
+    const Families& families,
+    std::vector<Selection>& choices
+) {
+    const auto& link = context.linked;
+    if (link.calls.empty() || link.roots.size() == link.program.functions.size())
+        return;
+    // Term IDs are local to a definition. The source cut records which
+    // calls it replaces, rather than treating every nested operand as dead.
+    std::unordered_map<std::string_view, std::unordered_set<Id>> absorbed;
+    for (std::size_t i = 0; i < families.size(); ++i) {
+        const auto& family = families[i];
+        const auto selected = choices[i].decision.selected;
+        if (!selected)
+            continue;
+        const auto& calls = family.alternatives[selected - 1].absorbed_calls;
+        if (!calls.empty())
+            absorbed[family.symbol].insert(calls.begin(), calls.end());
+    }
+    if (absorbed.empty())
+        return;
+
+    Outgoing outgoing = outgoing_calls(link);
+    for (const auto& [symbol, calls] : absorbed)
+        std::erase_if(outgoing[symbol], [&](const auto* edge) {
+            return calls.contains(edge->site);
+        });
+
+    // A site-specific experiment keeps that definition as an entry point.
+    // A rule-wide preference still applies only to reachable uses.
+    std::vector<std::string_view> work(link.roots.begin(), link.roots.end());
+    if (context.target && !context.target->choices.empty())
+        for (const auto& family : families)
+            if (SourceProfile(*context.target, family).pinned_definition())
+                work.push_back(family.symbol);
+    std::unordered_set<std::string_view> live;
+    while (!work.empty()) {
+        const auto symbol = work.back();
+        work.pop_back();
+        if (!live.insert(symbol).second)
+            continue;
+        if (const auto it = outgoing.find(symbol); it != outgoing.end())
+            for (const auto* edge : it->second)
+                work.push_back(edge->target);
+    }
+    std::erase_if(outgoing, [&](const auto& pair) { return !live.contains(pair.first); });
+    const auto invocations = collect_invocations(link, outgoing);
+    // Include only definitions discovered by the linker. The source
+    // closure also contains factories and constructors without call edges.
+    std::unordered_map<std::string_view, std::size_t> counts;
+    for (const auto& fn : link.program.functions) {
+        auto& calls = counts[fn.symbol];
+        if (!live.contains(fn.symbol))
+            continue;
+        if (const auto it = invocations.find(fn.symbol); it != invocations.end())
+            for (const auto& site : it->second)
+                calls += std::min(std::numeric_limits<std::size_t>::max() - calls, site.count);
+        calls = std::max<std::size_t>(1, calls);
+    }
+    for (auto& choice : choices) {
+        const auto it = counts.find(choice.symbol);
+        if (it == counts.end())
+            continue;
+        choice.calls = it->second;
+        if (choice.calls)
+            continue;
+        choice.decision.selected = 0;
+        choice.reason = "All optimized calls absorbed by caller; retain Python body for fallback";
+        choice.decision.reason = choice.reason;
+    }
+}
+
 struct Context::Lookup {
     std::unordered_multimap<SourceSpan, const Node*, SpanHash> nodes;
     std::unordered_map<const Node*, const Node*> parents;
@@ -291,7 +375,7 @@ Context::Context(
         lookup_->functions.emplace(fn.symbol, &fn);
     for (const auto& model : program.models)
         lookup_->models.emplace(model.symbol, &model);
-    lookup_->invocations = collect_invocations(linked);
+    lookup_->invocations = collect_invocations(linked, outgoing_calls(linked));
     Closure(*this, lookup_->live).run();
 }
 

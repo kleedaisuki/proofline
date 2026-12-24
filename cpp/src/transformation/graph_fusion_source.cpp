@@ -471,7 +471,7 @@ Source::locals() const {
 }
 
 std::optional<std::vector<TextEdit>>
-Source::render(std::span<const Invocation> calls) const {
+Source::render(std::span<const Invocation> calls, std::vector<Id>& absorbed_calls) const {
     Cut cut;
     Ids seen;
     std::vector<const Invocation*> order;
@@ -501,6 +501,11 @@ Source::render(std::span<const Invocation> calls) const {
     for (std::size_t i = 1; i < cut.edits.size(); ++i)
         if (cut.edits[i - 1].span.end > cut.edits[i].span.begin)
             return {};
+    // A materialized boundary is still evaluated by the caller. Only the
+    // expanded terms visited inside the selected launches are consumed.
+    for (const Id id : cut.covered)
+        if (const auto it = index_->inlined.find(id); it != index_->inlined.end())
+            absorbed_calls.push_back(it->second);
     return std::move(cut.edits);
 }
 

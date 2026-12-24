@@ -22,11 +22,7 @@ struct Portfolio {
 
 // A region may rewrite many nonadjacent intervals. A conflict excludes the
 // entire implementation, not just the individual edit that discovered it.
-[[nodiscard]] Portfolio portfolio(
-    const Context&,
-    const Families&,
-    const std::vector<Offer>&,
-    const std::vector<Selection>&
-);
+[[nodiscard]] Portfolio
+portfolio(const Context&, const Families&, const std::vector<Offer>&, std::vector<Selection>&);
 
 } // namespace proofline::transformation::deploy::detail

@@ -346,6 +346,9 @@ Body::erase(const Edit& change, Families& out) {
             }))
             continue;
         removed.insert(stmt);
+        for (const Term& term : source_.terms)
+            if (contains(value->location, term.location) && ctx_.function(term.target))
+                alt.absorbed_calls.push_back(term.id);
         anchor = stmt->location;
         origins.push_back(id);
         alt.edits.push_back(syntax::remove(ctx_, *stmt));
@@ -497,6 +500,8 @@ Body::reuse(Id target, const Ids& duplicates, Families& out) {
         std::string replacement = render(id, values);
         if (!origin || replacement.empty())
             return;
+        if (const auto* site = definitions_.at(id).site)
+            alt.absorbed_calls.push_back(site->call);
         alt.edits.push_back({origin->location, std::move(replacement)});
     }
     if (!named && !values.replacements.contains(target))
@@ -520,6 +525,7 @@ Body::inline_call(const InlineSite& site, Families& out) {
     Alternative alt{"expanded", {{call->location, std::move(value)}}};
     alt.gain = 0.1;
     alt.reason = "Expose a pure tensor helper to its caller's fusion region";
+    alt.absorbed_calls.push_back(site.call);
     out.push_back({"inline", source_.symbol, call->location, {std::move(alt)}, {}, {site.call}});
 }
 
@@ -635,6 +641,9 @@ Body::reassociate(
     // Every tree contracts the same ordered occurrences (including aliases).
     // Source captures and removals are shared. Only the product slots differ.
     Family family{"reassociate", source_.symbol, origin->location, {}, {}, members};
+    for (const Id id : members)
+        if (const auto* site = definitions_.at(id).site)
+            common.absorbed_calls.push_back(site->call);
     const auto append = [&](const std::vector<compiler::Edge>& steps,
                             const Saving& saving,
                             const machine::Variant* extra) {

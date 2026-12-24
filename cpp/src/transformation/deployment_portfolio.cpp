@@ -1,5 +1,6 @@
 #include "deployment_portfolio.hpp"
 #include "demand_attention_cost.hpp"
+#include "deployment_selection.hpp"
 #include "proofline/transformation/edit_policy.hpp"
 #include "train_timeline.hpp"
 
@@ -25,6 +26,8 @@ RetainedState
 Plan::retained_state() const {
     RetainedState state;
     for (const Selection& site : decisions) {
+        if (!site.calls)
+            continue;
         const auto& choice = site.decision;
         const auto& variant = choice.variants.at(choice.selected);
         if (site.retention == Retention::None && !variant.cost.retained_bytes)
@@ -250,7 +253,7 @@ public:
         }
     }
 
-    Portfolio
+    Indices
     run(double floor) {
         Problem work;
         Schedule fixed;
@@ -296,19 +299,26 @@ public:
             return std::tuple{plan.missing, pressure, -plan.gain, bytes};
         };
         Schedule& best = *std::ranges::min_element(frontier, {}, rank);
-        // Include unpriced regions in the coverage report, without inventing
-        // a byte count for either the original or its replacement.
+        return std::move(best.members);
+    }
+
+    // Reconstruct from the installed cuts: an absorbed helper contributes
+    // neither its fast implementation nor its original workspace.
+    Storage
+    storage(const Indices& members, double floor) const {
+        Schedule plan;
+        plan.storage.workspace_bytes = floor;
         std::vector<bool> installed(offers_.size());
-        for (Index i : best.members)
+        for (Index i : members) {
             installed[i] = true;
+            plan.include(choices_, offers_[i].family, offers_[i].variant);
+        }
         for (const Original& baseline : originals_)
-            if ((!memory_ && !budget_) || !baseline.priced)
-                if (!std::ranges::any_of(baseline.covered_by, [&](Index i) {
-                        return installed[i];
-                    }))
-                    best.include(choices_, baseline.family, 0);
-        best.price_tape(timeline_);
-        return {std::move(best.members), best.storage};
+            if (choices_[baseline.family].calls
+                && !std::ranges::any_of(baseline.covered_by, [&](Index i) { return installed[i]; }))
+                plan.include(choices_, baseline.family, 0);
+        plan.price_tape(timeline_);
+        return plan.storage;
     }
 
 private:
@@ -514,13 +524,20 @@ portfolio(
     const Context& context,
     const Families& families,
     const std::vector<Offer>& offers,
-    const std::vector<Selection>& choices
+    std::vector<Selection>& choices
 ) {
     const TrainingTimeline timeline(context, families, choices);
     const bool streamed =
         std::ranges::any_of(families, [](const Family& f) { return f.rule == "row_stream"; });
     const double floor = streamed ? tail::prefix_workspace(context) : 0.;
-    return Planner(offers, choices, context.target, timeline).run(floor);
+    Planner planner(offers, choices, context.target, timeline);
+    Indices members = planner.run(floor);
+    for (const Index i : members)
+        choices[offers[i].family].decision.selected = offers[i].variant;
+    prune_absorbed(context, families, choices);
+    std::erase_if(members, [&](Index i) { return !choices[offers[i].family].calls; });
+    const Storage storage = planner.storage(members, floor);
+    return {std::move(members), storage};
 }
 
 } // namespace detail

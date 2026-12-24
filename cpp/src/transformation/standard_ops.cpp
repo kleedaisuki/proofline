@@ -907,15 +907,7 @@ Cut::call(StandardOp& result) {
     code = "(" + newline + code + newline + "if (";
     for (std::size_t i = 0; i < guards_.size(); ++i)
         code += newline + (i ? "    and " : "    ") + guards_[i];
-    return code
-           + newline
-           + ")"
-           + newline
-           + "else "
-           + fallback(ctx_.node(root_->location))
-           + "\n"
-           + indent
-           + ")";
+    return code + newline + ")" + newline + "else " + result.reference + "\n" + indent + ")";
 }
 
 std::optional<StandardOp>
@@ -939,9 +931,13 @@ Cut::render() {
     }
     result.members.assign(matched_.begin(), matched_.end());
     std::ranges::sort(result.members);
+    for (const Id id : result.members)
+        if (graph_.callee(graph_.find(id)))
+            result.absorbed_calls.push_back(id);
     for (const Node* assignment : assignments_)
         result.consumed.push_back(syntax::remove(ctx_, *assignment));
     result.requires_module_dispatch = !guards_.empty();
+    result.reference = fallback(ctx_.node(root_->location));
     result.expression = call(result);
     return result;
 }
@@ -1047,6 +1043,7 @@ library_family(const Context& ctx, const StandardOp& op, const graph_fusion::Ker
                  : op.op == "scaled_dot_product_attention" ? 6
                                                            : 3;
     named.reason = "Expose " + op.op + " to PyTorch and downstream graph fusion";
+    named.absorbed_calls = op.absorbed_calls;
     Family family{op.op, op.symbol, op.location, {std::move(named)}, {}, op.members};
     if (!price_standard(ctx, op, kernel, family))
         family.alternatives.clear();

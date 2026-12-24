@@ -286,7 +286,6 @@ schedule(const Context& context, Families& families, Plan& plan) {
         const Offer& offer = offers[index];
         auto& result = results[offer.family];
         auto& decision = result.decision;
-        decision.selected = offer.variant;
         result.retention = families[offer.family].alternatives[offer.variant - 1].retention;
         const auto& winner = decision.variants[offer.variant];
         if (decision.requested)
