@@ -28,13 +28,65 @@ generated project; running it requires neither Proofline nor FX.
 | [Convolution or linear plus BatchNorm](../cpp/src/transformation/weight_fold.cpp) | With running statistics, multiply output channels by `gamma / sqrt(var + eps)` and transform the bias. Transposed convolutions partition the filter by group first. | Apply the folded filter. Batch statistics still require a reduction, including evaluation with `track_running_stats=False`. |
 
 Original parameters and buffers remain the checkpoint authority. A reload
-clears the owning module's derived state. Eager calls also compare tensor
-identity, available version counters, configuration, dtype and device before
-reuse. Compiled calls rely on the stable-weight contract. Use a checkpoint
-reload for changes to compiled weights or tensors without version counters.
-Training, enabled gradients and module forward hooks use the live path.
-Derivation runs outside autocast; the activation operation inherits the
-caller's precision policy.
+clears the owning module's derived state. Derivation runs outside autocast;
+the activation operation inherits the caller's precision policy.
+
+### Choosing the entry contract
+
+* **`--dispatch static --frozen`** targets a fixed inference deployment. Move
+  the model to its serving device and dtype before first use. Keep the module
+  topology, configuration, weights and input contract stable between loads.
+  The first call prepares the receiver's weights; warm calls use them directly.
+  Loading a new checkpoint through `load_state_dict` starts a new lifetime.
+  The published forward contains only the selected computation: for example,
+  a merged adapter calls `functional.linear` instead of retaining both the
+  adapter branches and a runtime eligibility test.
+* **`--dispatch multiversion`** (default) **and `--dispatch adaptive`**
+  select the weight path once per region. A joint projection/kernel region
+  owns that choice at its outer entry. Training, enabled gradients and module
+  forward hooks use the author's original operations. Eager calls compare
+  tensor identity, available version counters, configuration, dtype and device
+  before reuse. Compiled calls rely on the stable-weight contract. Use a
+  checkpoint reload for compiled weights or tensors without version counters.
+
+In all modes C++ selects output layout, transpose orientation, escaping
+slices and BatchNorm application from the graph. A joined projection emits
+neither split widths nor materialization code; a grouped transposed convolution
+emits the appropriate dimensionality instead of a table of convolution types.
+The [source deployment tests](../tests/source/test_deploy_weights.py) exercise
+these choices and checkpoint replacement on CPython 3.13 and PyTorch 2.11
+(CPU, 2026-12-24).
+
+### Cold CUDA compilation and cache ownership
+
+`torch.compile(model, mode="reduce-overhead", fullgraph=True)` can be the
+first call after a checkpoint load. A [CUDA graph tree](https://github.com/pytorch/pytorch/blob/v2.11.0/docs/source/user_guide/torch_compiler/torch.compiler_cudagraph_trees.md)
+can recycle the storage of a previous invocation's outputs. On PyTorch
+versions with the [CUDA graph partition tag](https://github.com/pytorch/pytorch/blob/v2.8.0/aten/src/ATen/native/tags.yaml),
+the cold CUDA trace registers one process-wide copy operation lazily.
+Inductor schedules the snapshot copy outside graph capture. The current
+invocation uses the recipe result while the module retains the copy.
+Subsequent invocations read the snapshot directly.
+
+The distinction matters even with identical numerical values. If a shared
+layer feeds the durable copy back into the cold graph, another partition may
+return it as a pass-through output and put it back under graph-tree ownership.
+During tracing the generated read redirects that use to the recipe result.
+The [shared-projection regression](../tests/source/test_deploy_weights.py)
+exercises a second call within one graph and repeated checkpoint loads under
+Inductor (2026-12-24, PyTorch 2.11, CUDA). Ordinary eager calls and manual
+CUDA graph recording after an eager warmup reuse the original prepared tensors.
+On PyTorch releases predating the partition tag, prepare once in eager mode
+after each load before enabling CUDA graph trees.
+
+On PyTorch 2.2, Dynamo can trace a module's bound-method type, but cannot
+inspect its instance dictionary or compare tensor identities. The generated
+compiled path uses the frozen receiver contract until checkpoint reload;
+eager calls retain the complete live-state checks. The fallback uses
+[`torch._utils.is_compiling`](https://github.com/pytorch/pytorch/blob/v2.2.2/torch/_dynamo/variables/torch.py)
+so importing a published model leaves Dynamo unloaded. Verified on CPython
+3.11 and PyTorch 2.2.2 CPU with eager inference, full-graph tracing and strict
+checkpoint reload (2026-12-24).
 
 ## Interpreting a decision
 

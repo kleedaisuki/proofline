@@ -13,6 +13,15 @@ same weights, including how to recover the two Inductor regressions.
 
 ## Proofline versus torch.compile on the same calls
 
+For the current defaults, see the [automatic replay comparison](../../docs/dispatch-benchmark.md).
+The [fresh-checkout commands](../../docs/dispatch-benchmark.md#run-on-a-fresh-checkout)
+compare this compiler's defaults with `cuda_graphs=False` on pinned
+upstream models. The historical comparison also uses archived projects.
+It pairs ordinary calls on the published projects with the preceding exports,
+explicitly disabled CUDA graphs, static dispatch and both Inductor modes.
+An independently captured device clock is a diagnostic rather than a
+substitute for the call a user receives.
+
 These are paired comparisons on the **same inputs in the same round**.
 The [single-forward study](../../docs/compare-forward.md) compares the
 upstream model, Proofline auto, torch.compile, and the Inductor-oriented
@@ -89,8 +98,8 @@ $py -m benchmarks.community.deploy --backend auto --profile "$profile" --invento
 $py -m benchmarks.community.programs
 $py -m benchmarks.community.deploy --backend torch --inventory
 $py -m benchmarks.community.deploy --backend inductor --inductor --inventory
-$py -m benchmarks.community.deploy --backend triton --inventory --models cora v3 stories
-$py -m benchmarks.community.deploy --backend cuda --inventory --models cora v3 stories
+$py -m benchmarks.community.deploy --backend triton --inventory --instrument-dispatch --models cora v3 stories
+$py -m benchmarks.community.deploy --backend cuda --inventory --instrument-dispatch --models cora v3 stories
 $py -m benchmarks.community.hardware --rounds 80 --output build/community/hardware-final
 $py -m benchmarks.community.rematerialize
 $py -m benchmarks.community.capacity --cap-mib 512
@@ -103,13 +112,32 @@ $py -S -m benchmarks.community.source_results
 ```
 
 `build/community/source-results.md` and its linked SVG cover timings,
-peak allocations, dispatch counters, numerical agreement, plans, patches
+peak allocations, optional dispatch counters, numerical agreement, plans, patches
 and training capacity. `build/community/programs/summary.md` compares
 [complete measured alternatives](programs.py), independently of the
 analytical model. The last command renders the results offline. It adds
 links to the whole-program, spatial, generation and training studies as
 their summaries become available. For portable loading and numerical checks use
 `python -m benchmarks.community.deploy --cpu`.
+
+The [deployment runner](deploy.py) keeps counters out of timed exports.
+Direct host calls use the published model's native replay policy; the
+legacy `eager` JSON key identifies this clock. `replay_entries` lists
+eligible methods, distinct from observed graph launches. The separate
+graph clock captures both routes externally. With `--inductor` the
+harness owns replay for both compiled models.
+Its `--instrument-dispatch` flag publishes a second copy under each case's
+`diagnostic/` directory after timing and allocation measurements. The
+runner checks that the same implementations and replay entries won,
+loads the same weights, and runs one pass over the inputs on the selected
+device. Counters reflect Python calls during setup, capture and fallback;
+graph replay itself executes the recorded kernels directly. Read
+`diagnostic.dispatch_calls` in the report for that pass. Older reports
+recorded counts on the measured project itself under `dispatch_calls`.
+Empty statistics on an uninstrumented export say nothing about which path
+executed. For the straight-line [hardware probes](hardware.py), the CUDA
+graph inventory checks emitted Triton kernel names directly, including
+cuts that also call a library GEMM.
 
 ### What changed on a complete deployment, 2026-12-23
 
@@ -189,6 +217,11 @@ selects by latency, minimum peak or latency under the original request's
 measured peak; replay uses new prompts. See the [request study](../../docs/decode-benchmark.md)
 and `build/community/decode/idle/summary.md` for the individual programs, token
 agreement, cache allocations and observed graph replays.
+
+`decode --steps 1` and `decode --prefix-only` both request an explicit
+one-token plan. The latter still generates the requested number of tokens
+by recomputing each growing prefix. Omitting `decode_steps` at the source
+API instead lets the generated model choose by request length at runtime.
 
 With the request-pool implementation and fixed CPU affinity, at batch
 one with a 32-token prompt and 32 generated tokens, the original request
@@ -689,9 +722,9 @@ profile=benchmarks/community/rtx3070ti-laptop.json
 ```
 
 In `build/community/deployed/{auto,auto-memory,auto-budget}/report.json`,
-each case records `memory.reference` and `memory.candidate`. The eager CUDA
+each case records `memory.reference` and `memory.candidate`. The direct CUDA
 memory pass runs after all timing pairs, with fresh imports to isolate
-dispatch counters and graph-only input staging. Each arm warms three times,
+graph-only input staging. Each arm warms three times,
 strictly reloads the same checkpoint, and measures one preparation call
 followed by three single forwards on the first input batch. The output is
 released between calls. The [PyTorch CUDA allocator](https://docs.pytorch.org/docs/stable/notes/cuda.html#memory-management)

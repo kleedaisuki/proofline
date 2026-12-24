@@ -16,11 +16,10 @@ class that grows the token tensor. For the
 ```sh
 src=build/community/assets/nlp
 proofline source optimize "$src" --entry Transformer --frozen \
-  --backend auto --semantics numerical --decode-steps 16 \
+  --semantics numerical \
   --input tokens=1,448:int64 --bind params.dim=64 --bind params.n_layers=5 \
   --bind params.n_heads=8 --bind params.n_kv_heads=4 --bind params.hidden_dim=172 \
   --bind params.vocab_size=512 --bind params.multiple_of=4 --bind params.max_seq_len=512 \
-  --profile benchmarks/community/rtx3070ti-laptop.json \
   --emit-source build/decoder --emit-patch build/decoder.patch -o build/decoder.json
 git apply --check --directory="$src" build/decoder.patch
 ```
@@ -29,12 +28,18 @@ Load the original checkpoint in the published project, call `eval()`, and
 use the usual `model.generate(idx, max_new_tokens=16, ...)`. The request
 owns sampling, token growth and cropping. The model keeps its ordinary
 `forward`, state dictionary and training API. For Python use
-`compile_files(..., stage="optimize", inference=True, decode_steps=16,
-semantics="algebraic")`. Frozen inference additionally allows
-[projection snapshots](source-weights.md). The default workload is a
-single forward, with the generation method left intact. The query's step
-count prices a workload; the original call's actual argument determines
-the runtime capacity.
+`compile_files(..., stage="optimize", inference=True, semantics="numerical")`.
+Frozen inference additionally allows [projection snapshots](source-weights.md).
+
+**The generation call supplies the length by default.** With inference or
+frozen weights and algebraic or numerical semantics, an eligible loop gets
+a request-local implementation even when the source query has neither a
+device profile nor a token count. Exact semantics keeps the author's
+generation order. An explicit `--decode-steps N` prices a concrete workload
+and implies inference. `--decode-steps 1` requests prefill only. The query
+never substitutes a fixed loop count for the actual generation argument.
+When the count remains symbolic, request storage and latency are reported
+as unknown rather than priced as a fictitious one-token request.
 
 ## What belongs to the compiler, the request and the service?
 
@@ -74,11 +79,23 @@ covers the entire source edit, including methods in other files.
 | `compact_kv` | Per-layer keys and values, allocated once in prefill | Compute one new token against views of the populated prefix. |
 | `graph_kv` | Compact history, cursor, valid-length information and a CUDA graph within the request | Capture the one-token computation on NVIDIA and replay it, leaving the user's sampling outside capture. |
 
-Use `profile.choices.decode_cache` to request an alternative by name.
-For `graph_kv`, use an NVIDIA target and at least three incremental inputs
-after prefill. The [request benchmark](decode-benchmark.md) measures the
-host work, device work and warmed allocation of all these programs, then
-republishes the winners from the original sources.
+The default CUDA-capable export chooses `graph_kv` for repeated increments.
+The [request boundary](../cpp/src/transformation/decode_graph.cpp) selects
+the path once, using the number of increments that fit **before** the
+context shifts. With enough room, a single prediction uses just the
+prompt, two or three use compact K/V, and four or more on NVIDIA CUDA
+can amortize one warm-up and at least two replays. CPU execution uses
+compact prefix views. The graph records the decoder, while sampling and
+the Python loop stay outside. A request supplying its own K/V state
+goes directly to the decoder rather than nesting a forward graph.
+
+Use `--no-cuda-graphs` (`cuda_graphs=False`) to leave the compact and
+recompute alternatives available without native replay. An explicit
+non-NVIDIA target or the Inductor backend likewise leaves graph capture
+to the downstream executor. Use `profile.choices.decode_cache` to request
+an available alternative by name. The [request benchmark](decode-benchmark.md)
+measures the host work, device work and warmed allocation of all these
+programs, then republishes the winners from the original sources.
 
 ## Where the transformation applies
 
@@ -182,24 +199,30 @@ A growing eager cache and a captured graph have different launch costs.
 `launch_us` prices device launches; `host_launch_us` is the effective CPU
 time per modeled submission. The model takes the larger of overlapped
 host and GPU costs per step. `graph_capture_us` is paid once per request.
-The device-only profile above still exposes the graph's work and storage.
-The graph's `score_us` becomes comparable with calibrated host and capture
-prices or paired measurements. A short prompt can favor caching even for
+Device-only prices still expose the graph's work, storage and device time.
+When replay is a candidate, comparing only device times would charge its
+extra bookkeeping while assigning zero value to avoided host launches.
+The default therefore ranks by coverage (reuse plus replay, then reuse)
+and leaves `score_us` unset for the family until host and capture prices
+or paired measurements are available. Calibrated prices can select the
+original or compact path. Memory objectives and budgets use the same
+storage quotes as before. A short prompt can favor caching even for
 memory when the uncached alternative grows large temporaries. Conversely,
 a long prompt can already set the peak at prefill, making any additional
 cache expensive. Compare both for the actual batch and output length.
 
-For the command above, the **device-only estimates** in
-`build/decoder.json` are:
+Adding `--decode-steps 16 --profile benchmarks/community/rtx3070ti-laptop.json`
+to the command above gives a fixed-length, device-only example. The
+**device estimates** (`cost.us`, distinct from end-to-end wall time) are:
 
-| Temporal choice | Work (FLOPs) | Traffic (B) | Retained (B) | Peak (B) | Comparable µs |
+| Temporal choice | Work (FLOPs) | Traffic (B) | Retained (B) | Peak (B) | Device µs |
 |---|---:|---:|---:|---:|---:|
 | Prefix recomputation | 5,831,095,680 | 268,122,240 | 0 | 955,632 | 1,790.32 |
 | Compact K/V | 373,066,880 | 75,439,120 | 592,640 | 1,517,312 | 1,152.90 |
-| Graph with grouped heads | 373,504,280 | 48,010,728 | 594,512 | 1,519,184 | Needs host calibration |
+| Graph with grouped heads | 373,504,280 | 48,010,728 | 594,512 | 1,519,184 | 1,565.55 |
 
-This query picks compact K/V. Adding `--objective memory` favors prefix
-recomputation for the same shape. A graph may execute more device kernels
+The latency default favors graph replay. Adding `--objective memory` favors
+prefix recomputation for the same shape. A graph may execute more device kernels
 while submitting far fewer operations from Python. Before deploying to a
 latency-sensitive service, compare against the **optimized prefix** rather
 than just the upstream model. Use paired requests, include graph setup and
@@ -232,5 +255,7 @@ Related designs: [grouped-query attention](https://arxiv.org/abs/2305.13245),
 [Hugging Face cache strategies](https://huggingface.co/docs/transformers/kv_cache),
 [llama2.c's explicit per-layer cache](https://github.com/karpathy/llama2.c/blob/350e04fe35433e6d2941dce5a1f53308f87058eb/run.c)
 and [PyTorch CUDA graph constraints](https://docs.pytorch.org/docs/stable/notes/cuda.html#cuda-graphs).
-The observations above were established 2026-12-23 UTC against development
-sources based on `27d329c`, PyTorch 2.11.0+cu128 and an RTX 3070 Ti Laptop.
+The decisions above were reproduced 2026-12-24 UTC on the working tree
+based on `feecac7`, CPython 3.13 and the RTX 3070 Ti Laptop profile.
+Source and saved-IR publication produced identical patches for the dynamic
+request, fixed-length latency and fixed-length memory configurations.
