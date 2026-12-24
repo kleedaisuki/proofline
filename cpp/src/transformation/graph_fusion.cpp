@@ -1,5 +1,6 @@
 #include "proofline/transformation/graph_fusion.hpp"
 
+#include "../kernels/emission_internal.hpp"
 #include "deployment_cost.hpp"
 #include "deployment_profile.hpp"
 #include "graph_fusion_kernels.hpp"
@@ -195,7 +196,11 @@ class Pricing {
     }
 
     std::optional<Cost>
-    product(const Term& term, const kernels::Guard* guard = nullptr) const {
+    product(
+        const Term& term,
+        const kernels::Guard* guard = nullptr,
+        bool has_prelude = false
+    ) const {
         if (term.inputs.size() < 2)
             return {};
         const auto lhs = shape(*terms_.at(term.inputs[term.op == "addmm" ? 1 : 0]));
@@ -218,7 +223,7 @@ class Pricing {
             n,
             guard->block,
             scalar ? guard->block * guard->block / 32 : guard->warps,
-            scalar ? 1 : 3,
+            scalar ? 1 : kernels::emission::triton_gemm_stages(has_prelude),
             scalar || options_.dtype == "fp32"
         );
     }
@@ -363,7 +368,7 @@ public:
                 cost.scratch = guard.block * sizeof(float);
             return machine::estimate(hardware, cost);
         }
-        const auto matrix_cost = product(*matrix, &guard);
+        const auto matrix_cost = product(*matrix, &guard, launch.prelude.has_value());
         if (!matrix_cost)
             return {};
         double cache_us{};
@@ -839,11 +844,11 @@ render(
         );
         if (!site)
             return {};
-        calls.emplace_back(launch.root, kernel.members, kernel.inputs, std::move(site->callable));
+        site->result = launch.root;
+        calls.emplace_back(launch.root, kernel.members, kernel.inputs, site);
         if (tree)
             calls.back().product = tree->product;
-        for (auto& helper : site->helpers)
-            result.helpers.push_back(std::move(helper));
+        result.devices.push_back(std::move(site));
     }
     auto edits = source.render(calls, result.absorbed_calls);
     if (!edits)
@@ -1073,13 +1078,16 @@ bind_standard(const Context& context, const StandardOp& op) {
     if (!site)
         return {};
     variant.reason = "Bind " + op.op + " to a generated inference kernel";
-    variant.helpers = std::move(site->helpers);
-    std::string call = site->callable + "(lambda: (" + op.expression + ")";
-    for (const auto& operand : op.operands)
-        call += ", " + operand;
+    site->span = op.location;
+    site->result = op.root;
+    site->arguments = op.operands;
+    // A reference to the author's expression is both smaller and a better
+    // downstream graph than another library-version dispatch on a miss.
+    site->reference = "(" + op.reference + ")";
     if (dynamic)
-        call += ", " + op.epsilon_expression;
-    variant.edits.front().replacement = call + ")";
+        site->arguments.push_back(op.epsilon_expression);
+    variant.edits.front().replacement = site->expression(context);
+    variant.devices.push_back(std::move(site));
     return family;
 }
 

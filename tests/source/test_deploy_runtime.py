@@ -1,4 +1,4 @@
-"""Use the published GPU source from an ordinary Python process, without a GPU."""
+"""Exercise opt-in launch diagnostics from standalone exports and CUDA graphs."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ def _export(
         semantics="algebraic",
         inputs=inputs,
         inference=True,
+        instrument_dispatch=True,
         emit_source=output,
     )
     assert any(

@@ -365,3 +365,47 @@ class Conflict(torch.nn.Module):
     assert not summary["invariants"]["unreachable_blocks"]
     dead: list[int] = summary["refinements"]["unreachable_blocks"]
     assert all(_term(body, op)["block"] in dead for op in ("relu", "float"))
+
+
+def test_peer_shape_supplies_the_row_width_to_a_multiversion_gpu_region(
+    tmp_path: Path,
+) -> None:
+    source: Path = tmp_path / "source"
+    source.mkdir()
+    model: Path = source / "peer.py"
+    model.write_text(
+        """import torch
+class Peer(torch.nn.Module):
+    def forward(self, x, y):
+        if x.shape != y.shape or y.shape != (4, 128, 64):
+            return x
+        if x.dtype != y.dtype or y.dtype != torch.float16:
+            return x
+        if x.device == y.device and y.is_cuda and x.is_contiguous():
+            return torch.softmax(x.relu() * 2.0, dim=-1)
+        return x
+""",
+        encoding="utf-8",
+    )
+    report: Document = compile_files(
+        model,
+        project_root=source,
+        stage="optimize",
+        entry="Peer",
+        semantics="numerical",
+        backend="triton",
+        dtype="fp16",
+        dispatch="multiversion",
+        inference=True,
+        emit_source=tmp_path / "optimized",
+    )
+    (region,) = report["deployment"]["device_regions"]
+    assert region["inputs"] == ["x"]
+    (launch,) = region["launches"]
+    assert {
+        "x0.width=64",
+        "x0.rank=3",
+        "x0.cuda",
+        "x0.dtype=fp16",
+        f"{launch}.width=64",
+    } <= set(region["folded"])

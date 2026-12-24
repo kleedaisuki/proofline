@@ -213,28 +213,32 @@ pair(
     auto site = emit_rotary_site(ctx, anchor.file, "rotary_" + std::to_string(anchor.begin));
     if (!site)
         return;
-    const std::string order = reversed ? "[::-1]" : "";
-    edit->replacement += site->callable
-                         + "(lambda: ("
-                         + syntax::expression(ctx, first.expression)
-                         + ", "
-                         + syntax::expression(ctx, second.expression)
-                         + ")"
-                         + order;
-    for (const auto& input : *inputs)
-        edit->replacement += ", " + std::string(input.name);
-    edit->replacement += ")" + order;
+    site->span = anchor;
+    site->assignment = std::move(edit->replacement);
+    site->reverse = reversed;
+    site->reference = "("
+                      + syntax::expression(ctx, first.expression)
+                      + ", "
+                      + syntax::expression(ctx, second.expression)
+                      + ")";
+    for (const auto& input : *inputs) {
+        site->arguments.emplace_back(input.name);
+        site->kernel.inputs.push_back(input.id);
+    }
+    edit->replacement = site->expression(ctx);
     deploy::Family family{"gpu_rotary", original.symbol, anchor, {}, {}, {}, {}};
     for (const Term* term : {first.root, second.root})
         family.origins.insert(family.origins.end(), {term->inputs[0], term->inputs[1], term->id});
     family.alternatives.push_back(
         {ctx.settings.backend == deploy::Backend::Cuda ? "cuda.rotary" : "triton.rotary",
          {std::move(*edit)},
-         std::move(site->helpers),
+         {},
          5,
          {},
          "Compute both complex components in one launch sharing four tensor loads"}
     );
+    site->kernel.members = family.origins;
+    family.alternatives.front().devices.push_back(std::move(site));
     price(ctx, *first.root, *inputs, family);
     if (deploy::detail::offer_device(ctx, family, family.alternatives.front()))
         result.push_back(std::move(family));
@@ -264,74 +268,142 @@ append_rotary(
 }
 
 namespace {
+// Rank and correspondence of the live strides are compile-time facts.
+// Keep only the extents which map a flat offset to an axis. Dimension 0
+// is the final quotient, so a change of batch needs no extra parameter.
+struct RankedAccess {
+    std::string signature, coordinates, parameters;
+    std::array<std::string, 4> address;
+
+    RankedAccess(const RotaryAxes& shape, bool cuda) {
+        const auto parameter = [&](const std::string& name, const std::string& source) {
+            signature += ", int " + name;
+            parameters += ", " + source;
+            return name;
+        };
+        std::string current = cuda ? "i" : "offsets";
+        for (auto axis = shape.rank; axis-- > 0;) {
+            const auto idx = std::to_string(axis);
+            const auto coord = "axis" + idx;
+            const auto line = [&](const std::string& name, const std::string& value) {
+                coordinates += cuda ? "    unsigned long long " + name + " = " + value + ";\n"
+                                    : "        " + name + " = " + value + "\n";
+            };
+            if (axis) {
+                const auto dim = cuda ? parameter("d" + idx, "args[0].shape[" + idx + "]")
+                                      : "DIMS[" + std::to_string(axis - 1) + "]";
+                line(coord, current + " % " + dim);
+                const auto quotient = "row" + idx;
+                line(quotient, current + (cuda ? " / " : " // ") + dim);
+                current = quotient;
+            } else {
+                line(coord, current);
+            }
+        }
+        for (std::size_t n = 0; n < address.size(); ++n) {
+            const auto arg = std::to_string(n);
+            std::vector<std::string> terms;
+            for (const auto& [axis, stride] : shape.inputs[n]) {
+                const auto dim = std::to_string(stride);
+                const auto scale =
+                    cuda ? parameter("s" + arg + "_" + dim, "args[" + arg + "].stride(" + dim + ")")
+                         : "STEPS[" + arg + "][" + dim + "]";
+                terms.push_back("axis" + std::to_string(axis) + " * " + scale);
+            }
+            if (terms.empty())
+                address[n] = cuda ? "0" : "offsets * 0";
+            else
+                address[n] = join(terms, " + ");
+        }
+        if (!cuda)
+            signature = ", DIMS: tl.constexpr, STEPS: tl.constexpr";
+    }
+};
+
 std::string
-cuda_rotary() {
-    // Let NVRTC fold each division once for this physical layout. Pointer
-    // values, streams and the number of grid blocks are runtime quantities.
-    return R"PY(
+cuda_rotary(bool direct, const std::optional<RankedAccess>& ranked) {
+    std::string source = R"PY(
 _rotary_KEY = _cuda_storage + r"""
 extern "C" __global__ void region(
     const scalar* x0, const scalar* x1, const scalar* x2, const scalar* x3,
-    scalar* real, scalar* imag, int size
+    scalar* real, scalar* imag, int size)PY";
+    if (ranked)
+        source += ranked->signature;
+    source += R"PY(
 ) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= size) return;
-    float a = decode(x0[INDEX0]);
-    float b = decode(x1[INDEX1]);
-    float c = decode(x2[INDEX2]);
-    float s = decode(x3[INDEX3]);
-    real[i] = encode(rounded(a * c) - rounded(b * s));
+)PY";
+    if (ranked)
+        source += ranked->coordinates;
+    constexpr std::string_view names = "abcs";
+    for (std::size_t n = 0; n < 4; ++n) {
+        const auto idx = std::to_string(n);
+        source += std::string("    float ")
+                  + names[n]
+                  + " = decode(x"
+                  + idx
+                  + "["
+                  + (ranked ? ranked->address[n] : "INDEX" + idx)
+                  + "]);\n";
+    }
+    source += R"PY(    real[i] = encode(rounded(a * c) - rounded(b * s));
     imag[i] = encode(rounded(a * s) + rounded(b * c));
 }
 """
 
 
-def _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int,
-                layout: tuple[_Layout, ...]) -> tuple[torch.Tensor, torch.Tensor]:
-    return _prepare_KEY(args, block, warps, layout)[0]
-
-
-def _prepare_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int,
-                 layout: tuple[_Layout, ...]) -> _CudaPrepared:
-    source: str = _rotary_KEY
-    for port, (step, run, period, rowstep, wrap) in enumerate(layout):
+def _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int)PY";
+    if (!ranked)
+        source += ",\n                layout: tuple[_Layout, ...]";
+    source += direct ? ") -> tuple[torch.Tensor, torch.Tensor]:\n" : ") -> _CudaPrepared:\n";
+    source += "    source: str = _rotary_KEY\n";
+    if (!ranked)
+        source += R"PY(    for port, (step, run, period, rowstep, wrap) in enumerate(layout):
         row: str = f"(i / {period}u)"
         if wrap:
             row = f"({row} % {wrap}u)"
         address: str = f"{row} * {rowstep}ull + (i % {run}u) * {step}ull"
         source = source.replace("INDEX" + str(port), address)
-    size: int = args[0].numel()
-    return _cuda_prepare(source, args, tuple(args[0].shape), (size,),
+)PY";
+    source += "    size: int = args[0].numel()\n";
+    if (direct)
+        return source
+               + "    real: torch.Tensor = args[0].new_empty(args[0].shape)\n"
+               + "    dims = (size"
+               + (ranked ? ranked->parameters : "")
+               + ",)\n"
+               + R"PY(    imag: torch.Tensor = _cuda_run(source, (*args, real), tuple(real.shape), dims,
+                                   (size + block - 1) // block, block)
+    return real, imag
+)PY";
+    return source + R"PY(    return _cuda_prepare(source, args, tuple(args[0].shape), (size,),
                          (size + block - 1) // block, block, outputs=2)
-
-
-_launch_KEY.prepare = _prepare_KEY
 )PY";
 }
 
 std::string
-triton_rotary() {
-    std::string source = R"(try:
-    import triton
-    import triton.language as tl
-except ImportError:
-    triton = None
-
-if triton is not None:
-    @triton.jit
-    def _kernel_KEY(x0, x1, x2, x3, out_r, out_i, size, LAYOUT: tl.constexpr, BLOCK: tl.constexpr):
+triton_rotary(bool direct, const std::optional<RankedAccess>& ranked) {
+    std::string source = R"(    @triton.jit
+    def _kernel_KEY(x0, x1, x2, x3, out_r, out_i, size)";
+    source += ranked ? ranked->signature : ", LAYOUT: tl.constexpr";
+    source += R"(, BLOCK: tl.constexpr):
         offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < size
 )";
+    if (ranked)
+        source += ranked->coordinates;
     for (int i = 0; i < 4; ++i) {
         const std::string index = std::to_string(i);
-        source += kernels::emission::triton_offset(index, "        ");
+        if (!ranked)
+            source += kernels::emission::triton_offset(index, "        ");
+        const auto address = ranked ? ranked->address[i] : "offset_" + index;
         source += "        v"
                   + index
                   + " = tl.load(x"
                   + index
-                  + " + offset_"
-                  + index
+                  + " + "
+                  + address
                   + ", mask=mask, other=0.).to(tl.float32)\n";
     }
     source += R"(        ac = (v0 * v2).to(out_r.dtype.element_ty).to(tl.float32)
@@ -340,40 +412,73 @@ if triton is not None:
         bc = (v1 * v2).to(out_r.dtype.element_ty).to(tl.float32)
         tl.store(out_r + offsets, ac - bs, mask=mask)
         tl.store(out_i + offsets, a_s + bc, mask=mask)
+)";
+    source = kernels::emission::triton_definition(std::move(source), direct);
+    if (direct)
+        source += "\n_bound_KEY: dict = {}\n";
+    source += R"(
 
-
-def _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int, layout: tuple[_Layout, ...]) -> tuple[torch.Tensor, torch.Tensor]:
-    return _prepare_KEY(args, block, warps, layout)[0]
-
-
-def _prepare_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int, layout: tuple[_Layout, ...]) -> tuple[tuple[torch.Tensor, torch.Tensor], Callable[[tuple[torch.Tensor, ...]], tuple[torch.Tensor, torch.Tensor]]]:
-    size: int = args[0].numel()
+def _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int)";
+    if (!ranked)
+        source += ",\n                layout: tuple[_Layout, ...]";
+    source += ") -> ";
+    source += direct ? "tuple[torch.Tensor, torch.Tensor]:\n"
+                     : "tuple[tuple[torch.Tensor, torch.Tensor], Callable[[tuple[torch.Tensor, "
+                       "...]], tuple[torch.Tensor, torch.Tensor]]]:\n";
+    if (direct) {
+        if (ranked)
+            source += "    steps = (args[0].stride(), args[1].stride(), args[2].stride(), "
+                      "args[3].stride())\n";
+        source += kernels::emission::triton_direct_lookup(
+            "KEY",
+            4,
+            ranked ? ", block, warps, steps" : ", block, warps, layout"
+        );
+        if (ranked)
+            source += "    dims = tuple(args[0].shape[1:])\n";
+    }
+    source += R"(    size: int = args[0].numel()
     grid: tuple[int] = (triton.cdiv(size, block),)
     out_r: torch.Tensor = torch.empty_like(args[0], memory_format=torch.contiguous_format)
     out_i: torch.Tensor = torch.empty_like(out_r)
-    compiled = _kernel_KEY[grid](*args, out_r, out_i, size, layout, BLOCK=block, num_warps=warps, enable_fp_fusion=False)
-    run = _triton_runner(compiled, grid[0], args[0].device.index)
-    if run is None:
-        return (out_r, out_i), lambda values: _prepare_KEY(values, block, warps, layout)[0]
-
+)";
+    const std::string parameters = ranked ? ", dims, steps" : ", layout";
+    source += "    compiled = _kernel_KEY[grid](*args, out_r, out_i, size"
+              + parameters
+              + ", BLOCK=block, num_warps=warps, enable_fp_fusion=False)\n"
+                "    run = _triton_runner(compiled, grid[0], args[0].device.index)\n"
+                "    if run is None:\n";
+    source += direct ? "        return out_r, out_i\n"
+                     : "        return (out_r, out_i), lambda values: _launch_KEY(values, block, "
+                       "warps, layout)[0]\n";
+    source += R"(
     def warmed(args: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor]:
         r: torch.Tensor = torch.empty_like(args[0], memory_format=torch.contiguous_format)
         i: torch.Tensor = torch.empty_like(r)
-        run(args[0], args[1], args[2], args[3], r, i, size, layout, block)
+        run(args[0], args[1], args[2], args[3], r, i, size)"
+              + parameters
+              + R"(, block)
         return r, i
 
-    return (out_r, out_i), warmed
-
-
-_launch_KEY.prepare = _prepare_KEY
 )";
-    return source;
+    return source
+           + (direct ? "    _retain(_bound_KEY, signature, warmed)\n    return out_r, out_i\n"
+                     : "    return (out_r, out_i), warmed\n");
 }
 } // namespace
 
 std::string
-rotary_launcher(const std::string& shared_key, kernels::Backend backend) {
-    std::string source = backend == kernels::Backend::Cuda ? cuda_rotary() : triton_rotary();
+rotary_launcher(
+    const std::string& shared_key,
+    kernels::Backend backend,
+    bool direct,
+    const std::optional<RotaryAxes>& axes
+) {
+    std::optional<RankedAccess> ranked;
+    if (direct && axes)
+        ranked.emplace(*axes, backend == kernels::Backend::Cuda);
+    std::string source = backend == kernels::Backend::Cuda ? cuda_rotary(direct, ranked)
+                                                           : triton_rotary(direct, ranked);
     for (auto pos = source.find("KEY"); pos != source.npos;
          pos = source.find("KEY", pos + shared_key.size()))
         source.replace(pos, 3, shared_key);

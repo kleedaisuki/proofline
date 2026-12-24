@@ -128,6 +128,40 @@ class Views(Module):
 
 
 @pytest.mark.parametrize(
+    ("expression", "other", "steps"),
+    [
+        ("x.T.clone()", [37, 7], "(1, 37)"),
+        ("x[:, ::2]", [7, 19], "(37, 2)"),
+    ],
+)
+def test_static_region_folds_the_actual_view_map(
+    tmp_path: Path, expression: str, other: list[int], steps: str
+) -> None:
+    path: Path = tmp_path / "model.py"
+    path.write_text(
+        f"""import torch
+class Layer(torch.nn.Module):
+    def forward(self, x, y):
+        z = {expression}
+        return torch.relu(z + y) * 2.0
+""",
+        encoding="utf-8",
+    )
+    report: Document = compile_files(
+        path,
+        stage="optimize",
+        entry="Layer",
+        inputs={"x": [7, 37], "y": other},
+        dispatch="static",
+        semantics="numerical",
+        backend="triton",
+        inference=True,
+    )
+    (region,) = report["deployment"]["device_regions"]
+    assert f"x0.strides={steps}" in region["folded"]
+
+
+@pytest.mark.parametrize(
     ("left", "right", "expression"),
     [
         ((7, 37), (37, 7), "torch.relu(x.T + y) * 2.0"),

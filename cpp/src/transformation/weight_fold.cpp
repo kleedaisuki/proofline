@@ -31,35 +31,38 @@ constexpr Pair pairs[]{
     {"torch.nn.ConvTranspose3d", "torch.nn.BatchNorm3d", 5, "conv_transpose3d"}
 };
 
-bool
+const Pair*
 compatible(std::string_view layer, std::string_view norm) {
-    return std::ranges::any_of(pairs, [&](Pair pair) {
-        return pair.layer == layer && pair.norm == norm;
-    });
+    for (const Pair& pair : pairs)
+        if (pair.layer == layer && pair.norm == norm)
+            return &pair;
+    return nullptr;
 }
 
+// A site knows the normalization axis and the exact operation. Share a
+// preparation recipe by orientation, but emit only the selected applications.
 std::string
-fold_runtime() {
-    std::string result = "@P@fold_layers = {\n";
-    for (const auto& pair : pairs) {
-        result += "    @P@"
-                  + std::string(pair.layer)
-                  + ": (@P@"
-                  + std::string(pair.norm)
-                  + ", "
-                  + std::to_string(pair.rank)
-                  + ", ";
-        result += pair.transposed.empty()
-                      ? "None"
-                      : "@P@torch.nn.functional." + std::string(pair.transposed);
-        result += "),\n";
+fold_call(
+    const Context& context,
+    std::vector<Helper>& helpers,
+    std::size_t file,
+    const Pair& pair,
+    unsigned keywords = 0
+) {
+    const bool fixed = context.settings.dispatch == Dispatch::Static;
+    const bool transpose = !pair.transposed.empty();
+    const std::string build = transpose ? "fold_transpose_build" : "fold_build";
+    const std::string config = transpose ? "(norm.eps, layer.groups)" : "(norm.eps,)";
+    const std::string tensors = "(layer.weight, layer.bias, norm.running_mean, norm.running_var,\n"
+                                "               norm.weight, norm.bias, norm.num_batches_tracked)";
+    std::string prepare = "def @P@" + build;
+    if (fixed) {
+        prepare += "(norm, layer):\n    tensors = " + tensors + "\n    config = " + config + "\n";
+    } else {
+        prepare += "(tensors, config):\n";
     }
-    return result + R"py(}
-
-def @P@fold_build(tensors, config):
-    weight, bias, mean, var, gamma, beta, _ = tensors
-    eps, groups = config
-    scale = @P@torch.rsqrt(var + eps)
+    prepare += R"py(    weight, bias, mean, var, gamma, beta, _ = tensors
+    scale = @P@torch.rsqrt(var + config[0])
     shift = (-mean if bias is None else bias - mean) * scale
     if gamma is not None:
         scale = scale * gamma
@@ -67,41 +70,65 @@ def @P@fold_build(tensors, config):
     if beta is not None:
         shift = shift + beta
     tail = (1,) * (weight.ndim - 2)
-    if groups:
-        # A transposed convolution's output channels are partitioned by group.
-        grouped = weight.unflatten(0, (groups, -1))
-        fused = (grouped * scale.view(groups, 1, -1, *tail)).flatten(0, 1)
-    else:
-        fused = weight * scale.view(-1, 1, *tail)
-    return fused.to(weight.dtype), shift.to(weight.dtype if bias is None else bias.dtype)
-
-def @P@fold_reference(layer, norm, x, keywords):
-    # Hook callbacks may distinguish the author's keyword and positional calls.
-    y = layer(input=x) if keywords & 1 else layer(x)
-    return norm(input=y) if keywords & 2 else norm(y)
-
-def @P@fold(layer, norm, x, key, keywords=0):
-    spec = @P@fold_layers.get(type(layer))
-    if spec is None or type(norm) is not spec[0]:
-        return @P@fold_reference(layer, norm, x, keywords)
-    if (not @P@eligible(norm, layer, norm) or x.ndim != spec[1]
-            or norm.running_mean is None or norm.running_var is None):
-        return @P@fold_reference(layer, norm, x, keywords)
-    channels = layer.out_features if spec[1] == 2 else layer.out_channels
-    if channels != norm.num_features:
-        return @P@fold_reference(layer, norm, x, keywords)
-    transpose = spec[2]
-    tensors = (layer.weight, layer.bias, norm.running_mean, norm.running_var,
-               norm.weight, norm.bias, norm.num_batches_tracked)
-    config = (norm.eps, layer.groups if transpose is not None else 0)
-    weight, bias = @P@cached(norm, key, @P@fold_build, tensors, config)
-    if transpose is not None:
-        return transpose(x, weight, bias, layer.stride, layer.padding,
-                         layer.output_padding, layer.groups, layer.dilation)
-    if spec[1] == 2:
-        return @P@torch.nn.functional.linear(x, weight, bias)
-    return layer._conv_forward(x, weight, bias)
 )py";
+    if (transpose) {
+        prepare += R"py(    groups = config[1]
+    grouped = weight.unflatten(0, (groups, -1))
+    fused = (grouped * scale.view(groups, 1, -1, *tail)).flatten(0, 1)
+)py";
+    } else {
+        prepare += "    fused = weight * scale.view(-1, 1, *tail)\n";
+    }
+    prepare += "    return fused.to(weight.dtype), shift.to(weight.dtype if bias is None else "
+               "bias.dtype)\n";
+    helpers.push_back({file, "weights." + build, prepare, {}});
+    std::string name = "fold_" + std::string(pair.layer.substr(pair.layer.rfind('.') + 1));
+    if (!fixed && keywords)
+        name += "_" + std::to_string(keywords);
+    std::string code = "def @P@" + name + "(layer, norm, x, key):\n";
+    if (fixed) {
+        code += "    weight, bias = @P@cached(norm, key, @P@" + build + ", x, layer)\n";
+    } else {
+        // Hooks can distinguish positional and keyword calls.
+        const std::string reference = std::string("norm(")
+                                      + (keywords & 2 ? "input=" : "")
+                                      + (keywords & 1 ? "layer(input=x))" : "layer(x))");
+        code += "    if (type(layer) is not @P@"
+                + std::string(pair.layer)
+                + " or type(norm) is not @P@"
+                + std::string(pair.norm)
+                + "\n"
+                  "            or not @P@eligible(norm, layer, norm) or x.ndim != "
+                + std::to_string(pair.rank)
+                + "\n"
+                  "            or norm.running_mean is None or norm.running_var is None\n"
+                  "            or layer."
+                + (pair.rank == 2 ? "out_features" : "out_channels")
+                + " != norm.num_features):\n"
+                  "        return "
+                + reference
+                + "\n"
+                  "    tensors = "
+                + tensors
+                + "\n"
+                  "    weight, bias = @P@cached(norm, key, @P@"
+                + build
+                + ", tensors, "
+                + config
+                + ")\n";
+    }
+    if (transpose) {
+        code += "    return @P@torch.nn.functional."
+                + std::string(pair.transposed)
+                + "(x, weight, bias, layer.stride, layer.padding,\n"
+                  "            layer.output_padding, layer.groups, layer.dilation)\n";
+    } else if (pair.rank == 2) {
+        code += "    return @P@torch.nn.functional.linear(x, weight, bias)\n";
+    } else {
+        code += "    return layer._conv_forward(x, weight, bias)\n";
+    }
+    helpers.push_back({file, "weights." + name, code, {}});
+    return name;
 }
 
 // A local conv factory is a first-class declaration, e.g. ResNet's conv3x3.
@@ -478,17 +505,22 @@ sequential(
     const std::string count = std::to_string(ids.size());
     std::string name = "Sequential_" + count;
     std::string body;
+    std::vector<Helper> helpers;
     std::vector<Id> sites;
     std::vector<std::size_t> positions;
     for (std::size_t i = 0; i < ids.size(); ++i) {
         const std::string slot = "modules[" + std::to_string(i) + "]";
-        if (i + 1 < ids.size()
-            && compatible(
-                constructors.resolve(fn, *terms.at(ids[i])),
-                constructors.resolve(fn, *terms.at(ids[i + 1]))
-            )) {
-            name += "_" + std::to_string(i);
-            body += "        input = @P@fold("
+        const Pair* pair = i + 1 < ids.size() ? compatible(
+                                                    constructors.resolve(fn, *terms.at(ids[i])),
+                                                    constructors.resolve(fn, *terms.at(ids[i + 1]))
+                                                )
+                                              : nullptr;
+        if (pair) {
+            const auto operation = fold_call(context, helpers, seq.location.file, *pair);
+            name += "_" + std::to_string(i) + "_" + operation;
+            body += "        input = @P@"
+                    + operation
+                    + "("
                     + slot
                     + ", modules["
                     + std::to_string(i + 1)
@@ -507,24 +539,22 @@ sequential(
 
     // Keep every original registered module and state key, including named
     // OrderedDict entries. Only specialize the forwarding path of the container.
-    const std::string code = "class @P@"
-                             + name
-                             + "(@P@torch.nn.Sequential):\n"
-                               "    def forward(self, input):\n"
-                               "        modules = tuple(self._modules.values())\n"
-                               "        if len(modules) != "
-                             + count
-                             + ":\n"
-                               "            return super().forward(input)\n"
-                             + body
-                             + "        return input\n";
-    const auto file = seq.location.file;
+    std::string code = "class @P@"
+                       + name
+                       + "(@P@torch.nn.Sequential):\n"
+                         "    def forward(self, input):\n"
+                         "        modules = tuple(self._modules.values())\n";
+    if (context.settings.dispatch != Dispatch::Static)
+        code += "        if len(modules) != "
+                + count
+                + ":\n"
+                  "            return super().forward(input)\n";
+    code += body + "        return input\n";
+    helpers.push_back({seq.location.file, "weights.fold." + name, code, {}});
     Alternative variant{
         .name = "folded",
         .edits = {{call->child("func")->location, "@P@" + name}},
-        .helpers =
-            {{file, "weights.fold.call", fold_runtime(), {}},
-             {file, "weights.fold." + name, code, {}}},
+        .helpers = std::move(helpers),
         .gain = static_cast<double>(sites.size()),
         .cost = {},
         .reason = "Fold adjacent affine and BatchNorm slots while retaining checkpoint keys"
@@ -553,6 +583,7 @@ direct(
     const Function& fn,
     const Term& layer,
     const Term& norm,
+    const Pair& pair,
     const semantics::FunctionFacts* facts,
     Families& families
 ) {
@@ -565,7 +596,11 @@ direct(
         !inner->children("keywords").empty() + 2 * !outer->children("keywords").empty();
     // Sharing a BatchNorm module across branches must retain each distinct
     // affine preparation, rather than overwriting one cache entry every call.
-    const std::string call = "@P@fold("
+    std::vector<Helper> helpers;
+    const auto operation = fold_call(context, helpers, norm.location.file, pair, keywords);
+    const std::string call = "@P@"
+                             + operation
+                             + "("
                              + read(inner->child("func"))
                              + ", "
                              + read(outer->child("func"))
@@ -573,13 +608,11 @@ direct(
                              + read(argument(*inner))
                              + ", 'fold_"
                              + std::to_string(layer.location.begin)
-                             + "'"
-                             + (keywords ? ", " + std::to_string(keywords) : "")
-                             + ")";
+                             + "')";
     Alternative variant{
         .name = "folded",
         .edits = {},
-        .helpers = {{norm.location.file, "weights.fold.call", fold_runtime(), {}}},
+        .helpers = std::move(helpers),
         .gain = 2,
         .cost = {},
         .reason = "Fold the affine producer into its only BatchNorm consumer"
@@ -670,8 +703,9 @@ fold(const Context& context, Families& families) {
                 || layer->inputs.size() != 1
                 || layer->block != term.block)
                 continue;
-            if (compatible(constructors.resolve(fn, *layer), constructors.resolve(fn, term)))
-                direct(context, fn, *layer, term, facts[fn.symbol], families);
+            if (const Pair* pair =
+                    compatible(constructors.resolve(fn, *layer), constructors.resolve(fn, term)))
+                direct(context, fn, *layer, term, *pair, facts[fn.symbol], families);
         }
     }
 }

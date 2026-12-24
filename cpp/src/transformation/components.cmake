@@ -47,6 +47,10 @@ target_sources(proofline_kernel
     src/transformation/deployment_context.cpp
     src/transformation/deployment_portfolio.cpp
     src/transformation/deployment_selection.cpp
+    src/transformation/dispatch_regions.cpp
+    src/transformation/dispatch_codegen.cpp
+    src/transformation/dispatch_runtime.cpp
+    src/transformation/dispatch_specialization.cpp
     src/transformation/train_timeline.cpp
     src/transformation/ssa_source.cpp
     src/transformation/standard_ops.cpp

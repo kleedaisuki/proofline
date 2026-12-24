@@ -423,8 +423,22 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
         memory["checkpoint_saved_bytes"] = *storage.checkpoint_saved_bytes;
         memory["checkpoint_peak_bytes"] = *storage.checkpoint_peak_bytes;
     }
+    py::list regions;
+    for (const auto& region : plan.device_regions)
+        regions.append(record(
+            "symbol"_a = region.symbol,
+            "location"_a = loc(region.location),
+            "entry"_a = region.entry,
+            "inputs"_a = region.inputs,
+            "launches"_a = region.launches,
+            "kernels"_a = region.kernels,
+            "folded"_a = region.folded
+        ));
     py::dict deployed = record(
         "backend"_a = name(request.settings.backend),
+        "dispatch"_a = name(request.settings.dispatch),
+        "instrument_dispatch"_a = request.settings.instrument_dispatch,
+        "device_regions"_a = regions,
         "inference"_a = request.settings.inference,
         "frozen"_a = request.settings.frozen,
         "training"_a = request.settings.training,
@@ -703,9 +717,10 @@ instruction(std::ostream& out, const Term& term) {
 } // namespace
 
 std::string
-render(const app::Study& result, app::View view, bool diagnostics) {
+render(const app::Study& result, const app::Request& request, bool diagnostics) {
     std::ostringstream out;
     out << std::setprecision(15);
+    const app::View view = request.view;
     const app::Image& image = result.image;
     const auto at = [&](SourceSpan span) {
         if (span.known()) {
@@ -820,6 +835,13 @@ render(const app::Study& result, app::View view, bool diagnostics) {
             }
         }
         if (result.deployment) {
+            if (diagnostics)
+                out
+                    << "source dispatch: "
+                    << name(request.settings.dispatch)
+                    << ", instrumentation: "
+                    << (request.settings.instrument_dispatch ? "on" : "off")
+                    << '\n';
             const auto& storage = result.deployment->storage;
             if (storage.priced_regions) {
                 const auto retained = result.deployment->retained_state();

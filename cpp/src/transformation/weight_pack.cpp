@@ -13,39 +13,6 @@ using semantics::Effect;
 using semantics::Function;
 using semantics::Term;
 
-constexpr std::string_view packed_linear = R"PY(
-def @P@pack_build(tensors, config):
-    weights = tuple(w.t() if i in config else w for i, w in enumerate(tensors[::2]))
-    biases = tensors[1::2]
-    widths = tuple(w.shape[0] for w in weights)
-    bias = None
-    if any(b is not None for b in biases):
-        bias = @P@torch.cat([b if b is not None else w.new_zeros(w.shape[0])
-                            for b, w in zip(biases, weights)])
-    return @P@torch.cat(weights), bias, widths
-
-
-def @P@project(owner, key, x, layers, copies, tensors=None, transpose=(), matrix=False):
-    if not @P@eligible(owner, *layers):
-        return None
-    if not all(type(layer) is @P@torch.nn.Linear for layer in layers):
-        return None
-    if tensors is None:
-        tensors = tuple(t for layer in layers for t in (layer.weight, layer.bias))
-    elif ((matrix and x.ndim != 2) or any(w.ndim != 2 for w in tensors[::2])
-            or any(b is not None and b.ndim != 1 for b in tensors[1::2])):
-        return None
-    weight, bias, widths = @P@cached(owner, key, @P@pack_build, tensors, transpose)
-    packed = @P@torch.nn.functional.linear(x, weight, bias)
-    if copies is None:
-        return packed
-    parts = packed.split(widths, dim=-1)
-    if copies:
-        return tuple(t.clone(memory_format=@P@torch.contiguous_format) if i in copies else t
-                     for i, t in enumerate(parts))
-    return parts
-)PY";
-
 using Terms = std::vector<const Term*>;
 
 struct Edges {
@@ -335,6 +302,16 @@ private:
     }
 };
 
+bool
+biased(const Context& ctx, const Function& f, const Projection& p) {
+    if (p.module.empty())
+        return p.bias != "None";
+    const auto* member = ctx.member(f.owner, attribute(*p.term, "member"));
+    return !member
+           || !member->attributes.contains("bias")
+           || member->attributes.at("bias") != "False";
+}
+
 // Compare the producer region with one GEMM plus just the escaping copies.
 // The pack remains resident; only its concatenation runs once per receiver.
 void
@@ -351,15 +328,8 @@ cost(
     if (!ctx.target)
         return;
     const auto& target = *ctx.target;
-    const auto biased = [&](const Projection& p) {
-        if (p.module.empty())
-            return p.bias != "None";
-        const auto* member = ctx.member(f.owner, attribute(*p.term, "member"));
-        return !member
-               || !member->attributes.contains("bias")
-               || member->attributes.at("bias") != "False";
-    };
-    const bool bias = std::ranges::any_of(calls, biased);
+    const bool bias =
+        std::ranges::any_of(calls, [&](const Projection& p) { return biased(ctx, f, p); });
     const auto transfer = [&](double elements) {
         return machine::estimate(
             target,
@@ -438,36 +408,139 @@ concatenation(const Edges& graph, const Term& first, const Node* tuple) {
     return one.op == "constant" && attribute(one, "value") == "1" ? &cat : nullptr;
 }
 
+// The output layout, transpose pattern and escaping slices are properties
+// of the chosen graph cut. Only parameter values and widths belong to the
+// receiver. A joint GPU consumer has already checked the complete region.
 std::string
-request(const Function& f, std::span<const Projection> calls, const std::string& copies) {
-    std::string layers, tensors, transpose;
-    bool explicit_tensors = false, matrix = false;
+request(
+    const Context& ctx,
+    const Function& f,
+    std::span<const Projection> calls,
+    Alternative& plan,
+    bool joined,
+    const std::vector<std::size_t>& copies,
+    Entry entry = Entry::Local
+) {
+    const bool fixed = ctx.settings.dispatch == Dispatch::Static;
+    const auto& first = calls.front();
+    const auto& owner = f.parameters.front();
+    const auto site = first.term->location;
+    const auto key = "pack_" + std::to_string(site.begin);
+    const auto name = "@P@" + key;
+    std::string params, actuals, layers, type_checks, tensors, weights, biases;
+    bool explicit_tensors = false, matrix = false, has_bias = false;
     for (std::size_t i = 0; i < calls.size(); ++i) {
         const auto& item = calls[i];
-        if (item.module.empty())
+        const auto n = std::to_string(i);
+        const auto bind = [&](const std::string& value, const std::string& param) {
+            // Only direct receiver paths are in scope in a cold builder.
+            // A local binding (including a dynamic index) travels as an
+            // argument and distinguishes the receiver's cached snapshots.
+            if (value == "None"
+                || (fixed
+                    && value.starts_with(owner + ".")
+                    && value.find_first_of("[(") == std::string::npos))
+                return value;
+            actuals += ", " + value;
+            params += ", " + param;
+            return param;
+        };
+        std::string weight, bias;
+        if (item.module.empty()) {
             explicit_tensors = true;
-        else
-            layers += item.module + ", ";
-        tensors += item.weight + ", " + item.bias + ", ";
-        if (item.transpose)
-            transpose += std::to_string(i) + ", ";
+            weight = bind(item.weight, "w" + n);
+            bias = bind(item.bias, "b" + n);
+        } else {
+            const auto layer = bind(item.module, "layer" + n);
+            layers += ", " + layer;
+            type_checks += "\n            or type(" + layer + ") is not @P@torch.nn.Linear";
+            weight = layer + ".weight";
+            bias = layer + ".bias";
+        }
+        tensors += weight + ", " + bias + ", ";
+        if (!fixed) {
+            weight = "tensors[" + std::to_string(i * 2) + "]";
+            bias = "tensors[" + std::to_string(i * 2 + 1) + "]";
+        }
+        if (i) {
+            weights += ", ";
+            biases += ", ";
+        }
+        weights += weight + (item.transpose ? ".t()" : "");
+        biases += bias;
         matrix |= item.matrix;
+        has_bias |= !fixed || biased(ctx, f, item);
     }
-    const auto& first = calls.front();
-    const auto slot = std::to_string(first.term->location.begin);
-    std::string query = "@P@project("
-                        + f.parameters.front()
-                        + ", 'pack_"
-                        + slot
-                        + "', "
-                        + first.x
-                        + ", ("
-                        + layers
-                        + "), "
-                        + copies;
-    if (explicit_tensors)
-        query += ", (" + tensors + "), (" + transpose + "), " + (matrix ? "True" : "False");
-    return query + ")";
+    const auto build = name + "_build";
+    std::string code = "def "
+                       + build
+                       + "("
+                       + (fixed ? owner + params : "tensors, config")
+                       + "):\n"
+                         "    weights = ("
+                       + weights
+                       + ")\n";
+    if (has_bias) {
+        code += "    bias = None\n    biases = (" + biases + ")\n";
+        code += R"PY(    if any(b is not None for b in biases):
+        bias = @P@torch.cat([b if b is not None else w.new_zeros(w.shape[0])
+                             for b, w in zip(biases, weights)])
+)PY";
+    }
+    code += std::string("    return @P@torch.cat(weights), ") + (has_bias ? "bias" : "None");
+    if (!joined)
+        code += ", tuple(w.shape[0] for w in weights)";
+    code += "\n";
+    std::string cache_key = "'" + key + "'";
+    if (fixed && !params.empty())
+        cache_key = "(" + cache_key + params + ")";
+    std::string lookup = "@P@cached(owner, " + cache_key + ", " + build;
+    if (fixed) {
+        lookup += ", x" + params + ")";
+    } else {
+        lookup += ", tensors, ())";
+    }
+    code += "\ndef " + name + "(owner, x" + params + "):\n";
+    if (!fixed) {
+        if (entry == Entry::Local) {
+            code += "    if (not @P@eligible(owner"
+                    + layers
+                    + ")"
+                    + type_checks
+                    + "):\n        return None\n";
+        }
+        code += "    tensors = (" + tensors + ")\n";
+        if (explicit_tensors) {
+            code += "    if (";
+            if (matrix)
+                code += "x.ndim != 2 or ";
+            code += "any(w.ndim != 2 for w in tensors[::2])\n"
+                    "            or any(b is not None and b.ndim != 1 for b in tensors[1::2])):\n"
+                    "        return None\n";
+        }
+    }
+    if (joined) {
+        code += "    return @P@torch.nn.functional.linear(x, *" + lookup + ")\n";
+    } else {
+        code += "    weight, bias, widths = "
+                + lookup
+                + "\n"
+                  "    packed = @P@torch.nn.functional.linear(x, weight, bias)\n";
+        if (copies.empty()) {
+            code += "    return packed.split(widths, dim=-1)\n";
+        } else {
+            code += "    parts = packed.split(widths, dim=-1)\n    return (\n";
+            for (std::size_t i = 0; i < calls.size(); ++i) {
+                code += "        parts[" + std::to_string(i) + "]";
+                if (std::ranges::binary_search(copies, i))
+                    code += ".clone(memory_format=@P@torch.contiguous_format)";
+                code += ",\n";
+            }
+            code += "    )\n";
+        }
+    }
+    plan.helpers.push_back({site.file, "weights." + key, code});
+    return name + "(" + owner + ", " + first.x + actuals + ")";
 }
 
 void
@@ -484,7 +557,6 @@ offer(
     const Id root = first.inputs.front();
     const auto* call = ctx.node(first.location);
     const Node* tuple = ctx.parent(call);
-    std::string mask;
     std::vector<std::size_t> copies;
     Family family{"pack_projections", f.symbol, first.location};
     for (std::size_t i = 0; i < calls.size(); ++i) {
@@ -492,7 +564,6 @@ offer(
         family.origins.push_back(item.id);
         if (storage.trace(f, item.id, root) != Exposure::Local) {
             copies.push_back(i);
-            mask += std::to_string(i) + ", ";
         }
         if (tuple
             && ((tuple->kind != "Tuple" && tuple->kind != "List")
@@ -503,7 +574,6 @@ offer(
     const auto slot = std::to_string(first.location.begin);
     const Edges& graph = storage.graph(f);
     const Term* cat = concatenation(graph, first, tuple);
-    const std::string expression = request(f, calls, cat ? "None" : "(" + mask + ")");
     const std::string local = "@P@parts_" + slot;
     Alternative plan;
     plan.name = cat ? "packed_result" : copies.empty() ? "split_views" : "split_materialized";
@@ -512,8 +582,14 @@ offer(
                   + " shared-input projections; "
                   + (cat ? "consume the packed channel axis directly"
                          : std::to_string(copies.size()) + " independently materialized outputs");
-    plan.helpers.push_back({first.location.file, "weights.pack", std::string(packed_linear)});
-    if (cat) {
+    const auto expression = request(ctx, f, calls, plan, cat != nullptr, copies);
+    const bool fixed = ctx.settings.dispatch == Dispatch::Static;
+    if (fixed && (cat || (tuple && tuple->kind == "Tuple"))) {
+        family.anchor = cat ? cat->location : tuple->location;
+        if (cat)
+            family.origins.push_back(cat->id);
+        plan.edits.push_back({family.anchor, expression});
+    } else if (cat) {
         family.anchor = cat->location;
         family.origins.push_back(cat->id);
         const auto indent = ctx.indent(cat->location);
@@ -554,6 +630,10 @@ offer(
         for (std::size_t i = 0; i < calls.size(); ++i) {
             const SourceSpan span = calls[i].term->location;
             const std::string test = i ? local : "(" + local + " := " + expression + ")";
+            if (fixed) {
+                plan.edits.push_back({span, test + "[" + std::to_string(i) + "]"});
+                continue;
+            }
             const auto indent = ctx.indent(span);
             plan.edits.push_back(
                 {span,
@@ -620,9 +700,8 @@ packed_result(
     }
     Alternative binding;
     const auto site = calls.front()->location;
-    binding.helpers.push_back({site.file, "weights.pack", std::string(packed_linear)});
-    binding.edits.push_back({site, request(f, projections, "None")});
-    instantiate(ctx, binding);
+    binding.edits.push_back({site, request(ctx, f, projections, binding, true, {}, Entry::Joint)});
+    instantiate(ctx, binding, Entry::Joint);
     for (auto& helper : binding.helpers)
         helpers.push_back(std::move(helper));
     return std::move(binding.edits.front().replacement);

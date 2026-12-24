@@ -423,19 +423,19 @@ struct Source::Index {
                 reference += "(" + fragment.spelling + " := (" + source + ")), ";
             }
         }
-        std::string code = request.callable + "(lambda: " + reference;
+        auto& site = *request.site;
+        site.span = root.location;
+        site.reference = std::move(reference);
         for (const Id input : request.inputs) {
             const auto it = call.arguments.find(input);
             if (it == call.arguments.end())
                 return false;
-            code += ", " + it->second;
+            site.arguments.push_back(it->second);
         }
-        code += ")";
         if (!call.captures.empty()) {
             std::ranges::sort(call.captures, {}, [](const Capture& item) {
                 return item.operand->location.begin;
             });
-            std::string args, values;
             for (const auto& [operand, name, replacement] : call.captures) {
                 const auto captured =
                     replacement ? "(" + *replacement + ")" : cut.capture(ctx, operand);
@@ -443,15 +443,37 @@ struct Source::Index {
                     return false;
                 if (!replacement && cut.retain(operand, name, captured))
                     continue;
-                if (!args.empty()) {
-                    args += ", ";
-                    values += ", ";
-                }
-                args += name;
-                values += captured;
+                site.bindings.emplace_back(name, captured);
             }
-            if (!args.empty())
-                code = "(lambda " + args + ": " + code + ")(" + values + ")";
+        }
+        // A direct call has just one use of each port. Preserve Python
+        // evaluation order even when the kernel ABI permutes keyword inputs.
+        if (ctx.settings.dispatch == deploy::Dispatch::Static && !site.bindings.empty()) {
+            std::vector<std::string> args = site.arguments;
+            auto next = args.begin();
+            for (const auto& [name, expr] : site.bindings) {
+                next = std::find(next, args.end(), name);
+                if (next == args.end())
+                    break;
+                *next++ = expr;
+            }
+            if (std::ranges::none_of(site.bindings, [&](const auto& item) {
+                    return std::ranges::find(args, item.first) != args.end();
+                })) {
+                site.arguments = std::move(args);
+                site.bindings.clear();
+            }
+        }
+        std::string code = site.expression(ctx);
+        if (!site.bindings.empty()) {
+            std::vector<std::string> names, values;
+            for (const auto& [name, expr] : site.bindings) {
+                names.push_back(name);
+                values.push_back(expr);
+            }
+            // Nested expressions have no statement boundary to hoist to.
+            // At a full statement the final region linker emits assignments.
+            code = "(lambda " + join(names) + ": " + code + ")(" + join(values) + ")";
         }
         cut.edits.push_back({root.location, std::move(code)});
         return true;

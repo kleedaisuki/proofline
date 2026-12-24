@@ -15,6 +15,7 @@ __all__ = ["SourceSession", "compile_files", "from_ir", "from_spec", "from_trace
 
 Stage = Literal["index", "extract", "compile", "link", "analyze", "optimize"]
 Backend = Literal["auto", "torch", "inductor", "triton", "cuda"]
+Dispatch = Literal["static", "multiversion", "adaptive"]
 Objective = Literal["latency", "memory"]
 _Document = dict[str, Any]
 _Paths = str | Path | Sequence[str | Path]
@@ -80,6 +81,8 @@ def _run(
     bindings: Mapping[str, float | str] | Sequence[str] | None = None,
     semantics: str = "exact",
     backend: Backend = "auto",
+    dispatch: Dispatch = "multiversion",
+    instrument_dispatch: bool = False,
     gpu: str = "",
     dtype: str = "",
     profile: Mapping[str, object] | None = None,
@@ -106,6 +109,8 @@ def _run(
         "bindings": _arguments(bindings),
         "semantics": semantics,
         "backend": backend,
+        "dispatch": dispatch,
+        "instrument_dispatch": instrument_dispatch,
         "gpu": gpu,
         "dtype": dtype,
         "profile": dict(profile) if profile is not None else {},
@@ -155,6 +160,8 @@ def compile_files(
     bindings: Mapping[str, float | str] | None = None,
     semantics: str = "exact",
     backend: Backend = "auto",
+    dispatch: Dispatch = "multiversion",
+    instrument_dispatch: bool = False,
     gpu: str = "",
     dtype: str = "",
     profile: Mapping[str, object] | None = None,
@@ -179,6 +186,11 @@ def compile_files(
     Members bind tensor shapes such as {"Layer.W": [16, 64]}. Bindings
     specialize names for linking and optimization, or supply numeric values
     for analysis.
+
+    Dispatch controls the generated program: "static" binds a fixed target,
+    "multiversion" selects an implementation at region entry (default), and
+    "adaptive" specializes at runtime. Set instrument_dispatch=True to emit
+    dispatch counters in generated kernel modules.
 
     Frozen weights imply inference. For autoregressive generation, decode_steps
     gives the number of new tokens to price, with inputs describing the prompt.
@@ -207,6 +219,8 @@ def compile_files(
             bindings=bindings,
             semantics=semantics,
             backend=backend,
+            dispatch=dispatch,
+            instrument_dispatch=instrument_dispatch,
             gpu=gpu,
             dtype=dtype,
             profile=profile,

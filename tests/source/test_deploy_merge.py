@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from proofline.source import compile_files
+from proofline.source import Dispatch, compile_files
 
 torch: Any = pytest.importorskip("torch")
 
@@ -68,7 +68,9 @@ class Pipeline(nn.Module):
 """
 
 
-def _export(tmp_path: Path, entry: str) -> tuple[torch.nn.Module, torch.nn.Module]:
+def _export(
+    tmp_path: Path, entry: str, *, dispatch: Dispatch = "multiversion"
+) -> tuple[torch.nn.Module, torch.nn.Module]:
     project: Path = tmp_path / "input"
     project.mkdir()
     path: Path = project / "adapters.py"
@@ -82,6 +84,7 @@ def _export(tmp_path: Path, entry: str) -> tuple[torch.nn.Module, torch.nn.Modul
         inputs={"sample": [32, 6]},
         emit_source=output,
         frozen=True,
+        dispatch=dispatch,
         semantics="algebraic",
         backend="torch",
     )
@@ -235,3 +238,18 @@ def test_bias_snapshot_can_outweigh_a_small_activation(
     assert snapshot["retained_bytes"] == snapshot["peak_bytes"] == 4 * (6 * 5 + 5)
     assert variants["original"]["peak_bytes"] == 4 * batch * 32
     assert decision["selected"] == selection
+
+
+@pytest.mark.parametrize("entry", ["Residual", "Composition", "Factors"])
+def test_static_affine_recipe_and_reload(tmp_path: Path, entry: str) -> None:
+    reference, candidate = _export(tmp_path, entry, dispatch="static")
+    source: str = (tmp_path / "deployment/adapters.py").read_text(encoding="utf-8")
+    assert "weights_eligible" not in source and "weights_pair" not in source
+    if entry == "Residual":
+        assert "a = self.branch(y)" not in source
+    x: torch.Tensor = torch.randn(32, 6, dtype=torch.float64)
+    with torch.inference_mode():
+        torch.testing.assert_close(candidate(x), reference(x))
+        next(reference.parameters()).zero_()
+        candidate.load_state_dict(reference.state_dict(), strict=True)
+        torch.testing.assert_close(candidate(x), reference(x))

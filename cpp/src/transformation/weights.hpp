@@ -32,7 +32,8 @@ void merge(const Context&, Families&);
 void pack(const Context&, Families&);
 
 // A joint producer/consumer can read columns directly from the packed
-// matrix. The caller owns the cut and supplies projections in column order.
+// matrix. The caller owns the cut and checks the owner and all producers
+// before evaluating this unconditional tensor expression in column order.
 [[nodiscard]] std::optional<std::string> packed_result(
     const Context&,
     const semantics::Function&,
@@ -43,6 +44,9 @@ void pack(const Context&, Families&);
     double* output_bytes = nullptr
 );
 
-void instantiate(const Context&, Alternative&);
+// A joint caller has one entry for the entire region, including its
+// producers. Only standalone weight transformations own a local entry.
+enum class Entry { Local, Joint };
+void instantiate(const Context&, Alternative&, Entry);
 
 } // namespace proofline::transformation::deploy::weights_detail

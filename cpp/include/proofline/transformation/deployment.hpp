@@ -9,6 +9,10 @@
 
 #include <memory>
 
+namespace proofline::transformation::graph_fusion {
+struct DeviceSite;
+}
+
 namespace proofline::transformation::deploy {
 
 using semantics::Id;
@@ -18,6 +22,10 @@ using semantics::python::SourceFile;
 using GraphPlans = std::map<std::string, std::vector<graph_fusion::Choice>>;
 
 enum class Backend { Auto, Torch, Inductor, Triton, Cuda };
+
+// How an exported program resolves its execution path. These settings
+// affect publication, not semantic identity or workload linkage.
+enum class Dispatch { Static, Multiversion, Adaptive };
 
 struct Settings {
     Backend backend = Backend::Auto;
@@ -30,6 +38,8 @@ struct Settings {
     bool checkpoint_early_stop{true};
     double checkpoint_us{};
     std::size_t decode_steps{1}; // Requested new tokens, including the prediction from prefill.
+    Dispatch dispatch = Dispatch::Multiversion;
+    bool instrument_dispatch{};
 };
 
 // One original edge, even when it represents many slots of a ModuleList.
@@ -118,6 +128,9 @@ struct Alternative {
     // Original calls consumed on the optimized path. A replacement can
     // still reference the Python definition in its fallback expression.
     std::vector<Id> absorbed_calls;
+    // Keep launch ports as data until the winning cuts are known. Several
+    // independent candidates can then share one dispatch boundary.
+    std::vector<std::shared_ptr<const graph_fusion::DeviceSite>> devices;
 };
 
 // Product operands after reassociation, at the caller's original spelling.
@@ -197,11 +210,19 @@ struct RetainedState {
     std::optional<double> model_bytes{0.}, request_bytes{0.};
 };
 
+struct DeviceRegion {
+    std::string symbol, entry;
+    SourceSpan location;
+    std::vector<std::string> inputs, launches, kernels;
+    std::vector<std::string> folded;
+};
+
 struct Plan {
     std::vector<Selection> decisions;
     std::vector<Modification> changes;
     std::vector<Revision> revisions;
     Storage storage;
+    std::vector<DeviceRegion> device_regions;
 
     // Split the winning deployment only. Portfolio search compares a
     // single request and needs just the aggregate resident amount.
@@ -213,5 +234,6 @@ struct Plan {
 [[nodiscard]] Plan select(const Context&, Families);
 [[nodiscard]] Plan optimize(const Context&);
 [[nodiscard]] std::string_view name(Backend);
+[[nodiscard]] std::string_view name(Dispatch);
 
 } // namespace proofline::transformation::deploy

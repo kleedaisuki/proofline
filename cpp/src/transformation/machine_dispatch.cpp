@@ -7,6 +7,7 @@
 #include <cmath>
 #include <iomanip>
 #include <locale>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -18,6 +19,7 @@ namespace {
 struct Shape {
     std::string tuple;
     bool batched;
+    std::vector<compiler::Dimension> axes;
 };
 
 std::optional<Shape>
@@ -32,6 +34,7 @@ parse_shape(std::string_view text) {
         const auto [pos, error] = std::from_chars(text.data(), end, axis);
         if (error != std::errc{})
             return {};
+        shape.axes.push_back(axis);
         shape.tuple += std::to_string(axis);
         if (i + 1 == count) {
             shape.tuple += ')';
@@ -314,6 +317,106 @@ chain_has_profile(const Target* target, const std::string& site) {
     return applies(target->choices)
            || applies(target->measurements)
            || applies(target->peak_measurements);
+}
+
+std::optional<std::string>
+chain_predicate(
+    const Target* target,
+    const std::string& site,
+    const rewrites::RewritePolicy& policy,
+    bool left
+) {
+    const bool hardware = target && target->peak_flops > 0 && target->bandwidth > 0;
+    if (!chain_has_profile(target, site)) {
+        if (hardware)
+            return "";
+        if (target && (target->objective == Objective::Memory || target->memory_budget))
+            return std::nullopt;
+        // Batch multiplicity cancels for non-empty batches. Preserve the
+        // source on ties, including zero-sized batches.
+        return left ? "batch and m * n * (k + p) > k * p * (m + n)"
+                    : "batch and m * n * (k + p) < k * p * (m + n)";
+    }
+
+    // The interval solver takes the earliest split on ties. Whether that
+    // tree is the alternative is the only arithmetic needed for a work pin
+    // or a measured work-specific row.
+    const std::string work = left ? "not batch or m * n * (k + p) >= k * p * (m + n)"
+                                  : "batch and m * n * (k + p) < k * p * (m + n)";
+    std::string predicate;
+    if (const auto pin = target->choices.find(site); pin != target->choices.end()) {
+        const auto& request = pin->second;
+        if (request == "work")
+            predicate = work;
+        else if (request == "alternate" || request == "reassociate")
+            predicate = "True";
+        else if (request == "memory" && !hardware)
+            return std::nullopt;
+        else
+            (void)forced(request, site, hardware);
+    } else {
+        const auto generic = [&](const Samples& samples) -> std::optional<double> {
+            const auto row = samples.find(site);
+            if (row == samples.end() || !row->second.contains("reassociate"))
+                return {};
+            return row->second.at("reassociate");
+        };
+        // The native selector applies concrete observations before the
+        // generic alias and includes dispatch cost and the memory objective.
+        const auto wins = [&](const char* name) {
+            Variant alternate{name};
+            alternate.measured_us = generic(target->measurements);
+            alternate.measured_peak_bytes = generic(target->peak_measurements);
+            const auto decision = choose(*target, site, {{"original"}, alternate});
+            if ((target->objective == Objective::Memory || target->memory_budget)
+                && (!peak(decision.variants.front()) || !peak(decision.variants.back())))
+                return false;
+            return decision.selected != 0;
+        };
+        const bool arithmetic = wins("work");
+        const bool other = wins("alternate") && (!hardware || wins("tiled"));
+        if (arithmetic && other)
+            predicate = "True";
+        else if (arithmetic || other)
+            predicate = arithmetic ? work : "not (" + work + ")";
+    }
+    const std::string prefix = site + '@';
+    std::set<std::string> keys;
+    const auto collect = [&](const auto& table) {
+        for (auto it = table.lower_bound(prefix);
+             it != table.end() && it->first.starts_with(prefix);
+             ++it)
+            keys.insert(it->first.substr(prefix.size()));
+    };
+    collect(target->choices);
+    collect(target->measurements);
+    collect(target->peak_measurements);
+    std::array<std::array<std::string, 2>, 2> rows;
+    for (const auto& key : keys) {
+        const auto shape = parse_shape(key);
+        if (!shape)
+            continue;
+        const bool selected = price_profile_shape(*target, site, policy, left, shape->axes);
+        auto& row = rows[shape->batched][selected];
+        if (!row.empty())
+            row += ", ";
+        row += shape->tuple;
+    }
+    // Apply the less-specific key first, then let an explicit batch win.
+    // Constant membership tests compile to a single frozen lookup table.
+    for (int batched : {0, 1}) {
+        const std::string key = batched ? "(batch, m, k, n, p)" : "(m, k, n, p)";
+        const auto& [keep, change] = rows[batched];
+        if (!keep.empty() && !predicate.empty()) {
+            const std::string miss = key + " not in {" + keep + "}";
+            predicate = predicate == "True" ? miss : miss + " and (" + predicate + ")";
+        }
+        if (!change.empty() && predicate != "True") {
+            const std::string hit = key + " in {" + change + "}";
+            predicate = predicate.empty() ? hit : hit + " or (" + predicate + ")";
+        }
+    }
+    return predicate;
 }
 
 std::string

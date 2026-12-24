@@ -1,6 +1,6 @@
 #pragma once
 
-#include "proofline/transformation/deployment.hpp"
+#include "graph_fusion_runtime.hpp"
 
 #include <unordered_map>
 
@@ -11,7 +11,7 @@ using LocalBindings = std::unordered_map<semantics::Id, std::string_view>;
 struct Invocation {
     semantics::Id root;
     std::vector<semantics::Id> members, inputs;
-    std::string callable;
+    Device site;
     // When present, the first two ABI slots belong to the new product,
     // not to the children of the original Python expression.
     std::optional<deploy::Product> product{};

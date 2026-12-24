@@ -20,28 +20,36 @@ contract(rewrites::Numerics policy) {
     throw std::invalid_argument("Unknown graph fusion numerics");
 }
 
-struct DeviceSite {
-    std::vector<deploy::Helper> helpers;
-    std::string callable;
-
-    [[nodiscard]] std::string
-    alias() const {
-        return callable.substr(0, callable.rfind('.'));
-    }
-
-    [[nodiscard]] std::string
-    sidecar() const {
-        for (const auto& helper : helpers)
-            if (!helper.sidecar.empty())
-                return helper.sidecar;
-        throw std::logic_error("A GPU site needs a kernel module");
-    }
+struct Companion {
+    std::string alias, sidecar;
 };
 
-// Each call supplies a reference thunk, the ordered tensor operands, then
-// (only for a dynamic RMSNorm) the original scalar epsilon. Helpers include
-// the import, a shared runtime, a content-addressed launcher and its binding.
-[[nodiscard]] std::optional<DeviceSite> emit_site(
+[[nodiscard]] Companion companion(const deploy::Context&, std::size_t file);
+[[nodiscard]] std::string loader(const Companion&);
+
+// A source occurrence and its executable have different identities. Keep
+// the ports in Python evaluation order until the winning graph is linked.
+struct DeviceSite : Companion {
+    std::string key;
+    Kernel kernel;
+    kernels::Guard guard;
+    std::optional<kernels::KernelProgram> prelude;
+    bool dynamic_epsilon{}, packed{}, rotary{}, linear{};
+
+    semantics::SourceSpan span;
+    std::optional<Id> result;
+    std::vector<std::string> arguments;
+    std::vector<std::pair<std::string, std::string>> bindings;
+    std::string reference, assignment;
+    bool reverse{}, captured{};
+
+    [[nodiscard]] std::string expression(const deploy::Context&) const;
+    [[nodiscard]] std::string original() const;
+    [[nodiscard]] std::string fast(std::string result) const;
+};
+
+using Device = std::shared_ptr<DeviceSite>;
+[[nodiscard]] Device emit_site(
     const deploy::Context& context,
     std::size_t file,
     const Kernel& kernel,
@@ -52,7 +60,7 @@ struct DeviceSite {
 
 // Pack the prelude's P equal-width operands into one [..., P*K] tensor.
 // The replacement consumes that tensor, the matrix, then an optional bias.
-[[nodiscard]] std::optional<DeviceSite> emit_packed_site(
+[[nodiscard]] Device emit_packed_site(
     const deploy::Context& context,
     std::size_t file,
     const Kernel& kernel,
@@ -60,7 +68,9 @@ struct DeviceSite {
     const kernels::KernelProgram& prelude
 );
 
-[[nodiscard]] std::optional<DeviceSite>
+[[nodiscard]] Device
 emit_rotary_site(const deploy::Context& context, std::size_t file, const std::string& key);
 
+[[nodiscard]] std::string
+join(std::span<const std::string> expressions, std::string_view separator = ", ");
 } // namespace proofline::transformation::graph_fusion

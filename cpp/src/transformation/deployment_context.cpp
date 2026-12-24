@@ -487,4 +487,17 @@ name(Backend backend) {
     throw std::invalid_argument("Unknown deployment backend");
 }
 
+std::string_view
+name(Dispatch dispatch) {
+    switch (dispatch) {
+    case Dispatch::Static:
+        return "static";
+    case Dispatch::Multiversion:
+        return "multiversion";
+    case Dispatch::Adaptive:
+        return "adaptive";
+    }
+    throw std::invalid_argument("Unknown deployment dispatch mode");
+}
+
 } // namespace proofline::transformation::deploy

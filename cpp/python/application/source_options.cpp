@@ -134,6 +134,15 @@ backend(std::string_view name) {
     throw std::invalid_argument("Unknown deployment backend: " + std::string(name));
 }
 
+transformation::deploy::Dispatch
+dispatch(std::string_view name) {
+    using transformation::deploy::Dispatch;
+    for (const Dispatch value : {Dispatch::Static, Dispatch::Multiversion, Dispatch::Adaptive})
+        if (transformation::deploy::name(value) == name)
+            return value;
+    throw std::invalid_argument("Unknown deployment dispatch mode: " + std::string(name));
+}
+
 std::string
 target_dtype(const std::string& requested, const semantics::InputTypes& inputs) {
     if (!requested.empty())
@@ -362,6 +371,8 @@ Options::Options(const py::dict& args)
     }
     auto& settings = request.settings;
     settings.backend = backend(option<std::string>(args, "backend", "auto"));
+    settings.dispatch = dispatch(option<std::string>(args, "dispatch", "multiversion"));
+    settings.instrument_dispatch = option<bool>(args, "instrument_dispatch");
     settings.dtype = target_dtype(option<std::string>(args, "dtype"), request.link.inputs);
     settings.frozen = option<bool>(args, "frozen");
     const auto profile = option<py::dict>(args, "profile");
