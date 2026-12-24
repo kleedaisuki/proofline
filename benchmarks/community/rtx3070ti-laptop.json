@@ -1,0 +1,14 @@
+{
+  "vendor": "nvidia",
+  "sms": 46,
+  "element_bytes": 4,
+  "peak_flops": 17487360000000.0,
+  "scalar_flops": 17487360000000.0,
+  "bandwidth": 448064000000.0,
+  "shared_bytes": 102400,
+  "cache_bytes": 4194304,
+  "cache_bandwidth": 1120160000000.0,
+  "launch_us": 1.0,
+  "dram_seconds": 3e-07,
+  "reuse": 1024
+}

@@ -1,3 +1,9 @@
+# Tests pass paths between u8 filesystem literals and ordinary UTF-8 API
+# strings. Compile both sides with the same encoding on every Windows host.
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
+
 # Each context registers its public services once for the SDK, pybind11 and CTest.
 add_library(proofline_kernel STATIC)
 add_library(proofline::kernel ALIAS proofline_kernel)
@@ -17,8 +23,17 @@ set_target_properties(proofline_kernel PROPERTIES
   EXPORT_NAME kernel
 )
 if(MSVC)
-  target_compile_options(proofline_kernel PRIVATE /utf-8 /permissive-)
+  target_compile_options(proofline_kernel PRIVATE /permissive-)
 endif()
+
+function(proofline_check context suite name)
+  if(BUILD_TESTING)
+    add_executable(test_${name} tests/${context}/${name}.cpp)
+    target_link_libraries(test_${name} PRIVATE proofline::kernel)
+    target_compile_options(test_${name} PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>")
+    add_test(NAME ${suite}.${name} COMMAND test_${name})
+  endif()
+endfunction()
 
 # A context publishes a typed native use case, optionally exposed to a host.
 # Keep the C++-only SDK usable without importing Python or the binding headers.
@@ -42,12 +57,7 @@ function(proofline_service context name)
     list(APPEND bridges python/${context}/${name}.cpp)
     set(bridges "${bridges}" PARENT_SCOPE)
   endif()
-  if(BUILD_TESTING)
-    add_executable(test_${name} tests/${context}/${name}.cpp)
-    target_link_libraries(test_${name} PRIVATE proofline::kernel)
-    target_compile_options(test_${name} PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>")
-    add_test(NAME ${suite}.${name} COMMAND test_${name})
-  endif()
+  proofline_check(${context} ${suite} ${name})
 endfunction()
 
 macro(proofline_primitives context)
@@ -76,6 +86,11 @@ if(PROOFLINE_BUILD_PYTHON)
     find_package(pybind11 3 CONFIG REQUIRED HINTS "${pybind11_cmake_dir}")
   endif()
   pybind11_add_module(_native MODULE NO_EXTRAS python/module.cpp ${bridges})
+  target_sources(_native PRIVATE
+    python/application/source_ast.cpp
+    python/application/source_exchange.cpp
+    python/application/source_options.cpp
+    python/application/source_report.cpp)
   include(python/registry.cmake)
   target_include_directories(_native PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" python)
   target_link_libraries(_native PRIVATE proofline::kernel)
@@ -86,7 +101,7 @@ if(PROOFLINE_BUILD_PYTHON)
     CXX_EXTENSIONS OFF JOB_POOL_COMPILE bridge_pool VISIBILITY_INLINES_HIDDEN ON
   )
   if(MSVC)
-    target_compile_options(_native PRIVATE /bigobj /utf-8)
+    target_compile_options(_native PRIVATE /bigobj)
   endif()
   install(TARGETS _native LIBRARY DESTINATION proofline RUNTIME DESTINATION proofline)
 endif()

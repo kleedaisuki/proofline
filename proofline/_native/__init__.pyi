@@ -98,6 +98,7 @@ from . import schedule as schedule
 from . import schedule_signatures as schedule_signatures
 from . import selection as selection
 from . import silicon as silicon
+from . import source as source
 from . import spatial as spatial
 from . import specialization as specialization
 from . import stage_demands as stage_demands

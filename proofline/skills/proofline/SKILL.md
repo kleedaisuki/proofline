@@ -6,7 +6,8 @@ description: Use Proofline to analyze PyTorch or LLM workloads, plan GPU capacit
 # Proofline
 
 Read **one** relevant guide with `proofline skill TOPIC`. For example, run
-`proofline skill compile` for editable PyTorch code. A link below is also a
+`proofline skill source` for a Python checkout or `proofline skill compile`
+for a live model factory. A link below is also a
 valid argument, e.g. `proofline skill references/compile.md`. Use
 `proofline skill --list` for one-line descriptions and `proofline VERB --help`
 for the installed flags.
@@ -16,7 +17,8 @@ for the installed flags.
 | Find a bottleneck or compare revisions | [check](references/check.md), [diff](references/diff.md) |
 | Supply a model, shapes, controls or shared settings | [inputs](references/inputs.md), [config](references/config.md) |
 | Plan changes or inspect fusion | [optimize](references/optimize.md), [blueprint](references/blueprint.md) |
-| Produce and validate working source or a Git patch | [compile](references/compile.md), [replay](references/replay.md) |
+| Extract classes, optimize IR, export a project or patch without importing it | [source](references/source.md) |
+| Export and validate a live model or factory | [compile](references/compile.md), [replay](references/replay.md) |
 | Specialize dynamic paths or reduce saved activations | [dispatch](references/dispatch.md), [training](references/training.md) |
 | Size a deployment, training run or fleet | [fit](references/fit.md), [plan](references/plan.md), [cluster](references/cluster.md) |
 | Choose an algorithm, precision or kernel | [discover](references/discover.md), [pareto](references/pareto.md), [schedule](references/schedule.md), [forge](references/forge.md) |

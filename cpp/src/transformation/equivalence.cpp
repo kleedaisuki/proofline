@@ -137,26 +137,112 @@ EGraph::stats() const {
     return counts;
 }
 
+void
+EGraph::lift_scales(bool transpose, bool precompute) {
+    // Orient input scales once on the topological source DAG. Saturation
+    // can then push them down either arm of any reassociated product. Lifting
+    // again on generated products enumerates permutations of the same factors.
+    if (std::ranges::none_of(classes_, [](const EquivalenceClass& group) {
+            return group.nodes.front().op == "scale";
+        }))
+        return;
+
+    struct Scaled {
+        Id factor = missing, value = missing;
+        bool escapes{};
+    };
+
+    std::vector<Scaled> lifted(size());
+    lifted[root_].escapes = true;
+    const auto linear = [&](const Term& term) {
+        return term.op == "matmul" || term.op == "scale" || (transpose && term.op == "transpose");
+    };
+    for (const EquivalenceClass& group : classes_) {
+        const Term& term = group.nodes.front();
+        if (!linear(term))
+            for (const Id input : term.inputs)
+                lifted[input].escapes = true;
+    }
+    const auto combine = [&](Id lhs, Id rhs) {
+        if (lhs == missing)
+            return rhs;
+        return intern({"scale", {lhs, rhs}}, {1}, classes_[lhs].constant && classes_[rhs].constant);
+    };
+    for (Id id = 0; id < lifted.size(); ++id) {
+        const auto& group = classes_[id];
+        // A precomputed weight already carries its own scale for free.
+        if (precompute && group.constant)
+            continue;
+        const Term& term = group.nodes.front();
+        if (!linear(term))
+            continue;
+        Scaled& result = lifted[id];
+        if (term.op == "scale") {
+            const Scaled& child = lifted[term.inputs[1]];
+            if (child.factor == missing) {
+                result.factor = term.inputs[0];
+                result.value = term.inputs[1];
+                continue;
+            }
+            result.factor = combine(term.inputs[0], child.factor);
+            result.value = child.value;
+        } else {
+            Term base = term;
+            bool constant = true;
+            for (Id& input : base.inputs) {
+                const Scaled& child = lifted[input];
+                if (child.factor != missing) {
+                    result.factor = combine(result.factor, child.factor);
+                    input = child.value;
+                }
+                constant &= classes_[input].constant;
+            }
+            if (result.factor == missing)
+                continue;
+            result.value = intern(std::move(base), group.shape, constant);
+            if (result.value == missing)
+                result.factor = missing;
+        }
+        // One alternative per observable region exit, not every prefix.
+        if (result.escapes && result.factor != missing)
+            pending_.emplace_back(id, Term{"scale", {result.factor, result.value}});
+    }
+}
+
 std::size_t
-EGraph::saturate(const RewritePolicy& policy) {
+EGraph::saturate(const RewritePolicy& policy, bool precompute_constants) {
     std::size_t applications = 0;
     for (std::size_t iteration = 0; iteration < policy.iterations; ++iteration) {
-        const Statistics before = stats();
         const std::size_t n = size();
+        if (iteration == 0 && policy.rules.contains("absorb_scale"))
+            lift_scales(policy.rules.contains("transpose_matmul"), precompute_constants);
         for (Id id = 0; id < n; ++id)
             for (const Term& term : classes_[id].nodes)
                 match(id, term, policy);
+        bool merged = false;
         for (auto& [id, term] : pending_) {
             const EquivalenceClass& group = classes_[canonical(id)];
             const Id result = intern(std::move(term), group.shape, group.constant);
             if (result != missing) {
-                merge(id, result);
+                merged |= merge(id, result);
                 ++applications;
             }
         }
         pending_.clear();
-        rebuild();
-        if (stats() == before)
+        // An identity can equate two existing values without allocating a node.
+        // Defer this union as well: merge moves the nodes we just traversed.
+        for (const auto& [source, result] : identities_) {
+            if (merge(source, result)) {
+                merged = true;
+                ++applications;
+            }
+        }
+        identities_.clear();
+        // Congruence can change even when a new class and a union balance
+        // out in the aggregate statistics.
+        if (merged)
+            rebuild();
+        else if (size() == n)
             break;
     }
     return applications;
@@ -177,11 +263,16 @@ EGraph::match(Id id, const Term& term, const RewritePolicy& policy) {
     const auto matrix = [&](Id a, Id b) {
         const Shape& left = classes_[a].shape;
         const Shape& right = classes_[b].shape;
-        if (left.size() != right.size()
-            || left.size() < 2
-            || left.back() != right[right.size() - 2])
+        if (left.size() < 2 || right.size() < 2 || left.back() != right[right.size() - 2])
             return missing;
-        Shape output = left;
+        // A rank-two factor is shared across every batch (e.g. projections
+        // of a token sequence). Only a batched factor supplies a prefix.
+        if (left.size() > 2
+            && right.size() > 2
+            && !std::equal(left.begin(), left.end() - 2, right.begin(), right.end() - 2))
+            return missing;
+        Shape output = left.size() >= right.size() ? left : right;
+        output[output.size() - 2] = left[left.size() - 2];
         output.back() = right.back();
         return intern(
             {"matmul", {a, b}, {}, "matmul_reassoc"},
@@ -194,18 +285,26 @@ EGraph::match(Id id, const Term& term, const RewritePolicy& policy) {
         if (output.size() < 2)
             return missing;
         std::iter_swap(output.end() - 1, output.end() - 2);
+        // Avoid spending a search slot on T(T(X)) when expanding (W @ X.T).T.
+        // Both transposes in this IR exchange the final two axes.
+        for (const Term& node : classes_[arg].nodes)
+            if (node.op == "transpose")
+                return node.inputs.front();
         return intern({"transpose", {arg}}, output, classes_[arg].constant);
     };
     const std::string& op = term.op;
     if (op == "transpose" && enabled("transpose_matmul")) {
-        for (const Term& inner : classes_[term.inputs[0]].nodes)
-            if (inner.op == "matmul")
+        for (const Term& inner : classes_[term.inputs[0]].nodes) {
+            if (inner.op == "transpose" && inner.inputs.front() != id)
+                identities_.emplace_back(inner.inputs.front(), id);
+            else if (inner.op == "matmul")
                 propose(
                     {"matmul",
                      {transpose(inner.inputs[1]), transpose(inner.inputs[0])},
                      {},
                      "mla_weight_absorption"}
                 );
+        }
     }
     if (op == "matmul") {
         const Id lhs = term.inputs[0], rhs = term.inputs[1];

@@ -1,0 +1,102 @@
+#include "proofline/transformation/deployment.hpp"
+
+#include <array>
+#include <cassert>
+
+namespace {
+using namespace proofline::semantics;
+using namespace proofline::semantics::python;
+using namespace proofline::transformation;
+
+struct RowConsumer {
+    std::array<SourceFile, 1> files;
+    Index index = index_project({});
+    Program program;
+    tensor_ir::Module optimized;
+    rewrites::RewritePolicy policy;
+    deploy::Settings settings;
+    SourceSpan operand;
+
+    RowConsumer() {
+        auto& file = files[0];
+        file.path = "head.py";
+        file.module = "head";
+        file.text = "def head(x): return relu(x)[..., -2:, :]";
+        const auto span = [&](std::string_view text) {
+            const auto begin = file.text.find(text);
+            return SourceSpan{0, begin, begin + text.size()};
+        };
+        auto& tree = file.tree;
+        auto& root = tree.add("Module", {0, 0, file.text.size()});
+        auto& call = tree.add("Call", span("relu(x)"));
+        auto& x = tree.add("Name", {0, call.location.end - 2, call.location.end - 1});
+        operand = x.location;
+        x.fields = {{"id", "x"}};
+        call.fields = {{"args", &x}};
+        auto& all = tree.add("Constant", span("..."));
+        all.fields = {{"value_type", "ellipsis"}};
+        auto& number = tree.add("Constant", span("2"));
+        number.fields = {{"value_type", "int"}, {"value", "2"}};
+        auto& minus = tree.add("USub", {});
+        auto& neg = tree.add("UnaryOp", span("-2"));
+        neg.fields = {{"op", &minus}, {"operand", &number}};
+        auto& rows = tree.add("Slice", span("-2:"));
+        rows.fields = {{"lower", &neg}};
+        auto& features = tree.add("Slice", {0, file.text.size() - 2, file.text.size() - 1});
+        auto& index = tree.add("Tuple", span("..., -2:, :"));
+        index.fields = {{"elts", Field::Children{&all, &rows, &features}}};
+        auto& result = tree.add("Subscript", span("relu(x)[..., -2:, :]"));
+        result.fields = {{"value", &call}, {"slice", &index}};
+        root.fields = {{"body", &result}};
+
+        auto& fn = program.functions.emplace_back();
+        fn.symbol = "head.head";
+        fn.parameters = {"x"};
+        fn.blocks = {{0, 0, "entry"}};
+        fn.terms = {
+            {0, "argument"},
+            {1, "relu", {0}, Effect::Pure, call.location},
+            {2, "tuple", {}, Effect::Pure, index.location},
+            {3, "getitem", {1, 2}, Effect::Pure, result.location},
+            {4, "return", {3}, Effect::Host}
+        };
+        fn.outputs = {3};
+        policy.numerics = rewrites::Numerics::Algebraic;
+        settings.inference = true;
+    }
+
+    deploy::Families
+    plan() const {
+        Linkage linked;
+        linked.program = program;
+        linked.roots = {"head.head"};
+        return demand(deploy::Context(files, index, program, linked, optimized, policy, settings));
+    }
+};
+
+} // namespace
+
+int
+main() {
+    RowConsumer fixture;
+    const auto families = fixture.plan();
+    assert(families.size() == 1 && families[0].rule == "row_demand");
+    const auto& choice = families[0].alternatives.front();
+    assert(choice.name == "slice_pushdown" && choice.edits.size() == 1);
+    assert(choice.edits[0].span == fixture.operand);
+    assert(choice.edits[0].replacement.contains("[..., -2:, :]"));
+    // A second consumer of the full tensor changes the demanded range.
+    auto& fn = fixture.program.functions.front();
+    fn.terms.push_back({5, "sum", {1}});
+    assert(fixture.plan().empty());
+    fn.terms.pop_back();
+    fn.terms[1].op = "sum";
+    assert(fixture.plan().empty());
+    fn.terms[1].op = "relu";
+    fixture.settings.inference = false;
+    assert(fixture.plan().empty());
+    fixture.settings.frozen = true;
+    assert(fixture.plan().size() == 1);
+    fixture.policy.numerics = rewrites::Numerics::Exact;
+    assert(fixture.plan().empty());
+}

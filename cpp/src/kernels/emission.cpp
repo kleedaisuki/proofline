@@ -178,27 +178,73 @@ kernel_preamble(Backend backend) {
     return source;
 }
 
-std::string
-emit_launcher(const KernelProgram& program, Backend backend, const std::string& key) {
-    validate(program);
+namespace {
+
+void
+validate_key(const std::string& key) {
     constexpr std::string_view identifier =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
     if (key.empty() || key.find_first_not_of(identifier) != std::string::npos)
         throw std::invalid_argument(
             "Kernel launcher key must contain only ASCII letters, digits or '_'"
         );
+}
+
+} // namespace
+
+std::string
+emit_launcher(const KernelProgram& program, Backend backend, const std::string& key) {
+    validate(program);
+    validate_key(key);
     return backend == Backend::Triton ? emission::triton(program, key)
                                       : emission::cuda(program, key);
 }
 
+std::string
+emit_tiled_gemm(const KernelProgram& product, const std::string& key, const KernelProgram* prefix) {
+    return emit_tiled_gemm(product, key, prefix, false);
+}
+
+std::string
+emit_tiled_gemm(
+    const KernelProgram& product,
+    const std::string& key,
+    const KernelProgram* prefix,
+    bool packed
+) {
+    validate(product);
+    validate_key(key);
+    if (product.family != KernelFamily::Gemm)
+        throw std::invalid_argument("Expected a GEMM program");
+    if (prefix) {
+        validate(*prefix);
+        if (prefix->family != KernelFamily::Pointwise || !prefix->broadcast_inputs.empty())
+            throw std::invalid_argument("A GEMM prelude requires an equal-shape pointwise program");
+    }
+    if (packed && (!prefix || prefix->input_count < 2))
+        throw std::invalid_argument("A packed GEMM requires multiple prelude inputs");
+    const auto form = packed ? emission::TritonForm::PackedGemm : emission::TritonForm::TiledGemm;
+    return emission::triton(product, key, form, prefix);
+}
+
+std::string
+emit_dynamic_norm(const KernelProgram& kernel, const std::string& key) {
+    validate(kernel);
+    validate_key(key);
+    if (kernel.family != KernelFamily::RmsNorm || kernel.epsilon)
+        throw std::invalid_argument("Dynamic RMSNorm expects a runtime epsilon");
+    return emission::triton(kernel, key, emission::TritonForm::DynamicNorm);
+}
+
 KernelArtifact
-emit_site(
+emit_binding(
     const KernelProgram& program,
     Backend backend,
     std::string_view dtype,
     std::string_view semantics,
     const LaunchDomain& domain,
-    const std::string& key
+    const std::string& key,
+    const std::string& launcher_key
 ) {
     const KernelSpec spec = kernel_spec(program, backend, dtype, semantics);
     Guard guard = plan_kernel(spec, {});
@@ -206,6 +252,8 @@ emit_site(
         return {std::move(guard), {}};
     if (!domain.masked_tails && domain.shapes.empty())
         throw std::invalid_argument("A launch domain requires shapes or a dynamic template");
+    validate_key(key);
+    validate_key(launcher_key);
     std::ostringstream stream;
     stream.imbue(std::locale::classic());
     const auto write_shape = [&](const LaunchShape& shape) {
@@ -215,14 +263,12 @@ emit_site(
         stream << ")";
     };
     stream
-        << emit_launcher(program, backend, key)
-        << "\n\n"
         << "dispatch_"
         << key
         << " = _Dispatch(\n    '"
         << key
         << "', _launch_"
-        << key
+        << launcher_key
         << ", backend='"
         << spec.backend
         << "', mode='"
@@ -285,6 +331,21 @@ emit_site(
         << domain.capacity
         << ",\n)\n";
     return {std::move(guard), stream.str()};
+}
+
+KernelArtifact
+emit_site(
+    const KernelProgram& program,
+    Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    const LaunchDomain& domain,
+    const std::string& key
+) {
+    KernelArtifact site = emit_binding(program, backend, dtype, semantics, domain, key, key);
+    if (site.guard.supported)
+        site.source = emit_launcher(program, backend, key) + "\n\n" + site.source;
+    return site;
 }
 
 KernelArtifact

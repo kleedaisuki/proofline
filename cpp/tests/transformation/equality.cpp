@@ -57,6 +57,24 @@ main() {
 
     const eq::Discovery capped = eq::discover(chain, policy, target, budget, true, 5);
     assert(capped.applications == 0 && capped.nodes == 5 && capped.classes == 5);
+
+    // Transpose exchanges the final axes of a batched value. The involution
+    // needs just a union even when input construction used the full budget.
+    const eq::TensorExpression twice{
+        {{{"var", {}, "tokens"}, {4, 3, 32, 7}, false},
+         {{"transpose", {0}}, {4, 3, 7, 32}, false},
+         {{"transpose", {1}}, {4, 3, 32, 7}, false}},
+        2
+    };
+    const eq::Discovery unchanged = eq::discover(twice, policy, target, budget, false, 3);
+    assert(unchanged.selected.values.size() == 3);
+    policy.rewrites.rules.insert("transpose_matmul");
+    const eq::Discovery cancelled = eq::discover(twice, policy, target, budget, false, 3);
+    assert(cancelled.selected.values.size() == 1);
+    assert(cancelled.selected.values.front().term.symbol == "tokens");
+    assert(cancelled.selected.values.front().shape == twice.values.front().shape);
+    assert(cancelled.classes == 2 && cancelled.applications == 1);
+
     eq::TensorExpression invalid = chain;
     invalid.values.front().term.inputs = {0};
     try {

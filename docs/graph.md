@@ -9,6 +9,46 @@ objects. The [C++ graph plan](../cpp/include/proofline/graph.hpp) snapshots
 only numerical costs; the Python frontend retains names, tensors and optional
 proof inputs. There is no PyTorch dependency in the analytical frontend.
 
+### Static source versus a sampled path
+
+[Engine.capture](../proofline/sdk.py) combines lexical capture with a sampled
+forward under [dispatch interception](../proofline/graph/autodiff_bounds.py).
+[plan_source](../proofline/export/api.py) already skips that trace, but its
+[file adapter](../proofline/export/capture.py) still loads the author module and
+constructs a model. Skipping the trace and removing the framework dependency
+are separate changes.
+
+The [source frontend](source-ir.md) reads the project as syntax. It can
+extract model classes without an example, represent both paths of
+[DynamicProjection](../examples/source_export.py) and link symbolic
+dimensions without loading the author or importing torch. Its C++ program
+keeps lexical conditions, ordered operands, aliases and effects. The
+[optimizer](tensor-ir.md) projects straight-line islands to existing native
+Regions. The [deployment planner](source-deployment.md) uses their origins
+to edit Python files directly, without rebuilding the program in FX.
+For path-dependent shape constraints see
+[PyTea](https://arxiv.org/abs/2112.09037).
+
+#### Why link call sites before choosing edits
+
+On 2026-12-23 at `27d329c`, a two-file probe used `pl.plan_source` with
+FP32, H100, Python backend, algebraic semantics and no profile. A parent
+called the same child twice on named inputs `small[8,16]` and
+`large[256,16]`, returning results in that order. The child's forward was
+`(x @ self.u) @ self.d` with weights [16,256] and [256,16]. Reversing the
+two assignments while preserving the output tuple changed the sole
+matrix-chain decision from skipped (8 rows) to applied (256 rows).
+This is an opportunity-coverage issue: [region_samples](../proofline/export/capture.py)
+keeps the first hint and the generated guard restricts the edit.
+
+The [native linker](../cpp/src/semantics/linkage.cpp) keeps the definition,
+receiver and call site distinct. It keeps both shapes on separate edges and
+the common shape `[x_axis0,16]` on a single shared definition. In the
+[two-site helper example](../tests/source/test_joint.py) only the 256-row
+call benefits from inlining and reassociation, in either order. The
+semantic program still contains one function. A dependency used for
+packaging is distinct from an executable call edge.
+
 ## Program semantics versus scoring
 
 The [program semantics context](domain-map.md) supplies a second projection

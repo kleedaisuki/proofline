@@ -1,0 +1,237 @@
+# Choosing an implementation for a machine
+
+The [source compiler](source-ir.md) records tensor definitions once. A
+deployment query supplies a [target and objective](../cpp/include/proofline/transformation/machine_plan.hpp).
+Choosing a different target, hint, or measurement changes the executable
+plan, not function identity. Reassociation needs `algebraic` or `numerical`
+semantics; the choice of machine does not grant that permission.
+
+## Read a decision
+
+```sh
+proofline source optimize examples/source_ir --entry Projection \
+  --input x=256,16:fp32 --semantics algebraic --backend torch --gpu h100 \
+  --objective memory --memory-budget 64KiB -o build/projection-plan.json
+```
+
+In `optimization.functions[].decisions[]`, look up the product by
+`site`. For example, `source_ir.model.Projection.forward:5` is the root
+SSA value in the sample caller. An offer has a legal implementation,
+its model `cost`, optional measurements, and a `pareto` flag. The
+[selector](../cpp/src/transformation/machine_plan.cpp) distinguishes:
+
+| Quantity | Unit | Interpretation |
+|---|---|---|
+| `work` | FLOPs | Useful arithmetic, including deliberate recomputation |
+| `bytes` | bytes | Estimated main-memory traffic, summed across launches |
+| `scratch` | bytes | Maximum per-block on-chip storage; limited by hardware |
+| `peak_bytes` | bytes | Maximum simultaneous extra device storage, including persistent additions |
+| `retained_bytes` | bytes | Persistent part of that peak, e.g. a prepared weight |
+| `us` | µs | Predicted kernel execution and launches |
+| `score_us` | µs | Comparable end-to-end proposal price; absent when timing is unknown |
+
+The temporary account excludes shared inputs, pre-existing model parameters
+and the common output. It includes a split reduction's device workspace even
+when the partial sums stay hot in cache. It differs from both cumulative
+traffic and the memory reserved by an allocator. For steady-state execution,
+all newly prepared weights are simultaneously resident, whereas consecutive
+private workspaces can reuse storage. `sequence` composes those independent
+costs. The owning graph or chain planner adds any values live across steps.
+
+The default criterion is latency. A paired reference/candidate observation
+replaces model time for that comparison. Add `setup_us / max(1, reuse)`,
+then charge `dispatch_us` on a replacement. A measured and a modeled time
+never compete directly. A positive `minimum_gain` is a fractional margin
+for modeled improvements over the original only. In the absence of timing
+data, a memory-aware query breaks ties by work, then bytes and launches.
+It does not invent a time unit for those costs.
+
+The [source rewriter](../cpp/src/transformation/ssa_source.cpp) passes
+the signed difference between the paired scores into deployment selection.
+For a definition used on several edges, this difference is available only
+when all contributing edges are priced. Edge times add, while their
+temporary peaks combine by maximum. This lets a larger-FLOP implementation
+win under a loose memory budget and avoids charging launch or dispatch
+overhead twice.
+
+* `objective="memory"` chooses the least peak, then the fastest plan at that peak.
+* `memory_budget` alone chooses the fastest plan that fits. When no known plan
+  fits, the selector reports the shortfall and picks the least peak.
+* `pareto` indicates that no comparable legal alternative improves one metric
+  without worsening the other. The flag is independent of budget feasibility.
+* `profile.choices[site]` pins a legal alternative for a reproducible experiment.
+  Remove the pin to select from the measurements.
+
+For example, the following observation prefers keeping the original for
+latency and the other tree for an 8 KiB budget:
+
+```python
+from proofline.source import compile_files
+
+site = "source_ir.model.Projection.forward:5"
+observations = {
+    "measurements": {site: {"original": 10.0, "reassociate": 14.0}},
+    "peak_measurements": {site: {"original": 327680, "reassociate": 8192}},
+}
+report = compile_files(
+    "examples/source_ir", stage="optimize", entry="Projection",
+    inputs={"x": [256, 16]}, backend="torch", semantics="algebraic",
+    profile=observations, memory_budget="8KiB",
+)
+```
+
+The observation maps accept shape-specific rows, such as
+`source_ir.model.Projection.forward:5@256,16,256,16`. Uniform batched
+products prefer `@B,M,K,N,P` over `@M,K,N,P`, then the generic site.
+Shared right matrices instead use the flattened row count. The precedence
+is per metric: time and peak are separate channels. A supplied
+peak replaces the estimate for that implementation; the raw prediction
+remains in `cost.peak_bytes`. The shape and model version used to collect
+observations belong with the profile. A site is local to the compiled program.
+
+## From a tree to a target price
+
+The [interval solver](../cpp/src/transformation/compiler.cpp) uses the same
+ordered operands, postorder result slots, and shape-price cache for arithmetic
+and latency. It compares all cuts of every interval. The
+[chain planner](../cpp/src/transformation/machine_chain.cpp) keeps the
+original execution, the work optimum, and a distinct machine optimum
+(`tiled`). With three factors there is always a second association, even
+when the model and arithmetic agree with the source. Its stable profile
+alias is `reassociate`. `tiled` here describes the pricing model: changing
+the product tree still emits ordinary PyTorch contractions.
+
+For `[B,T,F] @ [F,H] @ [H,R]`, the shared right-hand matrices allow the
+first input to be priced as `[B*T,F]`. Uniform batched products retain a
+separate batch count. With heterogeneous, broadcastable prefixes, the
+number of matrices depends on the operand interval. The planner precomputes
+that table and prices each split with the correct local multiplicity.
+For unknown dimensions of a triple, the C++
+[source emitter](../cpp/src/transformation/machine_dispatch.cpp) embeds
+shape arithmetic and resolved device constants directly in the exported
+project. Generic products in one file share a single target query, including
+calls with opposite original associations. Site-specific observations or
+explicit choices specialize only the affected selector. A bounded cache
+amortizes the choice across repeated shapes.
+No compiler service, traced graph, or benchmark runs inside the product.
+
+The [GEMM model](../cpp/src/transformation/machine_gemm.cpp) specializes
+Proofline's schedule catalog and occupancy rules once per chain. A candidate
+tile pays for whole output blocks, whole waves of SMs, and padded K panels.
+The L2 bound sees every requested panel; the HBM model credits reuse up to
+the fast-memory I/O bound. A small grid can leave both the machine and
+its memory pipeline underfilled. Splitting a long reduction buys more blocks
+at the cost of partial-result storage, a reduction and another launch.
+The library estimate takes the fastest legal schedule. An emitted custom
+kernel is instead charged for its actual tile, warps, pipeline depth and
+arithmetic path. Vendor kernel choice and allocator rounding remain empirical;
+the model is a ranking estimate rather than a prediction of a specific
+library implementation.
+
+This distinction also matters for [graph fusion](graph-fusion.md).
+Recomputing a cheap producer inside several consumers can eliminate a
+temporary, downstream reads and a launch. Expensive producers or repeated
+input panels can reverse the result. Counting arithmetic alone gives
+neither behavior a useful price.
+
+## The peak/latency frontier
+
+The [frontier solver](../cpp/src/transformation/machine_memory.cpp) considers
+the execution order that a nested Python expression actually emits: evaluate
+the left child, hold it while evaluating the right, allocate the product,
+then release consumed intermediates. For interval `[i,j)` split at `k`, let
+`L` and `R` be the child result sizes, `C` the output size, and `W` the
+extra workspace at this multiplication. Leaves and the final output have
+zero charged size. An implementation has
+
+```text
+peak  = max(left.peak, L + right.peak, L + R + C + W)
+price = left.price + right.price + price(i,k,j)
+```
+
+For any parent budget, the left and right intervals independently choose
+their fastest solutions under budgets `budget` and `budget - L`. Consequently
+a split only needs to merge two sorted lists of breakpoints, rather than take
+their Cartesian product. A dominated state can be dropped because an
+interval's output size is invariant under reassociation. The arena records
+child indices; only root candidates need executable slot vectors. Original
+SSA operations are replayed in their own topological order, which can differ
+when the user assigns a right-hand temporary first.
+
+The resulting frontier is exact for this execution model and the supplied
+per-multiplication prices. It covers parenthesizations, not alternate
+allocator policies or all possible vendor kernels. An objective, budget,
+or profile that refers to the frontier requests this extra search. Distinct
+orders appear as `memory` and `frontier_N` (increasing modeled peak, indexed
+from zero with the first named `memory`). A tree already present as
+`original`, `work` or `tiled` keeps that name. After observations are applied,
+the displayed frontier can differ from the predicted one.
+
+The [executable six-factor example](../tests/source/test_machine.py) has
+dimensions `128,8,64,2,4,128,8` and four nondominated
+`(temporary bytes, FLOPs)` pairs with FP32 storage and work as the price:
+`(384,27008)`, `(1152,24832)`, `(1216,18560)`, `(2112,16384)`.
+A budget of 1,200 bytes selects the second point. The least-storage tree
+spends 64.8% more arithmetic than the least-work tree.
+
+The local winner alone is insufficient to compose a deployment. Static
+product regions also keep their original SSA member IDs and the ordered
+slot recipes for all the alternatives. This reuses the same source
+captures and removals, without cloning a function per tree. The first
+offer `product_tree` corresponds to a locally materialized reassociation
+and supplies the operand spellings for epilogue fusion; further source
+choices are named `product_tree.<variant>`. An original local winner still
+contributes its alternative recipes. Deployment decisions, rather than
+the provisional SSA winner, describe the emitted project.
+
+For example, the same six-factor chain with a 1,700-byte budget picks
+1,216 bytes locally. Preparing an independently profitable 512-byte
+projection pack leaves 1,188 bytes, so the portfolio instead uses the
+1,152-byte tree, for a combined 1,664 bytes. The
+[joint export test](../tests/source/test_machine.py) also exercises this
+change across a helper call when the original won locally.
+
+## Observed behavior (2026-12-23)
+
+Run [the CUDA experiment](../benchmarks/community/hardware.py) with
+`python -m benchmarks.community.hardware`. Each arm is an independently
+exported Python project. The run on the source-optimizer working tree over
+`27d329c` used an RTX 3070 Ti Laptop (46 SMs), driver 572.61, WSL2, PyTorch
+2.11.0+cu128, Triton 3.6.0, FP32 with TF32 disabled. Timings below are
+calibration medians from 72–80 randomized rounds, eight calls per captured
+graph. Extra allocation is sampled separately in eager execution. These are
+diagnostic shapes, not a population-wide speedup estimate.
+
+| Dimensions | Choice | µs | Temporary bytes |
+|---|---|---:|---:|
+| 8,31,3072,16 | original | 30.49 | 98,304 |
+| | tiled | 9.53 | 2,048 |
+| 2708,2708,16,7 | original | 94.76 | 173,568 |
+| | work | 101.46 | 76,288 |
+| 1024,32,1024,16,2048,16,64 | original | 86.24 | 8,192,000 |
+| | tiled (cold latency estimate) | 23.13 | 331,776 |
+| | frontier_4 (observed latency) | 22.25 | 65,536 |
+| | frontier_1 (observed memory) | 33.18 | 8,192 |
+
+The middle case is why the original remains an executable contender:
+the smaller activation saves 97,280 bytes but costs about 7% time.
+The last pair trades eight times less temporary storage for about 49%
+more time; both substantially outperform the original. A separate held-out
+run measured a 1.48 time ratio for these two exported choices.
+
+## Design references
+
+* [The Generalized Matrix Chain Algorithm](https://arxiv.org/abs/1804.04021):
+  decouple the interval search from the kernel cost used at each split.
+* [NVIDIA's matrix multiplication guide](https://docs.nvidia.com/deeplearning/performance/dl-performance-matrix-multiplication/index.html),
+  [CUTLASS efficient GEMM](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html)
+  and [Stream-K](https://arxiv.org/abs/2301.03598): quantify tile and wave
+  waste and the opportunities for parallelizing the reduction dimension.
+  The model here estimates discrete split-K, not a Stream-K implementation.
+* [FlashAttention](https://arxiv.org/abs/2205.14135) and
+  [Checkmate](https://arxiv.org/abs/1910.02653): arithmetic, data movement
+  and retained activations are distinct optimization levers.
+* [Tensor contraction trees](https://arxiv.org/abs/1906.00013) and
+  [opt_einsum's dynamic programming options](https://optimized-einsum.readthedocs.io/en/stable/autosummary/opt_einsum.paths.DynamicProgramming.html):
+  distinguish the largest single intermediate from the simultaneous
+  liveness account needed for a deployment budget.

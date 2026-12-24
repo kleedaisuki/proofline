@@ -41,6 +41,48 @@ a feasible algorithm. Checkpoint selection uses the same native boundary;
 [the host](../proofline/discovery/monoid_synth.py) maps result indices back
 to user-defined boundary names.
 
+## Transposed, scaled projections (2026-12-23)
+
+The expression language's `.T` exchanges the last two axes, including for
+batched matrices. Under `transpose_matmul`, two such transposes cancel by
+uniting existing classes. This takes no new search slot. A transpose created
+while expanding a product also reuses the inverse directly. That detail lets
+the [common-factor rule](../cpp/src/transformation/equivalence.cpp) recognize
+the same activation on both sides of an addition. As in
+[XLA's permutation simplifier](https://github.com/openxla/xla/blob/main/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc),
+the identity comes from composing axis maps, not from equal tensor shapes.
+Reassociation also carries the batch prefix of either operand through a
+shared rank-two weight. With live weights and `X[3,2,1,784]`, this lets
+`X @ (B @ A).T` use the 8-wide intermediate, computing 99,840 instead of
+5,619,712 FLOPs for `B[256,8]` and `A[8,784]`.
+
+Under `absorb_scale`, the native planner lifts scalar factors once over the
+input DAG's products and eligible transposes. Each maximal region can offer
+its scale at the output, or push it onto either operand during saturation.
+This keeps a scale on a precomputed weight when it is already free and avoids
+repeatedly permuting the same factors on every generated product. The
+original spelling remains the baseline. Runtime factors still incur cost.
+
+For the [frozen MNIST adapter](../benchmarks/community/lora.py), omitting
+the common output bias, these inputs select the same single runtime product:
+
+```text
+X @ W.T + s * ((B @ A) @ X.T).T
+X @ W.T + X.T.T @ (s * (B @ A).T)
+X @ W.T + X @ (s * (B @ A).T)
+    → X @ (W.T + s * (B @ A).T)     # right operand folded in evaluation
+```
+
+In the development tree based on `27d329c` (GCC 13.3, CPython 3.13,
+FP32, H100 analytical profile), the selected plan for the original B128
+first layer dropped from 102,793,216 to 51,380,224 runtime FLOPs. These
+are analytical counts, not measured device time. Replaying all three
+selected constant DAGs on the benchmark's seed-42 checkpoint with PyTorch
+2.11 on CPU, restoring the original biases and ReLUs, matched all 10,000
+class predictions at both B1 and B128. Maximum absolute differences were
+9.54e-6 and 1.53e-5. The [native study tests](../tests/discovery/test_native_studies.py)
+exercise the three layer widths, distinct input symbols and policy switches.
+
 ## Describe a new operation in a project
 
 Save this as `projection.toml`, then run

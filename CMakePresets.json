@@ -26,7 +26,13 @@
   ],
   "buildPresets": [
     {"name": "kernel", "configurePreset": "kernel"},
-    {"name": "dev", "configurePreset": "dev"}
+    {"name": "dev", "configurePreset": "dev"},
+    {
+      "name": "dev-extension",
+      "displayName": "Rebuild the CPython extension and its native dependencies",
+      "configurePreset": "dev",
+      "targets": ["_native"]
+    }
   ],
   "testPresets": [
     {"name": "kernel", "configurePreset": "kernel", "output": {"outputOnFailure": true}},

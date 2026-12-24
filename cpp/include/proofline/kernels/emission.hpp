@@ -84,6 +84,28 @@ struct KernelArtifact {
 [[nodiscard]] std::string
 emit_launcher(const KernelProgram& program, Backend backend, const std::string& key);
 
+// Triton specializes on K and rematerializes an optional pointwise left
+// operand inside each GEMM tile, before the product's own epilogue. Its
+// launcher consumes equal, contiguous [M,K] inputs, [K,N] (or [N,K] when
+// transposed) weights and an optional [N] linear bias. Packed inputs share a
+// contiguous [M,P*K] tensor for P branches in prefix argument order. The
+// calling planner checks both pointwise and GEMM numerical contracts.
+[[nodiscard]] std::string emit_tiled_gemm(
+    const KernelProgram& product,
+    const std::string& key,
+    const KernelProgram* prefix = nullptr
+);
+[[nodiscard]] std::string emit_tiled_gemm(
+    const KernelProgram& product,
+    const std::string& key,
+    const KernelProgram* prefix,
+    bool packed
+);
+
+// Triton RMSNorm with a live epsilon instead of a baked-in literal. The
+// launcher takes one extra float after the program's tensor arguments.
+[[nodiscard]] std::string emit_dynamic_norm(const KernelProgram& kernel, const std::string& key);
+
 // A backend consumes a finite launch domain, independent of how the
 // application selected or priced each shape.
 using LaunchShape = std::vector<std::int64_t>;
@@ -98,6 +120,18 @@ struct LaunchDomain {
     std::size_t capacity{};
     Admission admission{};
 };
+
+// Bind a site's own shape table and counters to an existing launcher. A
+// collection of compatible sites can share its compiled kernel definition.
+[[nodiscard]] KernelArtifact emit_binding(
+    const KernelProgram& program,
+    Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    const LaunchDomain& domain,
+    const std::string& key,
+    const std::string& launcher_key
+);
 
 [[nodiscard]] KernelArtifact emit_site(
     const KernelProgram& program,

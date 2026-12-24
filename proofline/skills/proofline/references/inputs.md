@@ -1,6 +1,8 @@
 # Describe the actual model invocation
 
-Pass Python targets as `'module:factory'` or `'path/to/file.py:Class(32, bias=False)'`.
+For files and directories use `proofline skill source`: this path reads
+syntax and accepts repeated `--input` flags plus optional member shapes.
+Pass live Python targets as `'module:factory'` or `'path/to/file.py:Class(32, bias=False)'`.
 The loader executes the file and constructor. Use the project's own working
 directory, dependencies and trusted initialization code. For a live instance
 with nonliteral arguments, see `proofline skill python`. For a saved recipe

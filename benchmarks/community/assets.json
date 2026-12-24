@@ -1,0 +1,462 @@
+{
+  "models": {
+    "v3": {
+      "name": "mobilenetv3_small()",
+      "repository": "d-li14/mobilenetv3.pytorch",
+      "commit": "3e6938cedcbbc5ee5bc50780ea18e644702d85fc",
+      "source": {
+        "path": "vision/d-li14/mobilenetv3.py",
+        "url": "https://raw.githubusercontent.com/d-li14/mobilenetv3.pytorch/3e6938cedcbbc5ee5bc50780ea18e644702d85fc/mobilenetv3.py",
+        "bytes": 7482,
+        "sha256": "10c8ec2c38188764be9c36419f0a479ee3b082fb0ce62d5c5eb3bd8905884451"
+      },
+      "weights": {
+        "path": "vision/d-li14/mobilenetv3-small-55df8e1f.pth",
+        "url": "https://raw.githubusercontent.com/d-li14/mobilenetv3.pytorch/3e6938cedcbbc5ee5bc50780ea18e644702d85fc/pretrained/mobilenetv3-small-55df8e1f.pth",
+        "bytes": 10257079,
+        "sha256": "55df8e1f9178250b79eaa4333df33eed99a3252597f0244caa0e4319bf49a57c"
+      },
+      "parameters": 2542856,
+      "input": [
+        1,
+        3,
+        224,
+        224
+      ],
+      "link": "https://github.com/d-li14/mobilenetv3.pytorch/blob/3e6938cedcbbc5ee5bc50780ea18e644702d85fc/mobilenetv3.py"
+    },
+    "resnet": {
+      "name": "cifar10_resnet20()",
+      "repository": "chenyaofo/pytorch-cifar-models",
+      "commit": "786c16252c0fc58ee9adac063f8337cc4a7a497a",
+      "source": {
+        "path": "vision/chenyaofo/resnet.py",
+        "url": "https://raw.githubusercontent.com/chenyaofo/pytorch-cifar-models/786c16252c0fc58ee9adac063f8337cc4a7a497a/pytorch_cifar_models/resnet.py",
+        "bytes": 7549,
+        "sha256": "885b8fd2ccfb8ee27c02d3a382e2951622fdcbc2af2bbca375aaf71d40f5f246"
+      },
+      "weights": {
+        "path": "vision/chenyaofo/cifar10_resnet20-4118986f.pt",
+        "url": "https://github.com/chenyaofo/pytorch-cifar-models/releases/download/resnet/cifar10_resnet20-4118986f.pt",
+        "bytes": 1139055,
+        "sha256": "4118986f0df73003d572b0e397f0ac7b3f60af1f31aff3d2da164536e36f6ec8"
+      },
+      "parameters": 272474,
+      "input": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "link": "https://github.com/chenyaofo/pytorch-cifar-models/blob/786c16252c0fc58ee9adac063f8337cc4a7a497a/pytorch_cifar_models/resnet.py"
+    },
+    "espcn": {
+      "name": "ESPCN(3)",
+      "repository": "yjn870/ESPCN-pytorch",
+      "commit": "ab84ee1bccb2978f2f9b88f9e0315d9be12c099e",
+      "source": {
+        "path": "vision/yjn870/models.py",
+        "url": "https://raw.githubusercontent.com/yjn870/ESPCN-pytorch/ab84ee1bccb2978f2f9b88f9e0315d9be12c099e/models.py",
+        "bytes": 1171,
+        "sha256": "d1ff1868ee3acbba0830d7b7c8f6bcee975ec5a349e0777f5940e3ffae87cf35"
+      },
+      "weights": {
+        "path": "vision/s/espcn_x3.pth",
+        "url": "https://dl.dropboxusercontent.com/s/2fl5jz5nw9oiw1f/espcn_x3.pth",
+        "bytes": 92240,
+        "sha256": "13f74acb16711c94fc9ddc9ce34f43c8ee7ceb4f6000d54e9b19efbeae1b937d"
+      },
+      "parameters": 22729,
+      "input": [
+        1,
+        1,
+        160,
+        160
+      ],
+      "link": "https://github.com/yjn870/ESPCN-pytorch/blob/ab84ee1bccb2978f2f9b88f9e0315d9be12c099e/models.py"
+    },
+    "v2": {
+      "name": "mobilenet_v2(False)",
+      "repository": "tonylins/pytorch-mobilenet-v2",
+      "commit": "99f213657e97de463c11c9e0eaca3bda598e8b3f",
+      "source": {
+        "path": "vision/tonylins/MobileNetV2.py",
+        "url": "https://raw.githubusercontent.com/tonylins/pytorch-mobilenet-v2/99f213657e97de463c11c9e0eaca3bda598e8b3f/MobileNetV2.py",
+        "bytes": 4908,
+        "sha256": "b1711c7ea92a73a58e9658c1e5a23c2a192511a9c9d3e9bfe5e3f9371e1c5f4e"
+      },
+      "weights": {
+        "path": "vision/s/mobilenetv2_1.0-f2a8633.pth.tar",
+        "url": "https://dl.dropboxusercontent.com/s/47tyzpofuuyyv1b/mobilenetv2_1.0-f2a8633.pth.tar",
+        "bytes": 14196051,
+        "sha256": "f2a8633fbae1fb39efb949e2cd0ad859fb4fd00929e93ff97c5439536ed21817"
+      },
+      "parameters": 3504872,
+      "input": [
+        1,
+        3,
+        224,
+        224
+      ],
+      "link": "https://github.com/tonylins/pytorch-mobilenet-v2/blob/99f213657e97de463c11c9e0eaca3bda598e8b3f/MobileNetV2.py"
+    },
+    "stories": {
+      "source": {
+        "path": "nlp/model.py",
+        "url": "https://raw.githubusercontent.com/karpathy/llama2.c/350e04fe35433e6d2941dce5a1f53308f87058eb/model.py",
+        "sha256": "54f35dbd347100c0066da93dfdf9f19c2ec1e8758bfffcedbdfdb09d5c343e1f"
+      },
+      "weights": {
+        "path": "nlp/stories260K.pt",
+        "url": "https://huggingface.co/karpathy/tinyllamas/resolve/0bd21da7698eaf29a0d7de3992de8a46ef624add/stories260K/stories260K.pt",
+        "sha256": "eec953f9d0f139e894ef8996302680e64b24813c7a98425424f5c85f7cf4abb1"
+      },
+      "tokenizer": {
+        "path": "nlp/tok512.model",
+        "url": "https://huggingface.co/karpathy/tinyllamas/resolve/0bd21da7698eaf29a0d7de3992de8a46ef624add/stories260K/tok512.model",
+        "sha256": "dfff07d929db979913f166ec94a6f5ecad4c70cfed8eb5c9cbe7e464455e46f5"
+      },
+      "name": "Karpathy TinyStories 260K",
+      "link": "https://github.com/karpathy/llama2.c/blob/350e04fe35433e6d2941dce5a1f53308f87058eb/model.py",
+      "parameters": 260032
+    }
+  },
+  "images": [
+    {
+      "path": "vision/inputs/vision/dog.jpg",
+      "url": "https://raw.githubusercontent.com/pytorch/hub/c3beaae7d32fca2a23fec30aa7938ef5c9b6e5d5/images/dog.jpg",
+      "bytes": 661378,
+      "sha256": "f3f87bb8ab3c26c7ecfd3ac60421d7f32b0503d1d6c5baf8bac42ed93d86351a",
+      "label": null
+    },
+    {
+      "path": "vision/inputs/vision/dog1.jpg",
+      "url": "https://raw.githubusercontent.com/pytorch/vision/4174d08e42fb04453a373a1208bb086913347adf/gallery/assets/dog1.jpg",
+      "bytes": 97422,
+      "sha256": "828986ba0cdd909e3f6029d357938efba67d236350f724224b2e45cf0af0841f",
+      "label": null
+    },
+    {
+      "path": "vision/inputs/vision/dog2.jpg",
+      "url": "https://raw.githubusercontent.com/pytorch/vision/4174d08e42fb04453a373a1208bb086913347adf/gallery/assets/dog2.jpg",
+      "bytes": 90796,
+      "sha256": "91c383f13fe7baf1c5306def5f50cc5bb0241e64065c081ad57671d33c503891",
+      "label": null
+    },
+    {
+      "path": "vision/inputs/vision/astronaut.jpg",
+      "url": "https://raw.githubusercontent.com/pytorch/vision/4174d08e42fb04453a373a1208bb086913347adf/gallery/assets/astronaut.jpg",
+      "bytes": 40344,
+      "sha256": "874dba0332a5a9a6a9268e732745f57c7ba21bc733867463daaae4a766f0a03f",
+      "label": null
+    },
+    {
+      "path": "vision/inputs/vision/pottery.jpg",
+      "url": "https://raw.githubusercontent.com/pytorch/vision/4174d08e42fb04453a373a1208bb086913347adf/gallery/assets/pottery.jpg",
+      "bytes": 91964,
+      "sha256": "fafc9f88fad9d96bd5eaba1238eb40861e550d03169f22c616797df0910e548e",
+      "label": null
+    },
+    {
+      "path": "vision/inputs/vision/person1.jpg",
+      "url": "https://raw.githubusercontent.com/pytorch/vision/4174d08e42fb04453a373a1208bb086913347adf/gallery/assets/person1.jpg",
+      "bytes": 70126,
+      "sha256": "a5fff88c6b4a378657cd763c788053ca084f093d9a67d05c93172536881d4de5",
+      "label": null
+    },
+    {
+      "path": "vision/inputs/vision/FudanPed00054.png",
+      "url": "https://raw.githubusercontent.com/pytorch/vision/4174d08e42fb04453a373a1208bb086913347adf/gallery/assets/FudanPed00054.png",
+      "bytes": 316358,
+      "sha256": "15e193741fa3e38f197f97cdddc8efe0762620c19bb696731f829a7ce25c50fa",
+      "label": null
+    },
+    {
+      "path": "vision/inputs/vision/leaning_tower.jpg",
+      "url": "https://raw.githubusercontent.com/pytorch/vision/4174d08e42fb04453a373a1208bb086913347adf/gallery/assets/leaning_tower.jpg",
+      "bytes": 1307589,
+      "sha256": "6c4f164de83969d75acc2dd9231d2793131125f9fcb9034bbb45660e40cd2ffc",
+      "label": null
+    },
+    {
+      "path": "vision/inputs/cifar/airplane-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/airplane/0000.jpg",
+      "bytes": 888,
+      "sha256": "7384b0cd617564582eafb1b9337e7acd86861cd600d2099472cf81b6a3462a38",
+      "label": 0
+    },
+    {
+      "path": "vision/inputs/cifar/automobile-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/automobile/0000.jpg",
+      "bytes": 981,
+      "sha256": "e610c6bc8bfcad54ae33cac8b5ae86e9402587656143fef0984cee9a129e7ac0",
+      "label": 1
+    },
+    {
+      "path": "vision/inputs/cifar/bird-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/bird/0000.jpg",
+      "bytes": 933,
+      "sha256": "d516a1455632512c5df87abba8ffc79a2558d361e308275925aebc0629cf9d23",
+      "label": 2
+    },
+    {
+      "path": "vision/inputs/cifar/cat-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/cat/0000.jpg",
+      "bytes": 973,
+      "sha256": "9823a80ae752f18296d708e9cf6c4034f82a940051fc169c14a33dc3af36e418",
+      "label": 3
+    },
+    {
+      "path": "vision/inputs/cifar/deer-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/deer/0000.jpg",
+      "bytes": 812,
+      "sha256": "719ab63edb6b350043682ae90d1e5bf9fbacfb13aabbb42493f0f87dd07128d3",
+      "label": 4
+    },
+    {
+      "path": "vision/inputs/cifar/dog-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/dog/0000.jpg",
+      "bytes": 940,
+      "sha256": "1feb19ca54e2366c3ed04a3d1c78098c38007c67cd0014286f0845a9ea9d16e8",
+      "label": 5
+    },
+    {
+      "path": "vision/inputs/cifar/frog-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/frog/0000.jpg",
+      "bytes": 958,
+      "sha256": "56d2e362b7a3ee058fb82d3a2d94ce04b4236d249043b574ce0c09ffcc0a6776",
+      "label": 6
+    },
+    {
+      "path": "vision/inputs/cifar/horse-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/horse/0000.jpg",
+      "bytes": 993,
+      "sha256": "754cb33a84346475ab75be54fff65aca7c741cb44e0d276d3f9a59680f0758e6",
+      "label": 7
+    },
+    {
+      "path": "vision/inputs/cifar/ship-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/ship/0000.jpg",
+      "bytes": 917,
+      "sha256": "a76f03c0efeab946ad3e6613cbdfcb39051ba4798cea548021fb7defe14f4b30",
+      "label": 8
+    },
+    {
+      "path": "vision/inputs/cifar/truck-0000.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/truck/0000.jpg",
+      "bytes": 1005,
+      "sha256": "21da8beb21010816840f1e47018b63c567066c8abf1600a6b1b379eefbc67bac",
+      "label": 9
+    },
+    {
+      "path": "vision/inputs/cifar/airplane-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/airplane/0001.jpg",
+      "bytes": 866,
+      "sha256": "bea1501b336598820c704647e89908cdb3ab2e12601529b618b06b3f7bcbf50f",
+      "label": 0
+    },
+    {
+      "path": "vision/inputs/cifar/automobile-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/automobile/0001.jpg",
+      "bytes": 965,
+      "sha256": "3ad5ce7e78c44f7e9c941f0a39ce398e4c3681506b70c437170eaf32cfe38b42",
+      "label": 1
+    },
+    {
+      "path": "vision/inputs/cifar/bird-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/bird/0001.jpg",
+      "bytes": 937,
+      "sha256": "1ef24ba004a09e54efe921238c0aed818f36e34b7acb423523992728d1180226",
+      "label": 2
+    },
+    {
+      "path": "vision/inputs/cifar/cat-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/cat/0001.jpg",
+      "bytes": 902,
+      "sha256": "194100899aa3a4f0c25bad104b450cc753594a4d8086a705c51e9bb196fc3a8c",
+      "label": 3
+    },
+    {
+      "path": "vision/inputs/cifar/deer-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/deer/0001.jpg",
+      "bytes": 914,
+      "sha256": "6c1b35039ca9314a545d432e8edf30155a7bc623f340585fe8508c909fcdb424",
+      "label": 4
+    },
+    {
+      "path": "vision/inputs/cifar/dog-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/dog/0001.jpg",
+      "bytes": 989,
+      "sha256": "64b7b23079523301e013353b1defa4fa4db59d25bb2f19a6795481bcf8e58a5f",
+      "label": 5
+    },
+    {
+      "path": "vision/inputs/cifar/frog-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/frog/0001.jpg",
+      "bytes": 910,
+      "sha256": "baced9a12f0b03b2aeee74bacd346cbb2c79930a9613d464a2fbc17ecf90f883",
+      "label": 6
+    },
+    {
+      "path": "vision/inputs/cifar/horse-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/horse/0001.jpg",
+      "bytes": 968,
+      "sha256": "5493a0d4f3f28cd1cba3862589fc821c004fc1a30e385ffd0d4d9447b0dbf0a1",
+      "label": 7
+    },
+    {
+      "path": "vision/inputs/cifar/ship-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/ship/0001.jpg",
+      "bytes": 913,
+      "sha256": "0e5bda3b40cb68fb6d35d1b0d9b2cfbd4ccc5627905d6a22f75b84821f27fc1e",
+      "label": 8
+    },
+    {
+      "path": "vision/inputs/cifar/truck-0001.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/truck/0001.jpg",
+      "bytes": 999,
+      "sha256": "d26b47a69eba2e902c7122cbbca3321d16bdbacafc15f03d7c4c34660bd85db7",
+      "label": 9
+    },
+    {
+      "path": "vision/inputs/cifar/airplane-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/airplane/0002.jpg",
+      "bytes": 833,
+      "sha256": "b331cd8b6487aad0028b74382b37e12f42f29c57789e7b04cac469b3a7c2b2ab",
+      "label": 0
+    },
+    {
+      "path": "vision/inputs/cifar/automobile-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/automobile/0002.jpg",
+      "bytes": 1006,
+      "sha256": "286f006ee10817601a82f8b5f28452b2015ac8cfaf1083064b59ad7fe46df410",
+      "label": 1
+    },
+    {
+      "path": "vision/inputs/cifar/bird-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/bird/0002.jpg",
+      "bytes": 965,
+      "sha256": "6fbd96c575b6ec12f31086bd77f64869878c10ccc41e73e0b39ac04499584906",
+      "label": 2
+    },
+    {
+      "path": "vision/inputs/cifar/cat-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/cat/0002.jpg",
+      "bytes": 895,
+      "sha256": "9cda8ae6b0b7205142d0145345d1c2ba644cb9f05181f40a62b3d813ce4031a4",
+      "label": 3
+    },
+    {
+      "path": "vision/inputs/cifar/deer-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/deer/0002.jpg",
+      "bytes": 897,
+      "sha256": "9c472cac32d59864c218608fe9e59f0b97808d927f14d3f6650b87943f2935f5",
+      "label": 4
+    },
+    {
+      "path": "vision/inputs/cifar/dog-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/dog/0002.jpg",
+      "bytes": 905,
+      "sha256": "414ac8814fa5ddb8eecea6cbc53342058f18cfdcfa77d4d3cadc67a4219d9666",
+      "label": 5
+    },
+    {
+      "path": "vision/inputs/cifar/frog-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/frog/0002.jpg",
+      "bytes": 872,
+      "sha256": "07277cd3835c2c372cda126195bd65567eb121981216f930c3343620d40fc118",
+      "label": 6
+    },
+    {
+      "path": "vision/inputs/cifar/horse-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/horse/0002.jpg",
+      "bytes": 965,
+      "sha256": "beecce43a3a369fc936d44bf2efa8c510253e07d202ca6cf06273eadd8678666",
+      "label": 7
+    },
+    {
+      "path": "vision/inputs/cifar/ship-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/ship/0002.jpg",
+      "bytes": 964,
+      "sha256": "5fb5e3b485556de5291df68b9f4f47e2af2835dab112c073cb6e9a220aa91bb2",
+      "label": 8
+    },
+    {
+      "path": "vision/inputs/cifar/truck-0002.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/truck/0002.jpg",
+      "bytes": 1041,
+      "sha256": "8a19ffea50d9fc262309d3f1bfc4f85123958fc8e34e414e5f18b1c4f51744f3",
+      "label": 9
+    },
+    {
+      "path": "vision/inputs/cifar/airplane-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/airplane/0003.jpg",
+      "bytes": 926,
+      "sha256": "8bdb872fba58a8b54bafb0a2066a4ea775a59f76f9650befe14967feeb4715d6",
+      "label": 0
+    },
+    {
+      "path": "vision/inputs/cifar/automobile-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/automobile/0003.jpg",
+      "bytes": 944,
+      "sha256": "78cac22c010c5b97b8dc989e36999c48a4e4f4b80bfbb59e8c9d843901aca049",
+      "label": 1
+    },
+    {
+      "path": "vision/inputs/cifar/bird-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/bird/0003.jpg",
+      "bytes": 961,
+      "sha256": "bc2750ef1e2687fda39556b3fb10e5aaa7f52a005c0a798bf6dfe79d571241d2",
+      "label": 2
+    },
+    {
+      "path": "vision/inputs/cifar/cat-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/cat/0003.jpg",
+      "bytes": 957,
+      "sha256": "bd20b088e160cbada145de390957087d4c5ae2f74e3bf5a019f32cbfe51b3430",
+      "label": 3
+    },
+    {
+      "path": "vision/inputs/cifar/deer-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/deer/0003.jpg",
+      "bytes": 908,
+      "sha256": "5fe6e60438b303ad55a019778f8e9cca82eda420e8f60007451a5353c0baba74",
+      "label": 4
+    },
+    {
+      "path": "vision/inputs/cifar/dog-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/dog/0003.jpg",
+      "bytes": 852,
+      "sha256": "7fb2f4cd22f2da98f0f7fa60d95a55b68c48b1728ce9e30cae8addcb6acd1777",
+      "label": 5
+    },
+    {
+      "path": "vision/inputs/cifar/frog-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/frog/0003.jpg",
+      "bytes": 963,
+      "sha256": "5e492ae8fc948c3d43c8f5cf29c45d32913f0d7b5a9bafd4b3d492d90f99ac95",
+      "label": 6
+    },
+    {
+      "path": "vision/inputs/cifar/horse-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/horse/0003.jpg",
+      "bytes": 898,
+      "sha256": "d1c90a3c538a8d42b26437d27dd5815de5f54e22c65dcd9b57cd4a1957d57ce7",
+      "label": 7
+    },
+    {
+      "path": "vision/inputs/cifar/ship-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/ship/0003.jpg",
+      "bytes": 902,
+      "sha256": "d35fef0377e3b4c4e2a171925cb0135d188156459e8cb9faec2498e0e59cc8c8",
+      "label": 8
+    },
+    {
+      "path": "vision/inputs/cifar/truck-0003.jpg",
+      "url": "https://raw.githubusercontent.com/YoongiKim/CIFAR-10-images/d7d05618061fe37d830fb0419063d113c575ccbc/test/truck/0003.jpg",
+      "bytes": 1004,
+      "sha256": "fdcd9d5c740b09023ddb37eec3fdb0f0e52c5fd9f0821b58d94df5bf51f2789b",
+      "label": 9
+    }
+  ]
+}

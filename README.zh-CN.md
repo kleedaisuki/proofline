@@ -4,7 +4,7 @@
 
 **描述工作负载，替换硬件或调度方案，在 CPU 上比较成本。**
 Proofline 面向 PyTorch、Hugging Face、GGUF 和 ONNX 做性能分析与优化规划。
-C++23 引擎负责性能建模、变换选择和特化算子生成，Python 负责对接框架对象、追踪模型、发布源码和展示结果。实际推理可以交给 vLLM、SGLang、llama.cpp 或 1CatRT。
+C++23 引擎负责性能建模、变换选择、源码改写和特化算子生成。Python 为静态工程提供语法树，也可以对接框架对象、追踪模型并展示结果。实际推理可以交给 vLLM、SGLang、llama.cpp 或 1CatRT。
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
@@ -44,7 +44,26 @@ proofline solve examples/checkpoint.toml
 
 配置优先级从低到高为：随包默认值 → 当前目录下的 `proofline.toml` → `PROOFLINE_CONFIG` 指向的文件 → `--config` 指定的配置 → 显式命令参数。详见[配置与继承](docs/configuration.md)、[求解语言](docs/program.md)、[架构与 API 导航](docs/architecture.md)及[分析器性能实测](docs/performance.md)。
 
-估算结果取决于追踪路径、硬件参数和成本模型。PyTorch 前端会导入指定工厂，在虚拟张量上执行前向路径。追踪中断时，`check` 给出失败原因并返回退出码 1，`diff` 将该次比较标为无法评估。可从 `trace_assumptions` 查看数据依赖分支与推断算子的假设。
+### 直接优化 Python 文件
+
+给[静态前端](docs/source-ir.md)传入 Python 文件或目录。CPython 提供抽象语法树（AST），C++ 引擎解析跨文件继承和调用关系，优化计算图，再按源码位置[导出工程副本和 Git 补丁](docs/source-deployment.md)。构建过程独立于 PyTorch 运行时和模型初始化。
+
+```bash
+proofline source extract examples/source_ir
+proofline source optimize examples/source_ir --entry Projection --input x=256,16:fp32 \
+  --semantics algebraic --project-root examples --emit-source build/optimized \
+  --emit-patch build/static.patch -o build/static.json
+git apply --check --directory=examples build/static.patch
+```
+
+打开 `build/optimized/source_ir/model.py`：[原来的调用方](examples/source_ir/model.py)把第一次矩阵乘法交给辅助函数，改写后直接计算 `x @ (self.up @ self.down)`。原工程保持原样。
+[把输入改为 8 行](docs/tensor-ir.md#when-doing-more-work-lowers-the-peak)，加上 `--objective memory` 优先降低额外显存峰值：多做 3.125% 的浮点运算，就能将中间张量从 8 KiB 缩至 1 KiB。改用 `--memory-budget 1KiB`，则在这份额度内优先提速。
+
+- **文本生成**：`--decode-steps 16` 表示在提示词之后生成 16 个新词元（token），自动启用推理模式。可比较[重算前缀与单次请求内的键值缓存（KV cache）](docs/source-decode.md)，包括 [CUDA 图回放（CUDA Graph replay）](docs/decode-graph.md)。单次前向中还可按[末行需求](docs/row-demand.md)缩小最后一层的查询。
+- **显存取舍**：推理时可[分条处理图像](docs/source-spatial.md)，训练时用 `--training` 比较[激活重计算（activation recomputation）](docs/train-memory.md)方案。按[完整训练步实测峰值](docs/train-programs.md)选择时，预算也覆盖激活以外的分配。
+- **反复比较**：用 [`SourceSession`](docs/source-incremental.md) 复用同一工程的解析结果，切换硬件与优化目标。
+
+PyTorch 运行时前端则会导入指定工厂，在虚拟张量上执行前向路径。此时估算结果取决于追踪路径、硬件参数和成本模型。追踪中断时，`check` 给出失败原因并返回退出码 1，`diff` 将该次比较标为无法评估。可从 `trace_assumptions` 查看数据依赖分支与推断算子的假设。
 
 ## 从 PyTorch 模型生成可编辑源码
 
@@ -203,12 +222,13 @@ print(round(report["W_GFLOP"], 1))
 
 ## 命令入口与多格式前端
 
-Proofline 提供 23 个[任务命令](docs/commands.md)，保留历史 `--model` / `--llm` 语法：
+Proofline 提供 24 个[任务命令](docs/commands.md)，保留历史 `--model` / `--llm` 语法：
 
 | 子命令 | 用途 | 支持对象 |
 | --- | --- | --- |
 | `proofline config <show\|validate>` | 显示生效值及字段来源，或校验整份配置 | TOML、JSON、当前配置 |
 | `proofline solve [program]` | 编译公式、遍历候选、输出可行方案的帕累托前沿（Pareto frontier） | [资源与阶段组成的程序](docs/program.md) |
+| `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | 提取模型类及源码位置，跨文件链接、分析计算量、变换张量中间表示（IR）并[导出工程或补丁](docs/source-deployment.md) | [Python 文件、模型规格、运行时轨迹、已保存的 IR](docs/source-ir.md) |
 | `proofline pareto` | 比较不同精度配方的代价与误差 | [算子与混合精度规划](docs/precision.md) |
 | `proofline check <target>` | 一键诊断延迟下界、显存、瓶颈、`--advise`（仅 PyTorch 支持 `--backward`）、`--formal-z3` 与 `--html` | PyTorch `file.py:Class(k=v)`、HF `config.json`/目录/仓库（`--online`）、LLM 预设、`.gguf`、`.onnx` |
 | `proofline fit <target>` | 算卡数（如 `4xh200`）、量化扫描、MoE 卸载、SLO 吞吐、`$/1M tok`、PD 分离与启动命令 | LLM 预设、HF `config.json`/目录/仓库 |

@@ -182,7 +182,8 @@ signature(const KernelProgram& kernel, const std::string& dims) {
 
 struct Region {
     std::string body;
-    std::string launch;
+    std::string setup;
+    std::string arguments;
 };
 
 // Keep C++ parameters and host-side scalar arguments in the same order.
@@ -214,8 +215,8 @@ pointwise(const KernelProgram& kernel) {
     out[idx] = encode(value);
 }
 )CUDA",
-        R"CUDA(    n: int = x.numel()
-    return _cuda_run(source, args, tuple(x.shape), (n,)CUDA"
+        "    n: int = x.numel()\n",
+        R"CUDA(tuple(x.shape), (n,)CUDA"
             + broadcast.arguments
             + R"CUDA(), (n + block - 1) // block, block))CUDA"
     };
@@ -266,16 +267,14 @@ reduction(const KernelProgram& kernel) {
             + R"CUDA();
 }
 )CUDA",
-        R"CUDA(    width: int = x.shape[-1]
-    return _cuda_run(source, args, tuple(x.shape), (width,)CUDA"
-            + broadcast.arguments
-            + R"CUDA(), x.numel() // width,
+        "    width: int = x.shape[-1]\n",
+        R"CUDA(tuple(x.shape), (width,)CUDA" + broadcast.arguments + R"CUDA(), x.numel() // width,
                      32 * warps, shared_bytes=width * 4))CUDA"
     };
 }
 
 Region
-gemm(const KernelProgram& kernel) {
+gemm(const KernelProgram& kernel, bool graph) {
     // Flatten tile coordinates to avoid grid-y overflow for tall matrices.
     const std::string b_index = kernel.transpose_b ? "col * k + b_row" : "b_row * n + col";
     const std::string dim = kernel.transpose_b ? "0" : "1";
@@ -319,23 +318,24 @@ gemm(const KernelProgram& kernel) {
     }
 }
 )CUDA",
-        R"CUDA(    m, k = x.shape
-    n: int = args[1].shape[)CUDA"
+        (graph ? std::string("    k: int = x.shape[-1]\n    m: int = x.numel() // k\n")
+               : std::string("    m, k = x.shape\n"))
+            + R"CUDA(    n: int = args[1].shape[)CUDA"
             + dim
             + R"CUDA(]
     grid: int = ((m + block - 1) // block) * ((n + block - 1) // block)
-    return _cuda_run(source, args, (m, n), (m, n, k), grid, 8 * block, tile=block))CUDA"
+)CUDA",
+        std::string(graph ? "(*x.shape[:-1], n)" : "(m, n)")
+            + ", (m, n, k), grid, 8 * block, tile=block)"
     };
 }
 
-} // namespace
-
 std::string
-cuda(const KernelProgram& kernel, const std::string& key) {
+launcher(const KernelProgram& kernel, const std::string& key, bool graph) {
     const bool row =
         kernel.family == KernelFamily::Softmax || kernel.family == KernelFamily::RmsNorm;
     const Region region = row                                   ? reduction(kernel)
-                          : kernel.family == KernelFamily::Gemm ? gemm(kernel)
+                          : kernel.family == KernelFamily::Gemm ? gemm(kernel, graph)
                                                                 : pointwise(kernel);
     const std::string name = "_cuda_" + key;
     const std::string prelude = row ? "_cuda_storage + _cuda_reduction" : "_cuda_storage";
@@ -345,14 +345,112 @@ cuda(const KernelProgram& kernel, const std::string& key) {
            + prelude
            + " + r\"\"\""
            + region.body
-           + "\"\"\"\n\n\ndef _launch_"
+           + "\"\"\"\n\n\n"
+           + (graph ? "@_cuda_site\n" : "")
+           + "def _launch_"
            + key
-           + "(args: tuple[torch.Tensor, ...], block: int, warps: int) -> torch.Tensor:\n"
-             "    source: str = "
+           + "(args: tuple[torch.Tensor, ...], block: int, warps: int) -> "
+           + (graph ? "_CudaPrepared" : "torch.Tensor")
+           + ":\n    source: str = "
            + name
            + "\n    x: torch.Tensor = args[0]\n"
-           + region.launch
+           + region.setup
+           + (graph ? "    return _cuda_prepare(source, args, "
+                    : "    return _cuda_run(source, args, ")
+           + region.arguments
            + "\n";
+}
+
+} // namespace
+
+std::string
+cuda(const KernelProgram& kernel, const std::string& key) {
+    return launcher(kernel, key, false);
+}
+
+std::string
+cuda_graph_launcher(const KernelProgram& kernel, const std::string& key) {
+    return launcher(kernel, key, true);
+}
+
+std::string
+cuda_graph_runtime() {
+    return R"PY(
+_CudaOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+_CudaPrepared = tuple[_CudaOutput, Callable[[tuple[torch.Tensor, ...]], _CudaOutput]]
+
+
+def _cuda_context() -> int:
+    return int(_cuda_value(_cuda_driver().cuCtxGetCurrent(), "current context"))
+
+
+def _cuda_stream_handle(index: int) -> int:
+    return torch.cuda.current_stream(index).cuda_stream
+
+
+_cuda_stream = getattr(torch._C, "_cuda_getCurrentRawStream", _cuda_stream_handle)
+
+
+class _CudaParams(_cuda_threading.local):
+    # cuLaunchKernel copies its parameters before returning, but the binding
+    # can release the GIL during the call. Each thread owns its pointer slots.
+    def __init__(self, count: int, dims: tuple[int, ...]) -> None:
+        self.pointers = (_cuda_ct.c_void_p * count)()
+        self.scalars = (_cuda_ct.c_int * len(dims))(*dims)
+        self.params = (_cuda_ct.c_void_p * (count + len(dims)))(
+            *(_cuda_ct.addressof(self.pointers) + i * _cuda_ct.sizeof(_cuda_ct.c_void_p)
+              for i in range(count)),
+            *(_cuda_ct.addressof(self.scalars) + j * _cuda_ct.sizeof(_cuda_ct.c_int)
+              for j in range(len(dims))),
+        )
+        self.packet = self.pointers, _cuda_ct.addressof(self.params)
+
+
+def _cuda_prepare(
+    source: str, args: tuple[torch.Tensor, ...], shape: tuple[int, ...],
+    dims: tuple[int, ...], grid: int, threads: int, tile: int = 0, shared_bytes: int = 0,
+    *, outputs: int = 1,
+) -> _CudaPrepared:
+    # The first call compiles, loads and executes exactly once. The enclosing
+    # site owns the device scope and specializes by context, dtype and shapes.
+    x: torch.Tensor = args[0]
+    paired: bool = outputs == 2
+    # _cuda_run supplies the last pointer. For a paired region, insert the
+    # first destination immediately before it, preserving the device ABI.
+    cold: tuple[torch.Tensor, ...] = (*args, x.new_empty(shape)) if paired else args
+    out: torch.Tensor = _cuda_run(source, cold, shape, dims, grid, threads, tile, shared_bytes)
+    device: int = x.get_device()
+    function: Any = _cuda_functions[_cuda_context(), source, x.dtype, tile][1]
+    driver: _CudaModule = _cuda_driver()
+    launch: Any = driver.cuLaunchKernel
+    stream: Any = driver.CUstream
+    params: _CudaParams = _CudaParams(len(cold) + 1, dims)
+
+    def warmed(inputs: tuple[torch.Tensor, ...]) -> _CudaOutput:
+        if paired:
+            first: torch.Tensor = inputs[0].new_empty(shape)
+        result: torch.Tensor = inputs[0].new_empty(shape)
+        current: Any = stream(_cuda_stream(device))
+        pointers, address = params.packet
+        for i, value in enumerate(inputs):
+            pointers[i] = value.data_ptr()
+        if paired:
+            pointers[-2] = first.data_ptr()
+        pointers[-1] = result.data_ptr()
+        status = launch(function, grid, 1, 1, threads, 1, 1, shared_bytes, current, address, 0)
+        if status[0] != 0:
+            _cuda_value(status, "launch region")
+        return (first, result) if paired else result
+
+    return ((cold[-1], out) if paired else out), warmed
+
+
+def _cuda_site(prepare: Callable[..., _CudaPrepared]) -> Callable[..., torch.Tensor]:
+    def launch(args: tuple[torch.Tensor, ...], block: int, warps: int) -> torch.Tensor:
+        return prepare(args, block, warps)[0]
+    launch.prepare = prepare
+    return launch
+)PY";
 }
 
 } // namespace proofline::kernels::emission

@@ -1,5 +1,8 @@
 # Export editable PyTorch source or a Git patch
 
+For a checkout without a live factory, use `proofline skill source` to
+export a project or patch directly from Python files.
+
 Use the author's file and constructor from the project root. For a minimal
 example, save this as `model.py` in a scratch directory:
 

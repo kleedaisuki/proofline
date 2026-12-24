@@ -111,6 +111,64 @@ def main() -> None:
         assert page["markdown"] == (
             installed / "skills/proofline" / compile_topic
         ).read_text(encoding="utf-8")
+        # A wheel-only host can compile author syntax with no framework
+        # installation. Check the same path a user runs out of tree.
+        layer: Path = work / "layer.py"
+        layer.write_text(
+            "from torch.nn import Module\n"
+            "class Layer(Module):\n"
+            "    def forward(self, x): return (x + 1) * x\n",
+            encoding="utf-8",
+        )
+        ir: dict[str, Any] = run_cli(
+            work,
+            "source",
+            "optimize",
+            layer.name,
+            "--entry",
+            "Layer",
+            "--input",
+            "8,16",
+        )
+        assert ir["classes"][0]["symbol"] == "layer.Layer"
+        body: dict[str, Any] = ir["optimization"]["functions"][0]["blocks"][0]
+        assert len(body["launches"][0]["members"]) == 2
+        # A lower peak can justify a more expensive product tree. Emit both
+        # forms directly from the installed wheel, with torch absent.
+        layer.write_text(
+            "from torch.nn import Module\n"
+            "class Layer(Module):\n"
+            "    def forward(self, x, u, d): return (x @ u) @ d\n",
+            encoding="utf-8",
+        )
+        published: dict[str, Any] = run_cli(
+            work,
+            "source",
+            "optimize",
+            layer.name,
+            "--entry",
+            "Layer",
+            "--input",
+            "x=8,16",
+            "--input",
+            "u=16,256",
+            "--input",
+            "d=256,16",
+            "--semantics",
+            "algebraic",
+            "--objective",
+            "memory",
+            "--emit-source",
+            "out",
+            "--emit-patch",
+            "layer.patch",
+        )
+        assert published["deployment"]["files"] == ["layer.py"]
+        optimized: str = (work / "out" / "layer.py").read_text(encoding="utf-8")
+        assert "x @ (u @ d)" in optimized
+        assert "x @ (u @ d)" in (work / "layer.patch").read_text(encoding="utf-8")
+        assert "(x @ u) @ d" in layer.read_text(encoding="utf-8")
+        compile(optimized, "layer.py", "exec")
         config: Path = work / "machine.toml"
         config.write_text(
             f"[catalogs.devices.h100]\nBW = {h100.BW / 2}\n"

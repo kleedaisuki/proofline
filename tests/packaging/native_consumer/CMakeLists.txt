@@ -13,3 +13,8 @@ add_test(NAME consumer.plan COMMAND plan)
 add_executable(study study.cpp)
 target_link_libraries(study PRIVATE proofline::engine)
 add_test(NAME consumer.study COMMAND study)
+
+# A source-independent frontend can query the same GPU regions without Python.
+add_executable(regions regions.cpp)
+target_link_libraries(regions PRIVATE proofline::engine)
+add_test(NAME consumer.regions COMMAND regions)

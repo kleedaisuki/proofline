@@ -1,4 +1,5 @@
 proofline_primitives(foundation expression pareto)
+proofline_service(foundation decimal_parse NO_BINDING)
 target_sources(proofline_kernel
   PRIVATE src/foundation/formula.cpp src/foundation/contraction.cpp
   PUBLIC FILE_SET HEADERS FILES

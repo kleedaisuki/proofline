@@ -1,5 +1,8 @@
 #include "proofline/transformation/rewrites.hpp"
+#include "machine_chain.hpp"
+#include "product_order.hpp"
 #include "proofline/transformation/identities.hpp"
+#include "proofline/transformation/machine_plan.hpp"
 #include "proofline/transformation/projections.hpp"
 
 #include <algorithm>
@@ -42,6 +45,41 @@ matrix(const Operation& op) {
     return op.shape && op.shape->size() == 2 && (*op.shape)[0] >= 0 && (*op.shape)[1] >= 0;
 }
 
+struct ProductSlots {
+    compiler::Edge inputs;
+    std::size_t output;
+};
+
+// Named temporaries can evaluate the right subtree first. Replay the
+// original topological order, not a traversal of the final expression:
+// this affects the set of live intermediates at a given multiplication.
+std::vector<compiler::Edge>
+source_steps(
+    std::span<const compiler::Product> products,
+    const compiler::ProductTree& tree,
+    std::span<ProductSlots> slots
+) {
+    auto order = tree.members;
+    std::ranges::sort(order);
+    std::vector<compiler::Edge> steps;
+    steps.reserve(order.size());
+    std::size_t next = 0;
+    for (const auto& [id, side] : tree.leaves) {
+        auto& [left, right] = slots[id].inputs;
+        (side == 0 ? left : right) = next++;
+    }
+    for (const auto id : order) {
+        const auto& op = products[id];
+        const auto [left, right] = slots[id].inputs;
+        steps.emplace_back(
+            op.left ? slots[*op.left].output : left,
+            op.right ? slots[*op.right].output : right
+        );
+        slots[id].output = next++;
+    }
+    return steps;
+}
+
 struct Value {
     const Operation& op;
     const Traits& traits;
@@ -61,10 +99,12 @@ public:
     Planner(
         const semantics::Region& region,
         std::span<const Traits> traits,
-        const RewritePolicy& policy
+        const RewritePolicy& policy,
+        const ProductStudy* study = nullptr
     )
         : region_(region),
-          policy_(policy) {
+          policy_(policy),
+          study_(study) {
         if (traits.size() != region.operations().size())
             throw std::invalid_argument("provide one rewrite trait per region operation");
         std::size_t index = 0, epoch = 0;
@@ -104,6 +144,7 @@ public:
 private:
     const semantics::Region& region_;
     const RewritePolicy& policy_;
+    const ProductStudy* study_;
     std::unordered_map<Id, Value> values_;
     std::unordered_set<Id> protected_;
     RewritePlan plan_;
@@ -236,7 +277,18 @@ private:
                 continue;
             const Value& lhs = at(value.inputs[0]);
             const Value& rhs = at(value.inputs[1]);
-            if (!matrix(lhs.op) || !matrix(rhs.op) || lhs.op.shape->back() != rhs.op.shape->front())
+            const auto dense = [&](const Operation& operand) {
+                if (!study_)
+                    return matrix(operand);
+                return operand.shape
+                       && operand.shape->size() >= 2
+                       && std::ranges::all_of(*operand.shape, [](auto axis) { return axis >= 0; });
+            };
+            if (!dense(lhs.op) || !dense(rhs.op))
+                continue;
+            const auto& a = *lhs.op.shape;
+            const auto& b = *rhs.op.shape;
+            if (a.back() != b[b.size() - 2])
                 continue;
             const auto child = [&](const Value& operand) -> std::optional<std::size_t> {
                 if (operand.uses != 1 || operand.escapes || operand.epoch != value.epoch)
@@ -249,24 +301,36 @@ private:
             indices.emplace(op.id, ids.size());
             ids.push_back(op.id);
             products.push_back(
-                {static_cast<std::uint64_t>(lhs.op.shape->front()),
-                 static_cast<std::uint64_t>(lhs.op.shape->back()),
-                 static_cast<std::uint64_t>(rhs.op.shape->back()),
+                {static_cast<std::uint64_t>(a[a.size() - 2]),
+                 static_cast<std::uint64_t>(a.back()),
+                 static_cast<std::uint64_t>(b.back()),
                  1,
                  child(lhs),
                  child(rhs)}
             );
         }
-        for (const compiler::ProductTree& tree :
-             compiler::plan_products(products, policy_.write_cost, policy_.contraction)) {
-            ProductChoice choice = choose_product(tree, policy_);
-            if (!choice.verdict.apply)
-                continue;
+        const auto forest =
+            study_ ? compiler::detail::product_forest(products)
+                   : compiler::plan_products(products, policy_.write_cost, policy_.contraction);
+        std::vector<ProductSlots> slots(study_ ? products.size() : 0);
+        for (const auto& tree : forest) {
             Edit edit{Action::Reassociate};
             for (std::size_t index : tree.members)
                 edit.members.push_back(ids[index]);
             for (const auto& [index, side] : tree.leaves)
                 edit.operands.push_back(at(ids[index]).inputs[side]);
+            auto choice = study_ ? machine::price_source_chain(
+                                       *study_,
+                                       policy_,
+                                       region_,
+                                       edit.members,
+                                       edit.operands,
+                                       tree.dimensions,
+                                       source_steps(products, tree, slots)
+                                   )
+                                 : choose_product(tree, policy_);
+            if (!choice.verdict.apply)
+                continue;
             edit.steps = std::move(choice.candidate.steps);
             edit.original_work = choice.original_work;
             edit.replacement_work = choice.candidate.work;
@@ -325,5 +389,15 @@ plan_rewrites(
     const RewritePolicy& policy
 ) {
     return Planner(region, traits, policy).solve();
+}
+
+RewritePlan
+plan_rewrites(
+    const semantics::Region& region,
+    std::span<const Traits> traits,
+    const RewritePolicy& policy,
+    const ProductStudy& study
+) {
+    return Planner(region, traits, policy, &study).solve();
 }
 } // namespace proofline::transformation::rewrites
