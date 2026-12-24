@@ -60,7 +60,9 @@ class Request:
             "semantics": "numerical",
             "backend": args.backend,
             "frozen": True,
-            "decode_steps": None if args.prefix_only or self.steps == 1 else self.steps,
+            # Omission asks for runtime-length generation. One token is the
+            # explicit prompt-only plan even when we repeat it for a long run.
+            "decode_steps": 1 if args.prefix_only else self.steps,
         }
 
 
@@ -142,7 +144,7 @@ def _sources(
         return item
 
     proposal: Record = publish("prefix", {"choices": {"decode_cache": "original"}})
-    if options["decode_steps"] is not None:
+    if options["decode_steps"] > 1:
         if not proposal["available"]:
             raise RuntimeError(
                 f"{folder}: missing native decode alternatives; inspect prefix/plan.json"
@@ -647,7 +649,12 @@ def _pilot(folder: Path, args: argparse.Namespace, machine: Record) -> Record:
             **machine,
             "choices": {**machine.get("choices", {}), "decode_cache": arm},
         }
-        program: Record = _publish(source, folder / label, opts, profile, session)
+        # Price individual host submissions on the prefix arm. A replayed
+        # forward would issue one graph launch for many modeled operators.
+        pilot_options: Record = {**opts, "cuda_graphs": arm == "graph_kv"}
+        program: Record = _publish(
+            source, folder / label, pilot_options, profile, session
+        )
         if program["cache"] != arm:
             raise RuntimeError(f"Pilot requested {arm}, selected {program['cache']}")
         model, candidate, _ = deploy._models(
@@ -857,7 +864,7 @@ def main() -> None:
     parser.add_argument(
         "--prefix-only",
         action="store_true",
-        help="Measure the existing source optimizer in isolation",
+        help="Compile a one-token plan and recompute the prefix for each requested token",
     )
     parser.add_argument("--inventory", action="store_true")
     parser.add_argument(

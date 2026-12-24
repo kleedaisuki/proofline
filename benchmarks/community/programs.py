@@ -285,6 +285,7 @@ def _pin_recipes(
             semantics="numerical",
             frozen=True,
             inference=True,
+            cuda_graphs=plan.get("cuda_graphs", False),
             backend="auto",
             profile={**machine, "choices": pins},
             **row["request"],
@@ -296,7 +297,13 @@ def _pin_recipes(
 
 
 def _recompile(
-    w: Workload, folder: Path, sources: Record, profile: Record, session: SourceSession
+    w: Workload,
+    folder: Path,
+    sources: Record,
+    profile: Record,
+    session: SourceSession,
+    *,
+    cuda_graphs: bool,
 ) -> Record:
     choices: Record = {}
     for policy, request in RECIPES.items():
@@ -310,6 +317,7 @@ def _recompile(
             objective=request.get("objective"),
             memory_budget=str(BUDGET) if "memory_budget" in request else None,
             session=session,
+            cuda_graphs=cuda_graphs,
         )
         decision: Record = _read(out / "plan.json")["deployment"]["program"]
         selected: str = decision["selected"]
@@ -555,7 +563,17 @@ def main() -> None:
         _pin_recipes(w, row, profile, session)
         _write(folder / "profile.json", profile)
         if args.phase != "calibrate":
-            choices: Record = _recompile(w, folder, row["sources"], profile, session)
+            # Reissue the measured policy. Publications predating native
+            # replay used only the external capture in _trial.
+            deployment: Record = reports["fast"]["cases"][w.name]
+            choices: Record = _recompile(
+                w,
+                folder,
+                row["sources"],
+                profile,
+                session,
+                cuda_graphs=deployment.get("cuda_graphs", False),
+            )
             if reissue:
                 for policy, choice in choices.items():
                     if choice["patch_sha256"] != row["choices"][policy]["patch_sha256"]:

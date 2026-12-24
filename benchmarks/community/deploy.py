@@ -162,6 +162,9 @@ def _export(
     objective: Objective | None = None,
     memory_budget: str | None = None,
     session: SourceSession | None = None,
+    *,
+    instrument_dispatch: bool = False,
+    cuda_graphs: bool = True,
 ) -> Report:
     folder.mkdir(parents=True, exist_ok=True)
     project: Path = folder / "project"
@@ -179,6 +182,8 @@ def _export(
         profile=profile,
         objective=objective,
         memory_budget=memory_budget,
+        instrument_dispatch=instrument_dispatch,
+        cuda_graphs=cuda_graphs,
         frozen=True,
         inference=True,
         emit_source=project,
@@ -200,7 +205,12 @@ def _export(
         "patch_sha256": run._digest(patch),
         "patch_matches_export": True,
         "files": deployment["files"],
+        "cuda_graphs": deployment.get("cuda_graphs", False),
+        "replay_entries": deployment.get("replay_entries", []),
         "rules": selected,
+        "implementations": {
+            entry["site"]: entry["selected"] for entry in deployment["decisions"]
+        },
         "reuse": session.stats if session is not None else {},
     }
 
@@ -341,6 +351,28 @@ def _dispatch_calls(model: nn.Module) -> Report:
             if callable(stats):
                 calls[name] = stats()
     return calls
+
+
+def _diagnose(w: Workload, row: Report, diagnostic: Report, device: str) -> Report:
+    # Keep counters out of the measured program. Compare the chosen
+    # implementations, since the two patches necessarily differ in telemetry.
+    if (
+        diagnostic["implementations"] != row["implementations"]
+        or diagnostic["replay_entries"] != row["replay_entries"]
+    ):
+        raise RuntimeError(f"{w.name}: the instrumented deployment changed the plan")
+    reference, candidate, inputs = _models(w, Path(diagnostic["project"]), device)
+    candidate.load_state_dict(reference.state_dict(), strict=True)
+    with torch.inference_mode():
+        expected: Tensor = torch.cat([reference(x) for x in inputs])
+        actual: Tensor = torch.cat([candidate(x) for x in inputs])
+        return {
+            **diagnostic,
+            "phase": "separate host calls",
+            "batches": len(inputs),
+            "accuracy": measure.agreement(expected, actual, w.key != "espcn"),
+            "dispatch_calls": _dispatch_calls(candidate),
+        }
 
 
 def _allocation_sample(model: nn.Module, x: Tensor) -> dict[str, int]:
@@ -484,6 +516,11 @@ def main() -> None:
         help="Inspect both captured CUDA graphs with cuda-bindings after timing",
     )
     parser.add_argument(
+        "--instrument-dispatch",
+        action="store_true",
+        help="After measurements, export an instrumented copy for separate host calls",
+    )
+    parser.add_argument(
         "--backend", choices=("auto", "torch", "inductor", "triton", "cuda")
     )
     parser.add_argument(
@@ -516,17 +553,25 @@ def main() -> None:
     # Publish every project before importing its original or optimized modules.
     cases: Report = {}
     session: SourceSession = SourceSession()
-    for w in workloads:
-        info: Report = _export(
+
+    def publish(w: Workload, folder: Path, *, instrument: bool = False) -> Report:
+        return _export(
             w,
-            out / w.name,
+            folder,
             backend,
             args.gpu,
             profile,
             args.objective,
             args.memory_budget,
             session=session,
+            instrument_dispatch=instrument,
+            # --inductor can also wrap a non-Inductor export. In this
+            # comparison the harness owns capture on both compiled routes.
+            cuda_graphs=not args.inductor,
         )
+
+    for w in workloads:
+        info: Report = publish(w, out / w.name)
         cases[w.name] = info
         print(
             f"{w.name}: patched {info['files']}; selected {info['rules']}", flush=True
@@ -539,6 +584,7 @@ def main() -> None:
         "objective": args.objective,
         "memory_budget": args.memory_budget,
         "inductor": args.inductor,
+        "dispatch_diagnostics": args.instrument_dispatch,
         "environment": {
             "device": "cpu",
             "torch": str(torch.__version__),
@@ -585,7 +631,7 @@ def main() -> None:
             json.dumps(report, indent=2) + "\n", encoding="utf-8"
         )
     if not args.cpu and not args.inductor:
-        # Complete every latency pair and freeze dispatch observations first.
+        # Complete every latency pair before allocator or diagnostic replays.
         for w in workloads:
             row = cases[w.name]
             memory: Report = _memory(w, Path(row["project"]))
@@ -595,6 +641,18 @@ def main() -> None:
                 for arm in ("reference", "candidate")
             ]
             print(f"{w.name:20} warm + persistent: {peaks[0]:,} → {peaks[1]:,} bytes")
+            (out / "report.json").write_text(
+                json.dumps(report, indent=2) + "\n", encoding="utf-8"
+            )
+    if args.instrument_dispatch:
+        for w in workloads:
+            row = cases[w.name]
+            diagnostic: Report = publish(
+                w, out / w.name / "diagnostic", instrument=True
+            )
+            row["diagnostic"] = _diagnose(
+                w, row, diagnostic, "cpu" if args.cpu else "cuda"
+            )
             (out / "report.json").write_text(
                 json.dumps(report, indent=2) + "\n", encoding="utf-8"
             )

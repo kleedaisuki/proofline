@@ -39,6 +39,8 @@ def _publish(
         semantics="algebraic",
         stage="optimize",
         inference=True,
+        # Measure live row panels, independent of graph-pool retention.
+        cuda_graphs=False,
         backend="torch",
         profile=SM86,
         memory_budget=cap,
@@ -136,12 +138,20 @@ def _prefill(
     hashes: dict[str, str] = {}
     selected: str = ""
     for variant in variants:
-        profile: Record = dict(SM86)
+        # This experiment prices the prompt alone, not a generation request.
+        profile: Record = {**SM86, "decode_steps": 1}
         if variant != "auto":
             profile["choices"] = {"row_stream": variant}
         target: Path = folder / f"{w.sequence}-{variant}"
         export: Record = deploy._export(
-            w, target, "auto", "", profile, objective="memory", session=session
+            w,
+            target,
+            "auto",
+            "",
+            profile,
+            objective="memory",
+            session=session,
+            cuda_graphs=False,
         )
         plan: Record = json.loads((target / "plan.json").read_text())["deployment"]
         site: Record = next(d for d in plan["decisions"] if d["rule"] == "row_stream")

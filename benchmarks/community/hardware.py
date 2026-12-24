@@ -131,6 +131,9 @@ class Case:
             },
             semantics="numerical",
             inference=True,
+            # Capture the repeated operator sequence once in trial(); a
+            # model-local replay would change the graph and allocator probe.
+            cuda_graphs=False,
             backend="torch" if self.family == "chain" else "triton",
             dtype="fp32",
             profile=profile,
@@ -211,6 +214,34 @@ def _peak(call: _Repeat, x: Tensor) -> dict[str, int]:
     }
 
 
+def _captured_kernels(
+    module: ModuleType, inventory: Report, repeats: int, name: str, *, explicit: bool
+) -> Report:
+    # These straight-line probes execute every emitted kernel once or more
+    # per invocation. Inspect the captured device nodes, not a Python counter
+    # from a previous warm-up. Library GEMMs and other ATen calls may coexist.
+    symbols: set[str] = set()
+    counters: Report = {}
+    for helper in vars(module).values():
+        if not isinstance(helper, ModuleType) or not helper.__name__.startswith(
+            module.__name__ + "."
+        ):
+            continue
+        symbols.update(k for k in vars(helper) if k.startswith("_kernel_"))
+        stats: Any = vars(helper).get("proofline_dispatch_stats")
+        if callable(stats):
+            counters.update(stats())  # Archived, instrumented publications.
+    missing: list[str] = sorted(
+        k for k in symbols if inventory["launches"].get(k, 0) < repeats
+    )
+    if missing or (explicit and not symbols):
+        raise RuntimeError(
+            f"{name}: expected Triton launches missing from CUDA graph: "
+            f"{missing or 'no emitted kernels'}"
+        )
+    return counters
+
+
 @torch.inference_mode()
 def trial(case: Case, paths: dict[str, Path], seed: int, rounds: int) -> Report:
     from . import launches
@@ -254,21 +285,13 @@ def trial(case: Case, paths: dict[str, Path], seed: int, rounds: int) -> Report:
                 for ref, actual in zip(wanted, _values(output), strict=True)
             )
         inventory: Report = launches.kernel_counts(graph)
-        dispatch: Report = {}
-        for value in vars(module).values():
-            if isinstance(value, ModuleType) and hasattr(
-                value, "proofline_dispatch_stats"
-            ):
-                dispatch.update(value.proofline_dispatch_stats())
-        if (label.startswith("triton.") or dispatch) and (
-            not dispatch
-            or not all(
-                (site["last"] or "").startswith("triton:") for site in dispatch.values()
-            )
-        ):
-            raise RuntimeError(
-                f"{case.name}/{label}: capture used a reference path: {dispatch}"
-            )
+        dispatch: Report = _captured_kernels(
+            module,
+            inventory,
+            inner,
+            f"{case.name}/{label}",
+            explicit=label.startswith("triton."),
+        )
         arms[label] = {
             "memory": memory[label],
             "saved_temporary_bytes": memory["original"]["temporary_bytes"]
