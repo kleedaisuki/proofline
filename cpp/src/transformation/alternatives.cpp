@@ -55,8 +55,44 @@ struct Problem {
             const double compulsory = first.input_bytes.value_or(bytes * first.m * first.k)
                                       + weights
                                       + last.output_bytes.value_or(bytes * first.m * last.n);
-            const double tiled =
-                graph::gemm_io(first.m, last.n, first.k, first.batch, bytes, compulsory, sram);
+            // Compute exact per-step Hong-Kung I/O across the chosen parenthesization tree
+            // rather than misusing (first.m, last.n, first.k).
+            std::vector<std::pair<Dimension, Dimension>> slots;
+            std::vector<bool> has_batch;
+            slots.reserve(dims.size() - 1 + plan.steps.size());
+            has_batch.reserve(dims.size() - 1 + plan.steps.size());
+            for (std::size_t idx = 0; idx + 1 < dims.size(); ++idx) {
+                slots.emplace_back(dims[idx], dims[idx + 1]);
+                has_batch.push_back(idx == 0);
+            }
+            double max_step_hk = compulsory;
+            double hk_excess = 0.0;
+            for (const auto& [lhs, rhs] : plan.steps) {
+                const Dimension sm = slots[lhs].first;
+                const Dimension sk = slots[lhs].second;
+                const Dimension sn = slots[rhs].second;
+                const bool sb = has_batch[lhs] || has_batch[rhs];
+                const double b_mul = sb ? static_cast<double>(first.batch) : 1.0;
+                const double step_comp =
+                    bytes
+                    * (b_mul * static_cast<double>(sm) * static_cast<double>(sk)
+                       + static_cast<double>(sk) * static_cast<double>(sn)
+                       + b_mul * static_cast<double>(sm) * static_cast<double>(sn));
+                const double step_hk = graph::gemm_io(
+                    static_cast<double>(sm),
+                    static_cast<double>(sn),
+                    static_cast<double>(sk),
+                    b_mul,
+                    bytes,
+                    step_comp,
+                    sram
+                );
+                max_step_hk = std::max(max_step_hk, step_hk);
+                hk_excess += std::max(0.0, step_hk - step_comp);
+                slots.emplace_back(sm, sn);
+                has_batch.push_back(sb);
+            }
+            const double tiled = std::max(compulsory + hk_excess, max_step_hk);
             result.improvement = StageCost{
                 plan.work,
                 std::max(compulsory, tiled),
@@ -154,6 +190,7 @@ enumerate_alternatives(
                 || !matrix
                 || !matrix->reassociable
                 || matrix->nonlinear
+                || matrix->external_merge
                 || ops[i].barrier)
                 continue;
             chain.assign(1, i);
@@ -202,8 +239,11 @@ enumerate_alternatives(
             );
         }
         for (const std::vector<Index>& members : projections.groups()) {
-            if (members.size() >= policy.projection_min_count)
+            if (members.size() >= policy.projection_min_count) {
                 result.push_back(problem.pack(members));
+                for (const Index member : members)
+                    claimed[member] = true;
+            }
         }
     }
     if (policy.winograd || policy.fft) {
@@ -219,6 +259,8 @@ enumerate_alternatives(
     }
     if (training && policy.rematerialization) {
         for (Index i = 0; i < ops.size(); ++i) {
+            if (claimed[i])
+                continue;
             const StageFacts& stage = stages[i];
             if (stage.needs_gradient
                 && stage.activation_bytes > 0

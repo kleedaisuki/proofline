@@ -173,4 +173,52 @@ ResourceProfile::supports(std::string_view feature) const {
     const auto it = device_.channels.find(std::string(feature));
     return it != device_.channels.end() && it->second != 0.;
 }
+
+double
+ResourceProfile::sm_onchip_bytes() const noexcept {
+    const double l1_smem =
+        device_.unified_l1_smem_bytes > 0.0
+            ? device_.unified_l1_smem_bytes
+            : default_unified_l1_smem_bytes(
+                  device_.architecture, device_.shared_bytes, device_.sm_sram_bytes
+              );
+    return l1_smem + std::max(0.0, device_.register_file_bytes)
+           + std::max(0.0, device_.tensor_memory_bytes);
+}
+
+MemoryHierarchy
+ResourceProfile::memory_hierarchy(
+    bool include_host_spill,
+    double unified_spill_bps,
+    double usable_fraction
+) const {
+    if (!device_.memory_tiers.empty()) {
+        MemoryHierarchy custom{device_.memory_tiers};
+        if (!include_host_spill && !custom.tiers.empty()
+            && custom.tiers.back().tier_class == TierClass::HostInterconnect) {
+            custom.tiers.pop_back();
+        }
+        return custom;
+    }
+    const double usable_mem = usable_vram_bytes(0.0, usable_fraction);
+    const double spill_bw =
+        include_host_spill && device_.host_bandwidth > 0.0
+            ? spill_bandwidth(unified_spill_bps)
+            : 0.0;
+    const auto p_sm = static_cast<std::size_t>(std::max(1.0, std::round(device_.sms)));
+    return MemoryHierarchy::from_legacy_gpu(
+        sm_onchip_bytes(),
+        device_.cache_capacity,
+        device_.cache_bandwidth,
+        usable_mem > 0.0 ? usable_mem : device_.vram_bytes,
+        device_.bandwidth,
+        p_sm,
+        std::max(1.0, device_.cluster_size),
+        spill_bw,
+        120e-9,
+        300e-9,
+        std::max(0.0, device_.q_half_bytes),
+        include_host_spill
+    );
+}
 } // namespace proofline::resources

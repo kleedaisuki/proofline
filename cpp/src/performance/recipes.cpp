@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <unordered_set>
 
@@ -59,37 +60,106 @@ link_stage(RecipeStage& stage, std::vector<std::string> names) {
 }
 
 double
-tiled_io(const TiledIO& rule, Inputs frame, double traffic) {
+lookup_var(std::span<const std::string> names, Inputs frame, std::string_view key, double fallback) {
+    for (std::size_t idx = 0; idx < names.size() && idx < frame.size(); ++idx) {
+        if (names[idx] == key) {
+            return frame[idx];
+        }
+    }
+    return fallback;
+}
+
+double
+tiled_io(
+    const TiledIO& rule,
+    std::span<const std::string> names,
+    Inputs frame,
+    double traffic,
+    graph::Contraction& out_contraction
+) {
     const double element = frame[0], fast = frame[1];
     if (const auto* f = std::get_if<Formula>(&rule))
         return f->evaluate(frame);
     if (const auto* g = std::get_if<GemmShape>(&rule)) {
-        const auto& [m, n, k, b] = *g;
-        return graph::gemm_io(
-            m.evaluate(frame),
-            n.evaluate(frame),
-            k.evaluate(frame),
-            b.evaluate(frame),
-            element,
-            traffic,
-            fast
-        );
+        const auto& [m_f, n_f, k_f, b_f] = *g;
+        const double m = m_f.evaluate(frame);
+        const double n = n_f.evaluate(frame);
+        const double k = k_f.evaluate(frame);
+        const double batch = b_f.evaluate(frame);
+        const double b_elem = std::max(element, 1e-12);
+        const bool aliased = lookup_var(names, frame, "aliased_ab", 0.0) != 0.0;
+        const bool materialized = lookup_var(names, frame, "output_materialized", 1.0) != 0.0;
+        const graph::GemmDesc desc{
+            .m = m,
+            .n = n,
+            .k = k,
+            .batch = batch,
+            .b_a = b_elem,
+            .b_b = b_elem,
+            .b_c = b_elem,
+            .aliased_ab = aliased,
+            .output_materialized = materialized,
+            .g_a = false,
+            .g_b = false,
+            .a_param_fraction = 0.0,
+            .b_param_fraction = 1.0,
+        };
+        out_contraction = desc;
+        return std::max(traffic, graph::gemm_hk_exact(desc, fast, 1.0, false, false));
     }
-    const auto& [h, q, k, d, causal] = std::get<AttentionShape>(rule);
-    return graph::sdpa_io(
-        h.evaluate(frame),
-        q.evaluate(frame),
-        k.evaluate(frame),
-        d.evaluate(frame),
-        element,
-        traffic,
-        fast,
-        causal.evaluate(frame) != 0
-    );
+    const auto& [h_f, q_f, k_f, d_f, causal_f] = std::get<AttentionShape>(rule);
+    const double b_heads = h_f.evaluate(frame);
+    const double n_q = q_f.evaluate(frame);
+    const double n_k = k_f.evaluate(frame);
+    const double d_q = d_f.evaluate(frame);
+    const bool causal = causal_f.evaluate(frame) != 0.0;
+    const double batch_var = lookup_var(names, frame, "B", 1.0);
+    double batch = 1.0;
+    double h_q = b_heads;
+    if (batch_var >= 1.0 && b_heads >= batch_var) {
+        batch = batch_var;
+        h_q = b_heads / batch_var;
+    }
+    double h_kv = lookup_var(names, frame, "h_kv_eff", lookup_var(names, frame, "H_kv", 0.0));
+    if (h_kv <= 0.0) {
+        h_kv = h_q;
+    }
+    double d_v = lookup_var(names, frame, "d_v_eff", lookup_var(names, frame, "D_v", 0.0));
+    if (d_v <= 0.0) {
+        d_v = d_q;
+    }
+    const bool bottom_right = lookup_var(names, frame, "bottom_right", 0.0) != 0.0;
+    const double b_elem = std::max(element, 1e-12);
+    const graph::SdpaDesc desc{
+        .batch = batch,
+        .h_q = h_q,
+        .h_kv = h_kv,
+        .n_q = n_q,
+        .n_k = n_k,
+        .d_q = d_q,
+        .d_v = d_v,
+        .b_q = b_elem,
+        .b_k = b_elem,
+        .b_v = b_elem,
+        .b_o = b_elem,
+        .causal = causal,
+        .bottom_right = bottom_right,
+        .g_q = lookup_var(names, frame, "g_q", 1.0) != 0.0,
+        .g_k = lookup_var(names, frame, "g_k", 1.0) != 0.0,
+        .g_v = lookup_var(names, frame, "g_v", 1.0) != 0.0,
+        .allow_saved_p = false,
+    };
+    out_contraction = desc;
+    return std::max(traffic, graph::sdpa_hk_fwd_exact(desc, fast, 1.0, false));
 }
 
 graph::Costs
-cost(const RecipeStage& stage, Frame& frame, std::size_t iteration) {
+cost(
+    const RecipeStage& stage,
+    std::span<const std::string> names,
+    Frame& frame,
+    std::size_t iteration
+) {
     const std::size_t base = frame.size();
     frame.push_back(static_cast<double>(iteration));
     graph::Costs c;
@@ -97,7 +167,7 @@ cost(const RecipeStage& stage, Frame& frame, std::size_t iteration) {
     frame.push_back(c.work);
     c.traffic = stage.traffic.evaluate(frame);
     frame.push_back(c.traffic);
-    c.tiled_traffic = tiled_io(stage.tiled, frame, c.traffic);
+    c.tiled_traffic = tiled_io(stage.tiled, names, frame, c.traffic, c.contraction);
     frame.push_back(c.tiled_traffic);
 
     const auto eval = [&](const std::optional<Formula>& f, double fallback = 0.) {
@@ -107,13 +177,41 @@ cost(const RecipeStage& stage, Frame& frame, std::size_t iteration) {
     c.dw = eval(stage.dw);
     c.store_traffic = eval(stage.store);
     c.remat_traffic = eval(stage.remat);
-    c.tiled_backward = eval(stage.tiled_backward);
     c.saved_bytes = eval(stage.saved);
     c.recompute_work = eval(stage.recompute);
     c.steps = eval(stage.steps, 1.);
     c.gradient_input = eval(stage.gradient_input, c.dx > 0) != 0.;
     c.gradient_parameter = eval(stage.gradient_parameter, c.dw > 0) != 0.;
     c.gradient_steps = eval(stage.gradient_steps, c.gradient_input || c.gradient_parameter);
+
+    if (auto* g = std::get_if<graph::GemmDesc>(&c.contraction)) {
+        g->g_a = c.gradient_input;
+        g->g_b = c.gradient_parameter;
+    } else if (auto* a = std::get_if<graph::SdpaDesc>(&c.contraction)) {
+        a->g_q = a->g_q && c.gradient_input;
+        a->g_k = a->g_k && c.gradient_input;
+        a->g_v = a->g_v && c.gradient_input;
+    }
+
+    if (stage.tiled_backward) {
+        c.tiled_backward = stage.tiled_backward->evaluate(frame);
+    } else if (const auto* g = std::get_if<graph::GemmDesc>(&c.contraction)) {
+        c.tiled_backward =
+            (g->g_a || g->g_b)
+                ? std::max(c.store_traffic, graph::gemm_io_exact(*g, frame[1], 1.0, false, true))
+                : 0.0;
+    } else if (const auto* a = std::get_if<graph::SdpaDesc>(&c.contraction)) {
+        c.tiled_backward =
+            (a->g_q || a->g_k || a->g_v)
+                ? std::max(
+                      c.store_traffic,
+                      graph::sdpa_io_bwd_exact(*a, frame[1], 1.0, false, false)
+                  )
+                : 0.0;
+    } else {
+        c.tiled_backward = 0.0;
+    }
+
     frame.resize(base);
     return c;
 }
@@ -223,7 +321,9 @@ OperatorRecipe::instantiate(const RecipeInputs& inputs) const {
         // A zero-trip stage forwards its entire incoming cut, including forks.
         for (std::size_t j = 0; j < static_cast<std::size_t>(count); ++j) {
             const graph::Id id = static_cast<graph::Id>(result.nodes.size());
-            result.nodes.push_back({id, cost(stage, result.variables, j), std::move(parents)});
+            result.nodes.push_back(
+                {id, cost(stage, names_, result.variables, j), std::move(parents)}
+            );
             result.origins.emplace_back(i, j);
             parents = {id};
         }
@@ -235,6 +335,17 @@ OperatorRecipe::instantiate(const RecipeInputs& inputs) const {
     // A standalone operation without a declared boundary has no internal traffic.
     if (result.nodes.size() == 1 && !boundary_[0] && !boundary_[1] && !boundary_[2])
         result.boundary.inputs = result.nodes.front().costs.traffic;
+    bool any_dx = false;
+    bool any_dw = false;
+    for (const graph::Node& node : result.nodes) {
+        any_dx |= node.costs.gradient_input;
+        any_dw |= node.costs.gradient_parameter || (node.costs.dw > 0.0);
+    }
+    const bool first_dx = !result.nodes.empty() && result.nodes.front().costs.gradient_input;
+    result.boundary.diff_inputs = (any_dx && first_dx) ? result.boundary.inputs : 0.0;
+    result.boundary.trainable_parameters = any_dw ? result.boundary.parameters : 0.0;
+    result.boundary.diff_outputs = (any_dx || any_dw) ? result.boundary.outputs : 0.0;
+    result.boundary.has_grad_boundary = true;
     return result;
 }
 

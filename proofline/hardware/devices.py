@@ -33,6 +33,11 @@ from proofline.config import Catalog, settings
 from proofline.hardware.formats import _dtype_key as _dtype_key
 from proofline.hardware.formats import dtype_bytes as dtype_bytes
 from proofline.hardware.formats import peak_flops, resource_profile
+from proofline.hardware.memory_tier import (
+    MemoryTier,
+    cpu_cache_tiers,
+    default_unified_l1_smem_bytes,
+)
 from proofline.hardware.profiles import decode_device, format_rates
 
 
@@ -95,10 +100,15 @@ class GPU:
     # Per-format channel overrides are immutable, so acceleration caches and
     # saved optimization sessions can use the full device as a value object.
     format_rates: tuple[tuple[str, float], ...] = ()
+    unified_l1_smem_per_sm_kb: float | None = None
+    q_half_bytes: float = 0.0
+    memory_tiers: tuple[MemoryTier, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.format_rates != ():
             object.__setattr__(self, "format_rates", format_rates(self.format_rates))
+        if self.memory_tiers is not None and not isinstance(self.memory_tiers, tuple):
+            object.__setattr__(self, "memory_tiers", tuple(self.memory_tiers))
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         _restore_state(self, state)
@@ -106,6 +116,138 @@ class GPU:
     def resource_profile(self) -> ResourceProfile:
         """Pin the current physical profile, independent of the deployment tariff."""
         return resource_profile(self)
+
+    def sm_onchip_bytes(self) -> float:
+        """Conservative per-SM / per-core on-chip fast storage (unified L1/SMEM + RF + TMEM)."""
+        if self.unified_l1_smem_per_sm_kb is not None and self.unified_l1_smem_per_sm_kb > 0.0:
+            l1_smem = float(self.unified_l1_smem_per_sm_kb) * 1024.0
+        elif self.vendor == "apple":
+            # Threadgroup memory + per-core L1 data cache (16 KiB conservative floor).
+            l1_smem = max(float(self.smem_per_sm_kb) * 1024.0, float(self.sm_sram_bytes)) + 16.0 * 1024.0
+        else:
+            l1_smem = default_unified_l1_smem_bytes(
+                self.arch, float(self.smem_per_sm_kb) * 1024.0, float(self.sm_sram_bytes)
+            )
+        return (
+            l1_smem
+            + max(0.0, float(self.regfile_per_sm_kb)) * 1024.0
+            + max(0.0, float(self.tmem_per_sm_kb)) * 1024.0
+        )
+
+    def memory_hierarchy(
+        self,
+        *,
+        include_host_spill: bool = True,
+        usable_fraction: float = 1.0,
+        unified_spill_bps: float = 7e9,
+    ) -> tuple[MemoryTier, ...]:
+        """Construct the ordered innermost->outermost K-tier physical memory hierarchy."""
+        if self.memory_tiers is not None:
+            tiers = list(self.memory_tiers)
+            if not include_host_spill and tiers and tiers[-1].tier_class == "host_interconnect":
+                tiers.pop()
+            return tuple(tiers)
+
+        usable_mem = self.usable_vram_bytes(0.0, float(usable_fraction))
+        mem_cap = usable_mem if usable_mem > 0.0 else (self.vram_bytes() if self.vram_gb > 0.0 else math.inf)
+        p_sm = max(1, int(self.sm_count))
+
+        if self.vendor == "cpu":
+            low_name = self.name.lower()
+            is_epyc = "epyc" in low_name or "amd" in low_name
+            is_xeon = "xeon" in low_name or "amx" in self.arch.lower()
+            num_ccx = max(1, p_sm // 8) if is_epyc else 1
+            l1d_kb = 48.0 if is_xeon else 32.0
+            l2_kb = max(float(self.smem_per_sm_kb), 2048.0 if is_xeon else 1024.0)
+            l3_total = max(0.0, float(self.sram_bytes))
+            l3_per_ccx = l3_total / float(num_ccx) if l3_total > 0.0 else 0.0
+            reg_kb = float(self.regfile_per_sm_kb) if self.regfile_per_sm_kb > 0.0 else 16.0
+            return cpu_cache_tiers(
+                cores=p_sm,
+                regfile_per_core_bytes=reg_kb * 1024.0,
+                l1d_per_core_bytes=l1d_kb * 1024.0,
+                l1d_agg_bw_bps=float(p_sm) * 128e9,
+                l2_per_core_bytes=l2_kb * 1024.0,
+                l2_agg_bw_bps=float(p_sm) * 64e9,
+                l3_per_ccx_bytes=l3_per_ccx,
+                l3_agg_bw_bps=float(self.l2_bw_gbs or 0.0) * 1e9,
+                num_ccx=num_ccx,
+                dram_bytes=mem_cap,
+                dram_bw_bps=float(self.BW),
+                l2_inclusive=False,
+                l3_inclusive=False,
+                coherent_l3_bypass=True,
+                dram_q_half_bytes=max(0.0, float(self.q_half_bytes)),
+            )
+
+        tiers_out: list[MemoryTier] = []
+        on_chip = self.sm_onchip_bytes()
+        if on_chip > 0.0:
+            tiers_out.append(
+                MemoryTier(
+                    level_name="core_onchip" if self.vendor == "apple" else "sm_onchip",
+                    capacity_per_domain_bytes=on_chip,
+                    bandwidth_bps=0.0,
+                    num_domains=p_sm,
+                    inclusive_with_inner=False,
+                    peer_group_size=1.0 if self.vendor == "apple" else max(1.0, float(self.cluster_max_sms)),
+                    persists_across_launches=False,
+                    non_inclusive_storage=True,
+                    tier_class="on_chip_local",
+                    latency_s=25e-9,
+                )
+            )
+        l2_bw = float(self.l2_bw_gbs or 0.0) * 1e9
+        if self.sram_bytes > 0.0:
+            tiers_out.append(
+                MemoryTier(
+                    level_name="l2_slc" if self.vendor == "apple" else "l2",
+                    capacity_per_domain_bytes=float(self.sram_bytes),
+                    bandwidth_bps=l2_bw,
+                    num_domains=1,
+                    inclusive_with_inner=False,
+                    peer_group_size=1.0,
+                    persists_across_launches=True,
+                    non_inclusive_storage=False,
+                    tier_class="shared_cache",
+                    latency_s=45e-9 if self.vendor == "apple" else 120e-9,
+                    sub_ports_per_domain=p_sm,
+                )
+            )
+        tiers_out.append(
+            MemoryTier(
+                level_name="unified_ram" if self.vendor == "apple" else "hbm",
+                capacity_per_domain_bytes=mem_cap,
+                bandwidth_bps=float(self.BW),
+                num_domains=1,
+                inclusive_with_inner=False,
+                peer_group_size=1.0,
+                persists_across_launches=True,
+                non_inclusive_storage=False,
+                tier_class="main_memory",
+                latency_s=160e-9 if self.vendor == "apple" else 300e-9,
+                q_half_bytes=max(0.0, float(self.q_half_bytes)),
+            )
+        )
+        host_bw = float(self.host_bw_gbs) * 1e9 if self.host_bw_gbs > 0.0 else 0.0
+        if self.unified_memory and host_bw > 0.0:
+            host_bw = min(host_bw, float(unified_spill_bps))
+        if include_host_spill and host_bw > 0.0:
+            tiers_out.append(
+                MemoryTier(
+                    level_name="nvme_swap" if self.vendor == "apple" else "host",
+                    capacity_per_domain_bytes=math.inf,
+                    bandwidth_bps=host_bw,
+                    num_domains=1,
+                    inclusive_with_inner=False,
+                    peer_group_size=1.0,
+                    persists_across_launches=True,
+                    non_inclusive_storage=False,
+                    tier_class="host_interconnect",
+                    latency_s=1.5e-6,
+                )
+            )
+        return tuple(tiers_out)
 
     def vram_bytes(self) -> float:
         """Total device (or unified) memory capacity in bytes (`vram_gb` is binary GiB)."""

@@ -35,19 +35,20 @@
       "hardswish", "mish", "elu", "celu", "selu", "pow", "reciprocal"
     ],
     "pure_sfu": ["exp", "rsqrt", "sqrt", "sin", "cos", "tanh", "sigmoid", "softplus", "log", "pow", "reciprocal"],
-    "mixed_sfu": ["gelu", "silu", "mish", "hardswish"],
+    "mixed_sfu": ["gelu", "silu", "mish"],
     "kind_mix": {
       "fft": [0, 0.8, 0.2],
       "ssm_scan": [0, 0.8888888888888888, 0.1111111111111111]
     },
     "mix": {
-      "softmax": [0, 0.4, 0.6],
-      "norm": [0, 0.8, 0.2],
-      "complex_sfu": [0, 0.5, 0.5],
-      "mixed_sfu": [0, 0.25, 0.75],
-      "attention": [0.95, 0.02, 0.03]
+      "softmax": [0, 0.8, 0.2],
+      "norm": [0, 0.99, 0.01],
+      "complex_sfu": [0, 0.6666666666666666, 0.3333333333333333],
+      "mixed_sfu": [0, 0.75, 0.25],
+      "attention": [0.95, 0.04, 0.01]
     },
     "attention_softmax_cap": 0.25,
-    "attention_softmax_flops": 5
+    "attention_softmax_flops": 5,
+    "sfu_alu_emulation_cost": 6.0
   }
 }

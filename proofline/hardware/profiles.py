@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
 from proofline.config import Catalog, catalog, settings
+from proofline.hardware.memory_tier import MemoryTier
 
 if TYPE_CHECKING:
     from proofline.hardware.devices import GPU
@@ -197,6 +198,192 @@ def format_rates(
     return tuple(sorted(rates.items()))
 
 
+_TIER_CLASSES = frozenset({"on_chip_local", "shared_cache", "main_memory", "host_interconnect"})
+_MEMORY_TIER_FIELDS = frozenset(
+    {
+        "level_name",
+        "capacity_per_domain_bytes",
+        "bandwidth_bps",
+        "num_domains",
+        "inclusive_with_inner",
+        "peer_group_size",
+        "persists_across_launches",
+        "non_inclusive_storage",
+        "tier_class",
+        "latency_s",
+        "q_half_bytes",
+        "sub_ports_per_domain",
+    }
+)
+
+
+def decode_memory_tiers(
+    raw: Any, *, label: str = "memory_tiers"
+) -> tuple[MemoryTier, ...]:
+    """Validate and decode a sequence of K-tier MemoryTier entries from JSON or objects."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ValueError(f"{label} must be a sequence of MemoryTier mappings")
+    tiers: list[MemoryTier] = []
+    for idx, entry in enumerate(raw):
+        if isinstance(entry, MemoryTier):
+            tiers.append(entry)
+            continue
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{label}[{idx}] must be a mapping")
+        unknown = set(entry) - _MEMORY_TIER_FIELDS
+        if unknown:
+            raise ValueError(f"{label}[{idx}]: unknown field(s): {sorted(unknown)}")
+        level_name = entry.get("level_name")
+        if not isinstance(level_name, str) or not level_name.strip():
+            raise ValueError(f"{label}[{idx}].level_name must be a nonempty string")
+        cap_raw = entry.get("capacity_per_domain_bytes")
+        if cap_raw is None or (isinstance(cap_raw, str) and cap_raw.lower() in ("inf", "infinity")):
+            cap = math.inf
+        elif isinstance(cap_raw, float) and math.isinf(cap_raw) and cap_raw > 0:
+            cap = math.inf
+        else:
+            cap = _number(cap_raw, f"{label}[{idx}].capacity_per_domain_bytes", positive=False)
+        bw = _number(entry.get("bandwidth_bps", 0.0), f"{label}[{idx}].bandwidth_bps", positive=False)
+        tier_class = str(entry.get("tier_class", "main_memory"))
+        if tier_class not in _TIER_CLASSES:
+            raise ValueError(
+                f"{label}[{idx}].tier_class must be one of {sorted(_TIER_CLASSES)}, got {tier_class!r}"
+            )
+        tiers.append(
+            MemoryTier(
+                level_name=level_name.strip(),
+                capacity_per_domain_bytes=cap,
+                bandwidth_bps=bw,
+                num_domains=_integer(entry.get("num_domains", 1), f"{label}[{idx}].num_domains"),
+                inclusive_with_inner=_boolean(
+                    entry.get("inclusive_with_inner", False),
+                    f"{label}[{idx}].inclusive_with_inner",
+                ),
+                peer_group_size=_number(
+                    entry.get("peer_group_size", 1.0),
+                    f"{label}[{idx}].peer_group_size",
+                    positive=True,
+                ),
+                persists_across_launches=_boolean(
+                    entry.get("persists_across_launches", True),
+                    f"{label}[{idx}].persists_across_launches",
+                ),
+                non_inclusive_storage=_boolean(
+                    entry.get("non_inclusive_storage", False),
+                    f"{label}[{idx}].non_inclusive_storage",
+                ),
+                tier_class=tier_class,  # type: ignore[arg-type]
+                latency_s=_number(entry.get("latency_s", 0.0), f"{label}[{idx}].latency_s"),
+                q_half_bytes=_number(entry.get("q_half_bytes", 0.0), f"{label}[{idx}].q_half_bytes"),
+                sub_ports_per_domain=_integer(
+                    entry.get("sub_ports_per_domain", 1), f"{label}[{idx}].sub_ports_per_domain"
+                ),
+            )
+        )
+    return tuple(tiers)
+
+
+def encode_memory_tiers(tiers: Sequence[MemoryTier | Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Serialize K-tier MemoryTier entries to strict JSON-safe dicts (`inf` -> `None`)."""
+    decoded = decode_memory_tiers(tiers)
+    out: list[dict[str, Any]] = []
+    for t in decoded:
+        cap: float | None = (
+            None if math.isinf(t.capacity_per_domain_bytes) else float(t.capacity_per_domain_bytes)
+        )
+        out.append(
+            {
+                "level_name": t.level_name,
+                "capacity_per_domain_bytes": cap,
+                "bandwidth_bps": float(t.bandwidth_bps),
+                "num_domains": int(t.num_domains),
+                "inclusive_with_inner": bool(t.inclusive_with_inner),
+                "peer_group_size": float(t.peer_group_size),
+                "persists_across_launches": bool(t.persists_across_launches),
+                "non_inclusive_storage": bool(t.non_inclusive_storage),
+                "tier_class": t.tier_class,
+                "latency_s": float(t.latency_s),
+                "q_half_bytes": float(t.q_half_bytes),
+                "sub_ports_per_domain": int(t.sub_ports_per_domain),
+            }
+        )
+    return out
+
+
+def decode_l2_calibration(raw: Any, *, label: str = "l2_calibration") -> dict[str, Any] | None:
+    """Validate an optional 5-DOF Log-MAP L2 calibration block in a hardware profile."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{label} must be a JSON object")
+    theta_raw = raw.get("theta")
+    if (
+        not isinstance(theta_raw, Sequence)
+        or isinstance(theta_raw, (str, bytes))
+        or len(theta_raw) != 5
+    ):
+        raise ValueError(f"{label}.theta must be a 5-element numeric list")
+    theta: list[float] = []
+    for i, v in enumerate(theta_raw):
+        if isinstance(v, bool):
+            raise ValueError(f"{label}.theta[{i}] must be a number, got {v!r}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"{label}.theta[{i}] must be finite, got {v!r}")
+        theta.append(fv)
+
+    cov_raw = raw.get("cov")
+    if cov_raw is None:
+        cov = [0.0] * 25
+    else:
+        if (
+            not isinstance(cov_raw, Sequence)
+            or isinstance(cov_raw, (str, bytes))
+            or len(cov_raw) != 25
+        ):
+            raise ValueError(f"{label}.cov must be a 25-element numeric list")
+        cov = []
+        for i, v in enumerate(cov_raw):
+            if isinstance(v, bool):
+                raise ValueError(f"{label}.cov[{i}] must be a number, got {v!r}")
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"{label}.cov[{i}] must be finite, got {v!r}")
+            cov.append(fv)
+
+    p_cm = _number(raw.get("p_cm", 2.0), f"{label}.p_cm", positive=True)
+    p_mem = _number(raw.get("p_mem", 8.0), f"{label}.p_mem", positive=True)
+    if p_cm < 1.0 or p_mem < 1.0:
+        raise ValueError(f"{label}.p_cm and p_mem must be >= 1.0")
+    sigma_res = _number(raw.get("sigma_res", 0.1533), f"{label}.sigma_res", positive=False)
+    paired_corr_scale = _number(
+        raw.get("paired_corr_scale", 1.1), f"{label}.paired_corr_scale", positive=True
+    )
+    reg_lambda = _number(raw.get("reg_lambda", 0.03), f"{label}.reg_lambda", positive=False)
+    out: dict[str, Any] = {
+        "schema_version": _integer(raw.get("schema_version", 1), f"{label}.schema_version"),
+        "theta": theta,
+        "cov": cov,
+        "p_cm": p_cm,
+        "p_mem": p_mem,
+        "reg_lambda": reg_lambda,
+        "sigma_res": sigma_res,
+        "paired_corr_scale": paired_corr_scale,
+    }
+    for opt_float in ("theta_min", "theta_max", "span_min", "span_max", "train_mape_pct", "group_loo_mape_pct"):
+        if opt_float in raw and raw[opt_float] is not None:
+            fv = float(raw[opt_float])
+            if isinstance(raw[opt_float], bool) or not math.isfinite(fv):
+                raise ValueError(f"{label}.{opt_float} must be finite")
+            out[opt_float] = fv
+    for opt_int in ("n_samples", "n_groups", "iterations"):
+        if opt_int in raw and raw[opt_int] is not None:
+            out[opt_int] = _integer(raw[opt_int], f"{label}.{opt_int}", positive=False)
+    if "converged" in raw and raw["converged"] is not None:
+        out["converged"] = _boolean(raw["converged"], f"{label}.converged")
+    return out
+
+
 _REQUIRED = frozenset({"F", "BW", "t", "tau_eager", "tau_graph"})
 _BOOLEAN = frozenset({"unified_memory", "supports_bf16", "supports_fp8", "supports_fp4"})
 _INTEGER = frozenset({"sm_count", "cluster_max_sms", "mxu_dim"})
@@ -239,6 +426,8 @@ def _decode(key: str, row: Mapping[str, Any], *, measured: bool) -> GPU:
             values[field] = value.strip()
         elif field == "format_rates":
             values[field] = value
+        elif field == "memory_tiers":
+            values[field] = decode_memory_tiers(value)
         elif field in _BOOLEAN:
             values[field] = _boolean(value, field)
         elif field in _INTEGER:
@@ -312,10 +501,16 @@ def decode_device(key: str, row: Mapping[str, Any]) -> GPU:
     return _decode(key, row, measured=False)
 
 
-def decode_profile(
+def decode_profile_extended(
     raw: Mapping[str, Any], *, source: str = "<profile>"
-) -> tuple[GPU, float, dict[str, Any] | None]:
-    """Load a measurement or overlay it on a named device without mutating its catalog."""
+) -> tuple[
+    GPU,
+    float,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    tuple[MemoryTier, ...] | None,
+]:
+    """Load a measurement profile along with optional L2 calibration and K-tier memory hierarchy."""
     if not isinstance(raw, Mapping):
         raise ValueError(f"profile {source!r}: expected a JSON object")
     try:
@@ -327,6 +522,24 @@ def decode_profile(
         offset: Any = raw.get("a0", 0.0)
         if isinstance(offset, bool) or not math.isfinite(float(offset)):
             raise ValueError("a0 must be finite")
-        return gpu, float(offset), raw.get("costs")
+        l2_cal = (
+            decode_l2_calibration(raw["l2_calibration"])
+            if "l2_calibration" in raw and raw["l2_calibration"] is not None
+            else None
+        )
+        tiers = (
+            decode_memory_tiers(raw["memory_tiers"])
+            if "memory_tiers" in raw and raw["memory_tiers"] is not None
+            else None
+        )
+        return gpu, float(offset), raw.get("costs"), l2_cal, tiers
     except (TypeError, KeyError, ValueError, OverflowError) as exc:
         raise ValueError(f"profile {source!r}: {exc}") from exc
+
+
+def decode_profile(
+    raw: Mapping[str, Any], *, source: str = "<profile>"
+) -> tuple[GPU, float, dict[str, Any] | None]:
+    """Load a measurement or overlay it on a named device without mutating its catalog."""
+    gpu, offset, costs, _, _ = decode_profile_extended(raw, source=source)
+    return gpu, offset, costs

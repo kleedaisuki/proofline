@@ -44,6 +44,7 @@ class MicroarchPolicy:
     mix: Mapping[str, Mix]
     attention_softmax_cap: float
     attention_softmax_flops: float
+    sfu_alu_emulation_cost: float = 6.0
 
     def tile_side(self, on_chip_bytes: float, element_bytes: int) -> float:
         from proofline._native import silicon
@@ -87,10 +88,13 @@ def _mixes(key: str, rows: Mapping[str, Any]) -> Mapping[str, Mix]:
 
 
 def _decode(name: str, row: Mapping[str, Any]) -> MicroarchPolicy:
-    expected: set[str] = {field.name for field in fields(MicroarchPolicy)}
-    if expected != row.keys():
+    all_fields: set[str] = {field.name for field in fields(MicroarchPolicy)}
+    optional: set[str] = {"sfu_alu_emulation_cost"}
+    missing: set[str] = (all_fields - optional) - row.keys()
+    unknown: set[str] = row.keys() - all_fields
+    if missing or unknown:
         raise ValueError(
-            f"microarch.{name}: missing or unknown fields: {sorted(expected ^ row.keys())}"
+            f"microarch.{name}: missing or unknown fields: {sorted(missing | unknown)}"
         )
     selections: set[str] = {
         "comparison",

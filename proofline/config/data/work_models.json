@@ -9,7 +9,7 @@
   "attention_softmax": {"inputs": ["pairs", "masked"], "work": "pairs * (6 + masked)"},
   "attention_softcap": {"inputs": ["pairs"], "work": "4 * pairs"},
   "attention_dropout": {"inputs": ["pairs"], "work": "2 * pairs"},
-  "attention_sfu": {"inputs": ["softmax", "softcap"], "work": "0.6 * softmax + 0.5 * softcap"},
+  "attention_sfu": {"inputs": ["softmax", "softcap"], "work": "softmax / 6 + 0.25 * softcap"},
   "scan": {"inputs": ["elements", "state", "complex_state", "skip", "softplus", "gate"], "work": "elements * ((18 if complex_state else 9) * state + skip + 2 * softplus + 4 * gate)"},
   "scan_sfu": {"inputs": ["work"], "work": "work / 9"},
   "scan_chunk_tc": {"inputs": ["elements", "state"], "work": "6 * elements * state"},

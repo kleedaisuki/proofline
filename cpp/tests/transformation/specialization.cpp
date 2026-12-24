@@ -79,15 +79,46 @@ main() {
     const Portfolio bare_plan = plan_specializations(bare_gemm, gemm_shape, zero_overhead, &h100).front();
     assert(bare_plan.variants.empty() && !bare_plan.reason.empty());
     assert(bare_plan.expected_us == bare_plan.baseline_us);
-    // Cost includes 2MNK compute and activation+weight traffic (not just launch + activation).
     assert(*bare_plan.baseline_us > 15.);
 
-    // Unobserved GEMM with a fused epilogue still accounts for the GEMM cost in both sides.
+    // Unobserved large GEMM with a naive square-tile Triton kernel loses to cuBLAS + ReLU
+    // once tile/precision/uncoalesced penalties are priced (preventing RTX 5090 / T4 SwiGLU regressions).
     const std::array fused_gemm{KernelSpec{"gemm", "triton", "fp16", "algebraic", {"relu"}}};
-    const Portfolio fused_plan = plan_specializations(fused_gemm, gemm_shape, zero_overhead, &h100).front();
-    assert(fused_plan.variants.size() == 2 && fused_plan.variants.back().shape.empty());
-    assert(*fused_plan.baseline_us > *bare_plan.baseline_us);
-    assert(*fused_plan.expected_us > 15. && *fused_plan.expected_us < *fused_plan.baseline_us);
+    const Portfolio large_fused = plan_specializations(fused_gemm, gemm_shape, zero_overhead, &h100).front();
+    assert(large_fused.variants.empty() && !large_fused.reason.empty());
+    assert(*large_fused.baseline_us > *bare_plan.baseline_us);
+
+    // Small launch-bound GEMM + epilogue (where fusing removes a full 10us launch) IS accepted.
+    const std::array small_gemm_shape{Scenario{{16, 64}, 1.}};
+    const Portfolio small_fused =
+        plan_specializations(fused_gemm, small_gemm_shape, zero_overhead, &h100).front();
+    assert(small_fused.variants.size() == 2 && small_fused.variants.back().shape.empty());
+    assert(*small_fused.expected_us < *small_fused.baseline_us);
+
+    // T4 FP16 SwiGLU (8x128x1024) must be rejected (prevents 13.5x regression from naive ieee tile).
+    const auto& t4 = proofline::resources::builtin_target("t4");
+    const std::array t4_swiglu{KernelSpec{"gemm", "triton", "fp16", "numerical", {"silu"}}};
+    const std::array t4_shape{Scenario{{8, 128, 1024}, 1.}};
+    const DispatchPolicy t4_policy{Specialize::Aot, true, t4.bandwidth(), 10., 0., 0.};
+    const Portfolio t4_plan = plan_specializations(t4_swiglu, t4_shape, t4_policy, &t4).front();
+    assert(t4_plan.variants.empty() && !t4_plan.reason.empty());
+
+    // RTX 5090 BF16 SwiGLU (8x128x1024) must also be rejected, while 5-op pointwise chain is accepted.
+    const auto& rtx5090 = proofline::resources::builtin_target("rtx5090_measured");
+    const std::array r5090_swiglu{KernelSpec{"gemm", "triton", "bf16", "numerical", {"silu"}}};
+    const DispatchPolicy r5090_policy{Specialize::Aot, true, rtx5090.bandwidth(), 10.32, 0., 0.};
+    const Portfolio r5090_gemm =
+        plan_specializations(r5090_swiglu, t4_shape, r5090_policy, &rtx5090).front();
+    assert(r5090_gemm.variants.empty() && !r5090_gemm.reason.empty());
+
+    const std::array r5090_pw{
+        KernelSpec{"pointwise", "triton", "bf16", "numerical", {"add", "relu", "mul", "sigmoid", "sub"}}
+    };
+    const std::array pw_shape{Scenario{{32, 256, 1024}, 1.}};
+    const Portfolio r5090_pw_plan =
+        plan_specializations(r5090_pw, pw_shape, r5090_policy, &rtx5090).front();
+    assert(r5090_pw_plan.variants.size() == 2 && r5090_pw_plan.reason.empty());
+    assert(*r5090_pw_plan.expected_us < *r5090_pw_plan.baseline_us);
 
     // Unobserved single-op pointwise has zero launch/stream savings and must be rejected.
     const std::array single_op{KernelSpec{"pointwise", "triton", "fp32", "exact", {"relu"}}};
@@ -97,9 +128,11 @@ main() {
     assert(single_plan.variants.empty() && !single_plan.reason.empty());
     assert(single_plan.expected_us == single_plan.baseline_us);
 
-    // Dynamic empty-scenario bare GEMM also defers to cuBLAS rather than leaking a slow tile.
+    // Dynamic empty-scenario GEMMs (bare or fused) defer to cuBLAS without shape/timing evidence.
     const Portfolio dynamic_bare = plan_specializations(bare_gemm, {}, zero_overhead, &h100).front();
     assert(dynamic_bare.variants.empty() && !dynamic_bare.reason.empty());
+    const Portfolio dynamic_fused = plan_specializations(fused_gemm, {}, zero_overhead, &h100).front();
+    assert(dynamic_fused.variants.empty() && !dynamic_fused.reason.empty());
 
     // Standalone RMSNorm and Softmax fuse multi-step reductions even when ops is empty.
     for (const char* family : {"rmsnorm", "softmax"}) {

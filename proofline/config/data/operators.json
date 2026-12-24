@@ -213,6 +213,9 @@
   "true_divide": {"extends": "pointwise_divide"},
   "abs": {"kind": "pointwise", "work": "outputs * (4 if complex_values else 1)"},
   "conj_physical": {"kind": "pointwise", "work": "outputs"},
+  "hardswish": {"kind": "pointwise", "work": "3 * outputs"},
+  "hardsigmoid": {"kind": "pointwise", "work": "3 * outputs"},
+  "square": {"extends": "pointwise_basic"},
   "pointwise_basic": {"kind": "pointwise", "work": "outputs * (1 + complex_values)"},
   "relu": {"extends": "pointwise_basic"},
   "bitwise_and": {"extends": "pointwise_basic"},
@@ -268,7 +271,6 @@
   "sin": {"extends": "pointwise_transcendental"},
   "softplus": {"extends": "pointwise_transcendental"},
   "sqrt": {"extends": "pointwise_transcendental"},
-  "square": {"extends": "pointwise_transcendental"},
   "tan": {"extends": "pointwise_transcendental"},
   "tanh": {"extends": "pointwise_transcendental"}
 }
