@@ -54,6 +54,9 @@ product_bucket(std::int64_t limit, int edge) {
 }
 
 constexpr std::array<LaunchBucket, 2> products{product_bucket(16, 16), product_bucket(largest, 32)};
+constexpr std::array<LaunchBucket, 3> triton_products{
+    product_bucket(16, 16), product_bucket(32, 32), product_bucket(largest, 64)
+};
 
 std::pair<int, int>
 launch(std::span<const LaunchBucket> table, std::int64_t extent) {
@@ -164,7 +167,8 @@ plan_kernel(const KernelSpec& spec, std::span<const std::int64_t> shape) {
     } else if (spec.family == "gemm") {
         if (!shape.empty() && shape.size() < 2)
             return unsupported("Matrix specialization requires at least two input axes");
-        table = products;
+        table = spec.backend == "triton" ? std::span<const LaunchBucket>(triton_products)
+                                         : std::span<const LaunchBucket>(products);
         // A shared right operand makes every leading left axis part of M.
         extent = shape.empty() ? largest : elements / shape.back();
     } else

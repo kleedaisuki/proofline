@@ -107,6 +107,7 @@ main() {
         assert(small.block == 16 && small.warps == (backend == "cuda" ? 4 : 2));
         assert(std::get<2>(plan_kernel(product, {}).buckets.front()) == small.warps);
         assert(plan_kernel(product, std::array<std::int64_t, 2>{32, 4}).block == 32);
+        assert(plan_kernel(product, std::array<std::int64_t, 2>{1024, 1024}).block == (backend == "triton" ? 64 : 32));
         assert(plan_kernel(product, std::array<std::int64_t, 3>{1, 16, 16}).block == 16);
         assert(plan_kernel(product, std::array<std::int64_t, 3>{2, 16, 16}).block == 32);
         assert(!plan_kernel(product, std::array<std::int64_t, 1>{16}).supported);

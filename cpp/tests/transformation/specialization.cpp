@@ -96,4 +96,17 @@ main() {
         plan_specializations(single_op, single_shape, zero_overhead, &h100).front();
     assert(single_plan.variants.empty() && !single_plan.reason.empty());
     assert(single_plan.expected_us == single_plan.baseline_us);
+
+    // Dynamic empty-scenario bare GEMM also defers to cuBLAS rather than leaking a slow tile.
+    const Portfolio dynamic_bare = plan_specializations(bare_gemm, {}, zero_overhead, &h100).front();
+    assert(dynamic_bare.variants.empty() && !dynamic_bare.reason.empty());
+
+    // Standalone RMSNorm and Softmax fuse multi-step reductions even when ops is empty.
+    for (const char* family : {"rmsnorm", "softmax"}) {
+        const std::array norm_spec{KernelSpec{family, "triton", "fp16", "algebraic", {}}};
+        const Portfolio norm_plan =
+            plan_specializations(norm_spec, gemm_shape, zero_overhead, &h100).front();
+        assert(norm_plan.variants.size() == 2 && norm_plan.reason.empty());
+        assert(*norm_plan.expected_us < *norm_plan.baseline_us);
+    }
 }
