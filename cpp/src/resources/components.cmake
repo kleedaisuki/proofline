@@ -6,4 +6,5 @@ proofline_service(resources profile)
 target_sources(proofline_kernel
   PRIVATE src/resources/hardware/nonnegative.cpp
   PUBLIC FILE_SET HEADERS FILES
-    include/proofline/storage.hpp)
+    include/proofline/storage.hpp
+    include/proofline/resources/memory_tier.hpp)

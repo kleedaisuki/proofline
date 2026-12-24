@@ -29,6 +29,7 @@ class OpNode:
     requires_grad_in: bool = True
     requires_grad_param: bool = True
     attrs: dict[str, Any] = field(default_factory=dict)
+    compute_dtype: str = ""
 
 
 @dataclass
@@ -40,6 +41,9 @@ class ComputeDAG:
     input_bytes: float = 0.0
     output_bytes: float = 0.0
     notes: dict[str, Any] = field(default_factory=dict)
+    diff_input_bytes: float = 0.0
+    trainable_param_bytes: float = 0.0
+    diff_output_bytes: float = 0.0
 
 
 publish_records("proofline.autodiff_bounds", OpNode, ComputeDAG)

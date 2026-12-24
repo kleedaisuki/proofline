@@ -17,11 +17,20 @@ from contextlib import contextmanager
 from functools import partial
 from typing import Any, NamedTuple, cast
 
+from proofline.hardware.calibrate import (
+    fit_hockney_saturation,
+    fit_ktier_bandwidth_curve,
+)
+from proofline.hardware.memory_tier import (
+    MemoryTier,
+    default_unified_l1_smem_bytes,
+)
 from proofline.hardware.profiles import (
     CALIBRATION,
     Calibration,
     apple_architecture,
     apple_topology,
+    encode_memory_tiers,
 )
 
 # Suppress PyTorch's C++/Python initialization warning when optional `numpy` is absent
@@ -685,11 +694,277 @@ def _measure_transfer(device: torch.device, policy: Calibration) -> float:
     return host.numel() * host.element_size() / elapsed / 1e9
 
 
-def measure(
-    dev: str | None = None, n: int | None = None, *, extended: bool = False
+def measure_fp32_ieee_vs_tf32(
+    dev: str | None = None, n: int | None = None
+) -> dict[str, float | None]:
+    """Measure strict IEEE FP32 GEMM throughput vs. TF32 Tensor-Core GEMM throughput."""
+    backend_raw = dev if dev is not None else detect_backend()
+    dev_obj = torch.device(backend_raw)
+    dev_type = dev_obj.type
+    if dev_type == "cuda":
+        dev_idx = (
+            int(dev_obj.index) if dev_obj.index is not None else int(torch.cuda.current_device())
+        )
+        dev_obj = torch.device("cuda", dev_idx)
+    policy: Calibration = CALIBRATION[dev_type]
+    n_dim = int(n) if n is not None else max(128, policy.gemm_size // 2)
+    min_win_s = policy.min_window_s if n is None else 0.0
+
+    f_tf32: float | None = None
+    with _matmul_precision(dev_obj, tf32=False):
+        f_ieee, _ = _measure_gemm_dtype(dev_obj, n_dim, torch.float32, min_win_s)
+    if dev_type == "cuda":
+        with _matmul_precision(dev_obj, tf32=True):
+            f_tf32, _ = _measure_gemm_dtype(dev_obj, n_dim, torch.float32, min_win_s)
+    speedup = (
+        f_tf32 / f_ieee
+        if (f_ieee is not None and f_ieee > 0.0 and f_tf32 is not None and f_tf32 > 0.0)
+        else None
+    )
+    return {
+        "F_fp32_ieee": f_ieee,
+        "F_tf32": f_tf32,
+        "tf32_speedup": round(speedup, 3) if speedup is not None else None,
+    }
+
+
+def measure_triton_wrapper_overhead(
+    dev: str | None = None, *, iters: int = 100, reps: int = 3
+) -> float | None:
+    """Measure eager Triton Python wrapper + grid dispatch overhead `tau_triton_py` [s]."""
+    if not HAS_TRITON or triton is None:
+        return None
+    backend_raw = dev if dev is not None else detect_backend()
+    dev_obj = torch.device(backend_raw)
+    if dev_obj.type != "cuda":
+        return None
+    dev_idx = (
+        int(dev_obj.index) if dev_obj.index is not None else int(torch.cuda.current_device())
+    )
+    dev_obj = torch.device("cuda", dev_idx)
+    try:
+        @triton.jit
+        def _noop_triton_kernel(x_ptr, out_ptr):
+            v = tl.load(x_ptr)
+            tl.store(out_ptr, v)
+
+        with torch.cuda.device(dev_obj):
+            x = torch.ones(1, device=dev_obj, dtype=torch.float32)
+            out = torch.empty_like(x)
+            _noop_triton_kernel[(1,)](x, out)
+            torch.cuda.synchronize(dev_obj)
+            t_eager, _, _ = _bench_stats(
+                lambda: _noop_triton_kernel[(1,)](x, out),
+                dev_obj=dev_obj,
+                it=max(10, int(iters)),
+                rep=max(1, int(reps)),
+                use_cuda_events=False,
+                use_triton_do_bench=False,
+            )
+            return max(0.0, float(t_eager))
+    except Exception:
+        return None
+
+
+def measure_bandwidth_hierarchy(
+    dev: str | None = None,
+    *,
+    sizes_kib: tuple[int, ...] = (16, 64, 256, 1024, 4096, 16384, 65536, 131072),
+    include_cold: bool = True,
+    iters: int = 12,
+    reps: int = 3,
+    cache_capacity_bytes: float | None = None,
 ) -> dict[str, Any]:
-    """Calibrate a CUDA, MPS or CPU device."""
-    dev_obj = torch.device(dev if dev is not None else detect_backend())
+    """Sweep 2-stream copy sizes to calibrate Hockney `q_half_bytes` and K-tier bandwidths."""
+    backend_raw = dev if dev is not None else detect_backend()
+    dev_obj = torch.device(backend_raw)
+    dev_type = dev_obj.type
+    sram_bytes = 0.0
+    sm_count = max(1, os.cpu_count() or 1)
+    arch = "generic"
+    smem_per_sm_kb = CALIBRATION[dev_type].smem_per_sm_kb
+    vram_bytes = 0.0
+    if dev_type == "cuda":
+        dev_idx = (
+            int(dev_obj.index) if dev_obj.index is not None else int(torch.cuda.current_device())
+        )
+        dev_obj = torch.device("cuda", dev_idx)
+        props = torch.cuda.get_device_properties(dev_idx)
+        sram_bytes = float(getattr(props, "L2_cache_size", 0) or 0)
+        sm_count = int(getattr(props, "multi_processor_count", 1) or 1)
+        vendor = "amd" if getattr(torch.version, "hip", None) else "nvidia"
+        arch = f"sm{props.major}{props.minor}" if vendor == "nvidia" else "rocm"
+        smem_b = float(getattr(props, "shared_memory_per_multiprocessor", 0) or 0)
+        if smem_b > 0:
+            smem_per_sm_kb = smem_b / 1024.0
+        vram_bytes = float(getattr(props, "total_memory", 0) or 0)
+    elif dev_type == "mps":
+        device_name, is_unified, gpu_cores = _detect_mps_device_and_unified()
+        arch = apple_architecture(device_name)
+        sm_count = gpu_cores if gpu_cores > 0 else apple_topology(device_name).cores
+        sram_bytes = _apple_slc_bytes_estimate(device_name, sm_count) if is_unified else 0.0
+        vram_bytes = float(_detect_host_ram_bytes())
+    else:
+        vram_bytes = float(_detect_host_ram_bytes())
+
+    eff_cache_bytes = (
+        float(cache_capacity_bytes)
+        if (cache_capacity_bytes is not None and cache_capacity_bytes > 0.0)
+        else sram_bytes
+    )
+    max_buf_bytes = int(min(256 * 1024 * 1024, vram_bytes * 0.15)) if vram_bytes > 0 else 64 * 1024 * 1024
+    if dev_type == "cpu":
+        max_buf_bytes = min(max_buf_bytes, 32 * 1024 * 1024)
+
+    sizes_b: list[int] = []
+    transfers_b: list[int] = []
+    warm_s: list[float] = []
+    cold_s: list[float] = []
+
+    flush_buf: torch.Tensor | None = None
+    if include_cold and dev_type != "cuda":
+        # Flush CPU caches (~16 MiB) between cold repetitions when Triton L2 flush is unavailable.
+        flush_elems = max(1024 * 1024, min(4 * 1024 * 1024, max_buf_bytes // 4))
+        flush_buf = torch.empty(flush_elems, dtype=torch.int32, device=dev_obj)
+
+    for kib in sizes_kib:
+        buf_b = int(kib) * 1024
+        if buf_b < 4096 or buf_b > max_buf_bytes:
+            continue
+        elems = max(1024, buf_b // 2)
+        try:
+            src = torch.randn(elems, device=dev_obj, dtype=torch.float16)
+            dst = torch.empty_like(src)
+        except (MemoryError, RuntimeError):
+            break
+        payload = src.numel() * src.element_size()
+        xfer = 2 * payload
+        t_warm, _, _ = _bench_stats(
+            lambda: dst.copy_(src),
+            dev_obj=dev_obj,
+            it=max(2, int(iters)),
+            rep=max(1, int(reps)),
+            use_cuda_events=dev_type == "cuda",
+            use_triton_do_bench=False,
+        )
+        sizes_b.append(payload)
+        transfers_b.append(xfer)
+        warm_s.append(t_warm)
+
+        if include_cold:
+            if dev_type == "cuda" and HAS_TRITON and hasattr(triton, "testing"):
+                t_cold, _, _ = _bench_stats(
+                    lambda: dst.copy_(src),
+                    dev_obj=dev_obj,
+                    it=max(2, int(iters)),
+                    rep=max(1, int(reps)),
+                    use_cuda_events=True,
+                    use_triton_do_bench=True,
+                )
+            elif flush_buf is not None:
+                c_samples: list[float] = []
+                for _ in range(max(1, int(reps))):
+                    flush_buf.zero_()
+                    _sync(dev_obj)
+                    t0 = time.perf_counter()
+                    dst.copy_(src)
+                    _sync(dev_obj)
+                    c_samples.append(max(time.perf_counter() - t0, 1e-12))
+                t_cold = min(c_samples)
+            else:
+                t_cold = t_warm
+            cold_s.append(t_cold)
+
+    b_inf = 0.0
+    q_half = 0.0
+    if len(transfers_b) >= 2:
+        fit_t = cold_s if len(cold_s) == len(transfers_b) else warm_s
+        b_inf, q_half = fit_hockney_saturation(transfers_b, fit_t)
+    elif transfers_b:
+        b_inf = transfers_b[-1] / warm_s[-1]
+
+    b_cache: float | None = None
+    b_outer: float | None = None
+    tau0_s: float | None = None
+    if len(transfers_b) >= 3 and eff_cache_bytes > 0.0:
+        try:
+            b_cache, b_outer, tau0_s = fit_ktier_bandwidth_curve(
+                transfers_b, warm_s, eff_cache_bytes, working_sets_bytes=sizes_b
+            )
+        except ValueError:
+            b_cache = b_outer = tau0_s = None
+
+    tiers: list[MemoryTier] = []
+    if dev_type in ("cuda", "mps"):
+        l1_smem = default_unified_l1_smem_bytes(arch, smem_per_sm_kb * 1024.0, smem_per_sm_kb * 1024.0)
+        if l1_smem > 0.0:
+            tiers.append(
+                MemoryTier(
+                    level_name="sm_onchip",
+                    capacity_per_domain_bytes=l1_smem,
+                    bandwidth_bps=0.0,
+                    num_domains=sm_count,
+                    inclusive_with_inner=False,
+                    persists_across_launches=False,
+                    non_inclusive_storage=True,
+                    tier_class="on_chip_local",
+                    latency_s=25e-9,
+                )
+            )
+        if eff_cache_bytes > 0.0:
+            tiers.append(
+                MemoryTier(
+                    level_name="l2" if dev_type == "cuda" else "slc",
+                    capacity_per_domain_bytes=eff_cache_bytes,
+                    bandwidth_bps=float(b_cache if b_cache is not None else b_inf * 2.5),
+                    num_domains=1,
+                    inclusive_with_inner=False,
+                    persists_across_launches=True,
+                    tier_class="shared_cache",
+                    latency_s=120e-9,
+                    sub_ports_per_domain=sm_count,
+                )
+            )
+    tiers.append(
+        MemoryTier(
+            level_name="hbm" if dev_type == "cuda" else "dram",
+            capacity_per_domain_bytes=vram_bytes if vram_bytes > 0.0 else math.inf,
+            bandwidth_bps=float(b_outer if b_outer is not None else b_inf),
+            num_domains=1,
+            inclusive_with_inner=False,
+            persists_across_launches=True,
+            tier_class="main_memory",
+            latency_s=300e-9 if dev_type == "cuda" else 80e-9,
+            q_half_bytes=float(q_half),
+        )
+    )
+
+    return {
+        "sizes_bytes": sizes_b,
+        "transfer_bytes": transfers_b,
+        "warm_times_s": warm_s,
+        "warm_bw_gbs": [round(q / t / 1e9, 2) for q, t in zip(transfers_b, warm_s)],
+        "cold_times_s": cold_s,
+        "cold_bw_gbs": [round(q / t / 1e9, 2) for q, t in zip(transfers_b, cold_s)],
+        "B_inf_bps": b_inf,
+        "q_half_bytes": q_half,
+        "B_cache_bps": b_cache,
+        "B_outer_bps": b_outer,
+        "tau0_s": tau0_s,
+        "memory_tiers": encode_memory_tiers(tiers),
+    }
+
+
+def measure(
+    dev: str | None = None,
+    n: int | None = None,
+    *,
+    extended: bool = False,
+    include_hierarchy: bool = False,
+) -> dict[str, Any]:
+    """Run a hardware calibration microbenchmark on CUDA (including indexed `cuda:k`), MPS, or CPU."""
+    backend_raw = dev if dev is not None else detect_backend()
+    dev_obj = torch.device(backend_raw)
     dev_type = dev_obj.type
     is_unified_mem = True
     policy: Calibration = CALIBRATION[dev_type]
@@ -826,6 +1101,7 @@ def measure(
         "F_fp16": f_fp16,
         "F_fp16_accum": f_fp16_accum,
         "F_fp32": f_fp32,
+        "F_fp32_ieee": f_fp32,
         "F_sfu": f_sfu_val if (sfu_fused or dev_type == "cpu") else None,
         "F_sfu_unfused_fallback": None if (sfu_fused or dev_type == "cpu") else f_sfu_val,
         "sfu_is_register_fused": sfu_fused,
@@ -854,6 +1130,25 @@ def measure(
         profile["spread_pct"].update(spreads)
     if dev_type == "cuda":
         torch.cuda.empty_cache()
+
+    if include_hierarchy:
+        hier = measure_bandwidth_hierarchy(
+            dev=str(dev_obj),
+            cache_capacity_bytes=sram_bytes if sram_bytes > 0.0 else None,
+        )
+        profile["bandwidth_hierarchy"] = hier
+        profile["q_half_bytes"] = float(hier["q_half_bytes"])
+        profile["memory_tiers"] = hier["memory_tiers"]
+        if hier.get("B_cache_bps"):
+            profile["l2_bw_gbs"] = round(float(hier["B_cache_bps"]) / 1e9, 2)
+        if dev_type == "cuda":
+            fp32_cmp = measure_fp32_ieee_vs_tf32(dev=str(dev_obj), n=n32)
+            profile["F_tf32"] = fp32_cmp["F_tf32"]
+            profile["tau_triton_py"] = measure_triton_wrapper_overhead(dev=str(dev_obj))
+        else:
+            profile["F_tf32"] = None
+            profile["tau_triton_py"] = None
+
     return profile
 
 
@@ -868,14 +1163,35 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--json", action="store_true", help="print clean JSON output only")
     p.add_argument(
-        "--out", "-o", default=None, help="optional file path to save the measured profile JSON"
+        "--out",
+        "-o",
+        default=None,
+        help="optional file path to save the measured profile JSON",
+    )
+    p.add_argument(
+        "--hierarchy",
+        action="store_true",
+        help="also sweep K-tier bandwidth hierarchy, Hockney Q_half, TF32, and Triton wrapper overhead",
     )
     args = p.parse_args(argv)
-    _run_measurement(args.device, args.n, args.out, extended=args.extended, json_only=args.json)
+    _run_measurement(
+        args.device,
+        args.n,
+        args.out,
+        extended=args.extended,
+        include_hierarchy=args.hierarchy,
+        json_only=args.json,
+    )
 
 
 def _run_measurement(
-    device: str | None, n: int | None, out: str | None, *, extended: bool, json_only: bool = False
+    device: str | None,
+    n: int | None,
+    out: str | None,
+    *,
+    extended: bool,
+    include_hierarchy: bool = False,
+    json_only: bool = False,
 ) -> None:
     def _sanitize_json_val(v: Any) -> Any:
         if isinstance(v, float) and not math.isfinite(v):
@@ -886,7 +1202,7 @@ def _run_measurement(
             return [_sanitize_json_val(val) for val in v]
         return v
 
-    r = measure(device, n, extended=extended)
+    r = measure(device, n, extended=extended, include_hierarchy=include_hierarchy)
     for req_k in ("F", "BW", "t", "tau_eager", "tau_graph"):
         rv = r.get(req_k)
         if rv is None or isinstance(rv, bool) or not math.isfinite(float(rv)):

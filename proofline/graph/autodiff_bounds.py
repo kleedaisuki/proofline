@@ -44,6 +44,29 @@ from proofline.hardware.devices import GPU, _dtype_key
 from proofline.semantics.overload import OverloadEffects, overload_effects
 
 
+def _infer_compute_dtype(
+    kind: str,
+    in_tensors: Sequence[torch.Tensor],
+    out_tensors: Sequence[torch.Tensor],
+) -> str:
+    """Infer actual per-op compute dtype from traced operands (preserving mixed precision)."""
+    float_in = [t for t in in_tensors if t.is_floating_point() or t.is_complex()]
+    float_out = [t for t in out_tensors if t.is_floating_point() or t.is_complex()]
+    if kind in ("gemm", "conv", "sdpa") and float_in:
+        return str(float_in[0].dtype).replace("torch.", "")
+    if float_in:
+        best = max(float_in, key=lambda t: int(t.element_size()))
+        return str(best.dtype).replace("torch.", "")
+    if float_out:
+        best = max(float_out, key=lambda t: int(t.element_size()))
+        return str(best.dtype).replace("torch.", "")
+    if out_tensors:
+        return str(out_tensors[0].dtype).replace("torch.", "")
+    if in_tensors:
+        return str(in_tensors[0].dtype).replace("torch.", "")
+    return ""
+
+
 class _DAGTraceMeter(TorchDispatchMode):
     """Unified FakeTensor/Meta tracer capturing exact OpNode DAG edges, fused stage traffic,
     per-op counters (`rec`), and byte-range parameter L2 reuse in a single pass."""
@@ -103,6 +126,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         self._gqa_source: dict[int, tuple[int, int, int | None]] = {}
         self.model_input_roots: set[int] = set()
         self.final_outputs_bytes: int = 0
+        self.final_diff_outputs_bytes: int = 0
         self.final_stage_out_bytes: int = 0
         self.output_node_ids: list[int] = []
         self.diff_output_node_ids: list[int] = []
@@ -122,6 +146,12 @@ class _DAGTraceMeter(TorchDispatchMode):
         self._reads: list[stage_traffic.StageRead] = []
         self._view_ids: dict[tuple[Any, ...], int] = {}
         self._stage_escaped: list[dict[int, int]] = []
+        # Track fusible kernel-launch groups independently of legacy `sid` stage accounting
+        # so fusible pointwise chains and `pointwise* -> reduce -> pointwise*` (e.g. F.rms_norm)
+        # incur 1 mandatory kernel launch in `S_crit` rather than 1 per decomposed ATen op.
+        self._node_launch_group: dict[int, int] = {}
+        self._launch_group_has_heavy: dict[int, bool] = {}
+        self._next_launch_group: int = 0
         self.external_inputs_seen: dict[int, int] = {}
         self.param_stage_reads: dict[int, int] = {}
         self.linalg_panel_steps: int = 0
@@ -379,6 +409,8 @@ class _DAGTraceMeter(TorchDispatchMode):
     def finalize_outputs(self, out: Any) -> float:
         seen_dag_intervals: dict[int, list[tuple[int, int]]] = {}
         seen_dag_fallback: dict[int, int] = {}
+        seen_diff_intervals: dict[int, list[tuple[int, int]]] = {}
+        seen_diff_fallback: dict[int, int] = {}
         seen_stage: dict[int, int] = {}
         out_nids: list[int] = []
         seen_out_nids: set[int] = set()
@@ -415,8 +447,15 @@ class _DAGTraceMeter(TorchDispatchMode):
                 seen_dag_intervals[root_id] = torch_meter._merge_byte_intervals(
                     [*prev_ivs, (max(0, b_rng[0]), min(max_nb, b_rng[1]))]
                 )
+                if cg_out:
+                    prev_divs = seen_diff_intervals.get(root_id, [])
+                    seen_diff_intervals[root_id] = torch_meter._merge_byte_intervals(
+                        [*prev_divs, (max(0, b_rng[0]), min(max_nb, b_rng[1]))]
+                    )
             else:
                 seen_dag_fallback[root_id] = min(max_nb, max(seen_dag_fallback.get(root_id, 0), nb))
+                if cg_out:
+                    seen_diff_fallback[root_id] = min(max_nb, max(seen_diff_fallback.get(root_id, 0), nb))
             if p_nid is not None and p_nid not in seen_out_nids:
                 seen_out_nids.add(p_nid)
                 out_nids.append(p_nid)
@@ -455,7 +494,17 @@ class _DAGTraceMeter(TorchDispatchMode):
             cov = max(iv_cov, fb_cov)
             tot_dag += min(max_nb, cov) if max_nb > 0 else cov
 
+        tot_diff_dag = 0
+        all_diff_rids = set(seen_diff_intervals.keys()) | set(seen_diff_fallback.keys())
+        for rid in all_diff_rids:
+            max_nb = self._root_bytes.get(rid, 0)
+            iv_cov = sum(e - s for s, e in seen_diff_intervals.get(rid, []))
+            fb_cov = seen_diff_fallback.get(rid, 0)
+            cov = max(iv_cov, fb_cov)
+            tot_diff_dag += min(max_nb, cov) if max_nb > 0 else cov
+
         self.final_outputs_bytes = tot_dag
+        self.final_diff_outputs_bytes = tot_diff_dag
         self.final_stage_out_bytes = tot_stage
         self.output_node_ids = out_nids
         self.diff_output_node_ids = diff_out_nids
@@ -580,23 +629,47 @@ class _DAGTraceMeter(TorchDispatchMode):
         req_grad_param = bool(grad_active and op_meta["has_trainable_param"])
         w_bwd_dx = float(cost.bwd_dx_ratio) * w_fwd if req_grad_in else 0.0
         w_bwd_dw = float(cost.bwd_dw_ratio) * w_fwd if req_grad_param else 0.0
-        q_hk_bwd = (q_hk_fwd if req_grad_in else 0.0) + (q_hk_fwd if req_grad_param else 0.0)
-        if q_hk_bwd <= 0.0:
-            q_hk_bwd = q_fwd
-
-        act_save = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if not is_p))
-        param_b = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if is_p))
-        q_bwd_store = out_bytes * (2.0 if req_grad_in else 1.0) + act_save + (param_b if req_grad_param else 0.0)
-        q_bwd_remat = out_bytes * (2.0 if req_grad_in else 1.0) + (param_b if req_grad_param else 0.0)
 
         op_cg_eff = op_meta["operand_carries_grad"] if grad_active else tuple(False for _ in op_meta["operand_carries_grad"])
         op_tp_eff = op_meta["operand_trainable_param"] if grad_active else tuple(False for _ in op_meta["operand_trainable_param"])
+        act_save = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if not is_p))
+        param_b = float(sum(nb for _, _, _, nb, is_p, _ in in_infos if is_p))
+        if not (req_grad_in or req_grad_param):
+            q_bwd_remat = 0.0
+            q_bwd_store = 0.0
+            q_hk_bwd = 0.0
+            act_save_eff = 0.0
+        else:
+            diff_act_in = float(
+                sum(
+                    nb
+                    for idx_i, (_, _, _, nb, is_p, _) in enumerate(in_infos)
+                    if (not is_p) and idx_i < len(op_cg_eff) and op_cg_eff[idx_i]
+                )
+            )
+            train_param_in = float(
+                sum(
+                    nb
+                    for idx_i, (_, _, _, nb, is_p, _) in enumerate(in_infos)
+                    if is_p and idx_i < len(op_tp_eff) and op_tp_eff[idx_i]
+                )
+            )
+            q_bwd_remat = float(out_bytes) + diff_act_in + train_param_in
+            q_bwd_store = q_bwd_remat + act_save
+            q_hk_bwd = max(
+                q_bwd_store,
+                (q_hk_fwd if req_grad_in else 0.0) + (q_hk_fwd if req_grad_param else 0.0),
+            )
+            act_save_eff = act_save
+
+        compute_dtype = _infer_compute_dtype(cost.kind, in_tensors, out_tensors)
         node_attrs: dict[str, Any] = {
             "is_custom_op": not cost.is_builtin_aten,
             "act_in_bytes": act_save,
             "param_bytes": param_b,
             "out_bytes": out_bytes,
             "grad_enabled": bool(grad_active),
+            "compute_dtype": compute_dtype,
         }
         if cost.extra_attrs:
             node_attrs.update(cost.extra_attrs)
@@ -667,6 +740,11 @@ class _DAGTraceMeter(TorchDispatchMode):
                     "d_head": int(qt.shape[-1]),
                     "d_qk": int(qt.shape[-1]),
                     "d_v": int(vt.shape[-1]) if vt.dim() >= 1 else int(qt.shape[-1]),
+                    "b_q": float(qt.element_size()),
+                    "b_k": float(kt.element_size()),
+                    "b_v": float(vt.element_size()),
+                    "b_o": float(out_tensors[0].element_size()) if out_tensors else float(vt.element_size()),
+                    "bottom_right": False,
                     "has_attn_mask": False,
                     "attn_mask_bytes": 0,
                     "is_causal": False,
@@ -691,6 +769,10 @@ class _DAGTraceMeter(TorchDispatchMode):
         parent_ids: list[int] = self._access.record(
             nid, sid, op_meta["operand_root_ids"], [id(t) for t in out_tensors]
         )
+        lg = self._next_launch_group
+        self._next_launch_group += 1
+        self._node_launch_group[nid] = lg
+        self._launch_group_has_heavy[lg] = cost.kind != "pointwise"
         self.nodes.append(
             OpNode(
                 id=nid,
@@ -704,7 +786,7 @@ class _DAGTraceMeter(TorchDispatchMode):
                 Q_bwd_remat=q_bwd_remat,
                 Q_hk_fwd=q_hk_fwd,
                 Q_hk_bwd=q_hk_bwd,
-                act_save_bytes=act_save,
+                act_save_bytes=act_save_eff,
                 remat_flops=w_fwd,
                 tau_fwd=float(cost.serial_steps),
                 tau_bwd=float(cost.serial_steps) if (req_grad_in or req_grad_param) else 0.0,
@@ -712,6 +794,7 @@ class _DAGTraceMeter(TorchDispatchMode):
                 requires_grad_in=req_grad_in,
                 requires_grad_param=req_grad_param,
                 attrs=node_attrs,
+                compute_dtype=compute_dtype,
             )
         )
         out_carries_grad = bool(req_grad_in or req_grad_param)
@@ -895,14 +978,71 @@ class _DAGTraceMeter(TorchDispatchMode):
         out_mprov, out_cfill = mask_origin(self, call, node_attrs)
         gqa_emitted_src: tuple[int, int] | None = grouped_heads(self, call, node_attrs)
 
-        act_save: float = node_attrs["act_in_bytes"]
-        param_in_b: float = node_attrs["param_bytes"]
-        q_bwd_remat: float = float(out_bytes) * (2.0 if req_grad_in else 1.0) + (param_in_b if req_grad_param else 0.0)
+        compute_dtype = _infer_compute_dtype(kind, in_tensors, out_tensors)
+        node_attrs["compute_dtype"] = compute_dtype
+        act_save_raw: float = node_attrs["act_in_bytes"]
+        if short in ("add", "sub", "rsub", "neg", "clone", "copy_"):
+            act_save_raw = 0.0
+        has_any_grad: bool = bool(req_grad_in or req_grad_param)
+        if not has_any_grad:
+            act_save: float = 0.0
+            q_bwd_remat: float = 0.0
+            q_bwd_store: float = 0.0
+            q_hk_bwd_init: float = 0.0
+        else:
+            act_save = act_save_raw
+            diff_act_in_b = float(
+                sum(
+                    nb
+                    for idx_i, (_, _, _, nb, is_p, _) in enumerate(in_infos)
+                    if (not is_p) and idx_i < len(op_cg_eff) and op_cg_eff[idx_i]
+                )
+            )
+            train_param_in_b = float(
+                sum(
+                    nb
+                    for idx_i, (_, _, _, nb, is_p, _) in enumerate(in_infos)
+                    if is_p and idx_i < len(op_tp_eff) and op_tp_eff[idx_i]
+                )
+            )
+            # Fix CE-12: dX write size is `diff_act_in_b` (not `out_bytes`).
+            q_bwd_remat = float(out_bytes) + diff_act_in_b + train_param_in_b
+            q_bwd_store = q_bwd_remat + act_save
+            q_hk_bwd_init = q_bwd_store
         nid: int = len(self.nodes)
         writes: list[int] = [id(t) for t in out_tensors if id(t) not in mutated]
         if mutated:
             writes.extend(mutated.values())
         parent_ids: list[int] = self._access.record(nid, sid, op_meta["operand_root_ids"], writes)
+        _elementwise_inplace = frozenset({
+            "add_", "sub_", "mul_", "div_", "true_divide_", "relu_", "silu_", "gelu_",
+            "sigmoid_", "tanh_", "clamp_", "neg_", "abs_", "rsqrt_", "sqrt_", "exp_",
+            "log_", "reciprocal_", "pow_", "copy_", "zero_", "fill_",
+        })
+        is_fusible_pw = (kind == "pointwise") or (short in _elementwise_inplace)
+        parent_groups = [self._node_launch_group[p] for p in parent_ids if p in self._node_launch_group]
+        if is_fusible_pw and parent_groups:
+            lg = max(parent_groups)
+            node_tau_fwd = 0.0
+            node_tau_bwd = 0.0
+        elif (
+            kind == "reduce"
+            and parent_groups
+            and all(not self._launch_group_has_heavy.get(g, True) for g in parent_groups)
+        ):
+            # A reduction whose inputs come purely from pointwise prologue ops (e.g. F.rms_norm
+            # `_to_copy -> pow -> mean`) fuses into that same single kernel launch.
+            lg = max(parent_groups)
+            self._launch_group_has_heavy[lg] = True
+            node_tau_fwd = 0.0
+            node_tau_bwd = 0.0
+        else:
+            lg = self._next_launch_group
+            self._next_launch_group += 1
+            self._launch_group_has_heavy[lg] = not is_fusible_pw
+            node_tau_fwd = 1.0
+            node_tau_bwd = float(has_any_grad)
+        self._node_launch_group[nid] = lg
         node: OpNode = OpNode(
             id=nid,
             name=short,
@@ -911,17 +1051,19 @@ class _DAGTraceMeter(TorchDispatchMode):
             W_bwd_dx=w_fwd if req_grad_in else 0.0,
             W_bwd_dw=w_fwd if req_grad_param else 0.0,
             Q_fwd=q_fwd,
-            Q_bwd_store=q_bwd_remat + act_save,
+            Q_bwd_store=q_bwd_store,
             Q_bwd_remat=q_bwd_remat,
             Q_hk_fwd=q_fwd,
-            Q_hk_bwd=q_fwd,
+            Q_hk_bwd=q_hk_bwd_init,
             act_save_bytes=act_save,
             remat_flops=w_fwd,
-            tau_bwd=float(req_grad_in or req_grad_param),
+            tau_fwd=node_tau_fwd,
+            tau_bwd=node_tau_bwd,
             parents=tuple(parent_ids),
             requires_grad_in=req_grad_in,
             requires_grad_param=req_grad_param,
             attrs=node_attrs,
+            compute_dtype=compute_dtype,
         )
         annotate_adjoint(self, call, node)
         if out_mprov is not None:
@@ -1013,7 +1155,12 @@ def dag_from_torch_module(
     target_dtype = torch_meter._parse_dtype(dtype)
     b_elem: int = target_dtype.itemsize
 
-    hbm_fast_bytes = max(float(g.sram_bytes), float(g.sm_sram_bytes))
+    on_chip_agg = g.sm_onchip_bytes() * max(1, int(g.sm_count))
+    hbm_fast_bytes = (
+        float(g.sram_bytes) + on_chip_agg
+        if float(g.sram_bytes) > 0.0
+        else max(g.sm_onchip_bytes(), float(g.sm_sram_bytes))
+    )
     respect_gm = bool(enable_grad is True)
     orig_tensors = list(torch_meter._iter_tensors(example_input))
     any_explicit_rg = any(bool(t.requires_grad) for t in orig_tensors)
@@ -1076,6 +1223,29 @@ def dag_from_torch_module(
 
     out_bytes = meter.finalize_outputs(out_val)
     in_bytes = float(sum(meter.ext_inputs_bytes.values())) if meter.nodes else 0.0
+    diff_out_bytes = float(meter.final_diff_outputs_bytes) if meter.nodes else 0.0
+    has_diff_out = diff_out_bytes > 0.0
+    used_trainable_rids = {
+        rid
+        for n in meter.nodes
+        for rid in n.attrs.get("trainable_param_root_ids", ())
+    }
+    trainable_p_bytes = (
+        float(sum(nb for tid, nb in meter.param_roots.items() if tid in used_trainable_rids))
+        if (meter.nodes and has_diff_out)
+        else 0.0
+    )
+    diff_in_bytes = (
+        float(
+            sum(
+                nb
+                for tid, nb in meter.ext_inputs_bytes.items()
+                if meter._tensor_carries_grad.get(tid, False)
+            )
+        )
+        if (meter.nodes and has_diff_out)
+        else 0.0
+    )
     dt_str = str(target_dtype).replace("torch.", "")
     assumptions: dict[str, Any] = trace_assumptions(
         {**meter.host_sync_ops, **meter.dynamic_ops_used}, meter.auto_inferred_ops
@@ -1096,6 +1266,7 @@ def dag_from_torch_module(
             "eval_mode": bool(eval_mode),
             "enable_grad": bool(use_enable_grad),
             "input_grad_policy": meter.input_grad_policy,
+            "has_grad_boundary": True,
             "output_node_ids": list(meter.output_node_ids),
             "diff_output_node_ids": list(meter.diff_output_node_ids),
             "mutated_external_node_ids": list(meter.mutated_external_node_ids),
@@ -1107,6 +1278,9 @@ def dag_from_torch_module(
             "dynamic_ops_used": dict(meter.dynamic_ops_used),
             "stage_summary": meter.build_stage_summary(),
         },
+        diff_input_bytes=diff_in_bytes,
+        trainable_param_bytes=trainable_p_bytes,
+        diff_output_bytes=diff_out_bytes,
     )
 
 

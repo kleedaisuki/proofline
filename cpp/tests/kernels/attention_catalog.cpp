@@ -26,14 +26,14 @@ main() {
     assert(decode.plan.attempted == 138 && decode.plan.feasible == 138);
     const AttentionShape& tile =
         decode.shapes.at(decode.plan.choices.front().allocation.population);
-    assert(tile.rows == 16 && tile.columns == 16 && tile.split == 4 && tile.packed == 4);
+    assert(tile.rows == 16 && tile.columns == 16 && tile.split == 1 && tile.packed == 4);
     p.q_len = 257;
     p.kv_len = 257;
     p.kv_dtype.reset();
     p.mla_kv_lora_rank = 64;
     const AttentionSchedule latent = builtin_attention(resources::builtin_target("a100"), p);
     assert(latent.plan.attempted == 144 && latent.plan.feasible == 140);
-    assert(std::abs(latent.plan.choices.front().timing.seconds * 1e6 - 1.519) < 0.0005);
+    assert(std::abs(latent.plan.choices.front().timing.seconds * 1e6 - 1.372) < 0.0005);
     p.q_len = p.kv_len = 1ULL << 20;
     const AttentionSchedule long_context = builtin_attention(h100, p);
     assert(long_context.plan.feasible > 0);

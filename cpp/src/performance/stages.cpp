@@ -73,7 +73,8 @@ scale_traffic(const Trace& t, Estimate& result) {
 }
 
 // Phase and trace frontends share the same cost model. Empty metadata arrays
-// designate uniform stages; a fractional hit consumes both memory tiers serially.
+// designate uniform stages; HBM and L2 ports operate concurrently (Theorem 3.4),
+// so the sound multi-tier memory lower bound is max(Q_HBM / B_HBM, Q_L2 / B_L2).
 void
 accumulate(
     const Costs& costs,
@@ -102,9 +103,11 @@ accumulate(
         result.forward += fwd.seconds;
         backward += bwd.seconds;
         if (cached) {
-            const double hot = trace ? trace->cache_hits[i] * trace->weight_scale : bytes;
-            const double transfer =
-                std::max(0.0, bytes - hot) / m.bandwidth + hot / m.cache_bandwidth;
+            const double hot =
+                trace ? std::clamp(trace->cache_hits[i] * trace->weight_scale, 0.0, bytes) : bytes;
+            const double hbm_miss = std::max(0.0, bytes - hot);
+            // Fix CE-8: simultaneous multi-tier bound instead of serial t_HBM + t_L2 sum.
+            const double transfer = std::max(hbm_miss / m.bandwidth, bytes / m.cache_bandwidth);
             result.cached_forward += std::max({fwd.compute, transfer, fwd.serial});
         }
     }
@@ -129,11 +132,17 @@ accumulate(
     if (!cached) {
         result.cached_forward = result.forward;
     }
-    // Repeated reads were already excluded from compulsory I/O.
+    // Repeated reads were already excluded from cold compulsory I/O.
+    // For phase warm-cache estimates, apply Theorem 3.3 Pigeonhole residency
+    // (allowing in-place input->output reuse up to 2 * L2 capacity) simultaneously
+    // with the L2 port bandwidth floor.
     result.cached_floor = result.floor;
-    if (cached && !trace) {
-        result.cached_floor =
-            bound(result.work, result.minimum_io, min_steps, m.cache_bandwidth).seconds;
+    if (!trace && m.cache_capacity > 0.0 && m.cache_bandwidth > m.bandwidth) {
+        const double warm_hbm = std::max(0.0, result.minimum_io - 2.0 * m.cache_capacity);
+        const double warm_mem =
+            std::max(warm_hbm / m.bandwidth, result.minimum_io / m.cache_bandwidth);
+        const roofline::Bound base = bound(result.work, 0.0, min_steps, m.bandwidth);
+        result.cached_floor = std::max({base.compute, warm_mem, base.serial});
     }
 }
 } // namespace

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "proofline/hardware.hpp"
+#include "proofline/resources/memory_tier.hpp"
 
 #include <map>
 #include <optional>
@@ -41,6 +42,9 @@ struct Device {
     double tensor_memory_bytes{};
     double grid_sync_seconds{};
     double cluster_sync_seconds{};
+    double unified_l1_smem_bytes{};
+    double q_half_bytes{};
+    std::vector<MemoryTier> memory_tiers{};
 };
 
 struct Format {
@@ -116,6 +120,12 @@ public:
     [[nodiscard]] double storage_bytes(std::string_view format) const;
     [[nodiscard]] double sfu_flops(double fallback_ratio) const;
     [[nodiscard]] bool supports(std::string_view feature) const;
+    [[nodiscard]] double sm_onchip_bytes() const noexcept;
+    [[nodiscard]] MemoryHierarchy memory_hierarchy(
+        bool include_host_spill = true,
+        double unified_spill_bps = 7e9,
+        double usable_fraction = 1.0
+    ) const;
 
     [[nodiscard]] const std::string&
     revision() const noexcept {

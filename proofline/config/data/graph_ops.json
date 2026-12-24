@@ -5,7 +5,10 @@
     "let": {
       "input_bytes": "B*M*K*element_bytes",
       "param_bytes": "K*N*element_bytes",
-      "output_bytes": "B*M*N*element_bytes"
+      "output_bytes": "B*M*N*element_bytes",
+      "any_grad": "1 if (input_requires_grad or requires_grad_param) else 0",
+      "bwd_remat_bytes": "any_grad * (output_bytes + input_requires_grad * input_bytes + requires_grad_param * param_bytes)",
+      "bwd_store_bytes": "bwd_remat_bytes + any_grad * (input_requires_grad * param_bytes + requires_grad_param * input_bytes)"
     },
     "stages": [{
       "kind": "gemm",
@@ -14,31 +17,45 @@
       "Q_hk_fwd": {"gemm": ["M", "N", "K", "B"]},
       "W_bwd_dx": "input_requires_grad * W_fwd",
       "W_bwd_dw": "requires_grad_param * W_fwd",
-      "Q_bwd_store": "Q_fwd + output_bytes", "Q_bwd_remat": "Q_fwd + output_bytes",
-      "Q_hk_bwd": "Q_hk_fwd * (input_requires_grad + requires_grad_param)",
-      "act_save_bytes": "input_bytes", "remat_flops": "W_fwd",
+      "Q_bwd_store": "bwd_store_bytes", "Q_bwd_remat": "bwd_remat_bytes",
+      "act_save_bytes": "any_grad * input_bytes", "remat_flops": "W_fwd",
       "requires_grad_in": "input_requires_grad", "requires_grad_param": "requires_grad_param",
-      "tau_bwd": "input_requires_grad or requires_grad_param"
+      "tau_bwd": "any_grad"
     }]
   },
   "sdpa": {
     "label": "sdpa_B${B}_H${H}_N${N}_D${D}",
-    "parameters": {"B": 1, "H": 8, "N": 1024, "D": 64, "causal": 0},
+    "parameters": {"B": 1, "H": 8, "N": 1024, "D": 64, "causal": 0, "H_kv": 0, "D_v": 0, "bottom_right": 0, "g_q": 1, "g_k": 1, "g_v": 1},
     "let": {
-      "work": "(2 if causal else 4) * B*H*N*N*D",
-      "traffic": "4*B*H*N*D*element_bytes",
-      "input_bytes": "3*traffic/4", "output_bytes": "traffic/4"
+      "h_kv_eff": "H_kv if H_kv > 0 else H",
+      "d_v_eff": "D_v if D_v > 0 else D",
+      "pairs_per_head": "(N*(N+1)/2) if causal else (N*N)",
+      "work": "2 * B * H * pairs_per_head * (D + d_v_eff)",
+      "q_bytes": "B * H * N * D * element_bytes",
+      "k_bytes": "B * h_kv_eff * N * D * element_bytes",
+      "v_bytes": "B * h_kv_eff * N * d_v_eff * element_bytes",
+      "o_bytes": "B * H * N * d_v_eff * element_bytes",
+      "input_bytes": "q_bytes + k_bytes + v_bytes",
+      "output_bytes": "o_bytes",
+      "traffic": "input_bytes + output_bytes",
+      "any_grad": "1 if (g_q or g_k or g_v) else 0",
+      "need_v": "1 if (g_q or g_k) else 0",
+      "bwd_writes": "g_q * q_bytes + g_k * k_bytes + g_v * v_bytes",
+      "bwd_reads_remat": "q_bytes + o_bytes + k_bytes + need_v * v_bytes",
+      "bwd_reads_saved": "B * H * pairs_per_head * element_bytes + o_bytes + g_k * q_bytes + need_v * v_bytes + g_q * k_bytes",
+      "bwd_remat_bytes": "any_grad * (bwd_writes + bwd_reads_remat)",
+      "bwd_store_bytes": "any_grad * (bwd_writes + min(bwd_reads_remat, bwd_reads_saved))"
     },
     "stages": [{
       "kind": "sdpa",
       "W_fwd": "work", "Q_fwd": "traffic",
       "Q_hk_fwd": {"sdpa": ["B*H", "N", "N", "D", "causal"]},
-      "W_bwd_dx": "sdpa_backward_ratio * work",
-      "Q_bwd_store": "sdpa_backward_ratio * traffic",
-      "Q_bwd_remat": "sdpa_backward_ratio * traffic",
-      "Q_hk_bwd": "sdpa_backward_ratio * Q_hk_fwd",
-      "act_save_bytes": "input_bytes", "remat_flops": "work",
-      "requires_grad_in": 1, "requires_grad_param": 0
+      "W_bwd_dx": "any_grad * sdpa_backward_ratio * work",
+      "Q_bwd_store": "bwd_store_bytes",
+      "Q_bwd_remat": "bwd_remat_bytes",
+      "act_save_bytes": "any_grad * input_bytes", "remat_flops": "work",
+      "requires_grad_in": "any_grad", "requires_grad_param": 0,
+      "tau_bwd": "any_grad"
     }]
   },
   "recurrent_wm": {

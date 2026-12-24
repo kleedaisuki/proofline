@@ -262,10 +262,92 @@ def cast_module_for_meta(
                         and inputs[0].is_floating_point()
                         and inputs[0].dtype != w.dtype
                     ):
+                        in_dt = inputs[0].dtype
+                        # Preserve explicit higher-precision upcasts (e.g., `.float()` for
+                        # FP32 LayerNorm/RMSNorm inside a BF16/FP16 model) rather than
+                        # silently downcasting the input to `w.dtype`.
+                        if in_dt.itemsize > w.dtype.itemsize:
+                            from proofline.graph.custom_ops import (
+                                get_active_tracer,
+                                pause_active_tracer,
+                            )
+
+                            tracer = get_active_tracer()
+                            saved_params: dict[str, nn.Parameter] = {}
+                            saved_buffers: dict[str, torch.Tensor] = {}
+                            with pause_active_tracer(), torch.no_grad():
+                                for pk, pv in list(m._parameters.items()):
+                                    if pv is not None and pv.is_floating_point() and pv.dtype != in_dt:
+                                        saved_params[pk] = pv
+                                        prom = nn.Parameter(
+                                            pv.detach().to(dtype=in_dt),
+                                            requires_grad=pv.requires_grad,
+                                        )
+                                        if tracer is not None:
+                                            tinfo = getattr(tracer, "_tinfo", None)
+                                            if isinstance(tinfo, dict) and id(pv) in tinfo:
+                                                rid, _, is_p, is_min = tinfo[id(pv)]
+                                                nb_p = int(prom.numel()) * int(prom.element_size())
+                                                tinfo[id(prom)] = (rid, nb_p, is_p, is_min)
+                                                tracer._live_tensors.append(prom)
+                                                tracer._tensor_carries_grad[id(prom)] = (
+                                                    tracer._tensor_carries_grad.get(id(pv), False)
+                                                )
+                                                tracer._tensor_trainable_param[id(prom)] = (
+                                                    tracer._tensor_trainable_param.get(id(pv), False)
+                                                )
+                                            vinfo = getattr(tracer, "_vinfo", None)
+                                            if isinstance(vinfo, dict) and id(pv) in vinfo:
+                                                orig_v = vinfo[id(pv)]
+                                                nb_p = int(prom.numel()) * int(prom.element_size())
+                                                tracer._bind_tensor(
+                                                    prom,
+                                                    type(orig_v)(
+                                                        vn=orig_v.vn,
+                                                        base_vn=orig_v.base_vn,
+                                                        base_shape=orig_v.base_shape,
+                                                        base_dtype=in_dt,
+                                                        is_pure_reshape=orig_v.is_pure_reshape,
+                                                        const_kind=orig_v.const_kind,
+                                                        producer_nid=orig_v.producer_nid,
+                                                        nbytes=nb_p,
+                                                        is_param=orig_v.is_param,
+                                                        is_model_input=orig_v.is_model_input,
+                                                    ),
+                                                )
+                                        m._parameters[pk] = prom
+                                for bk, bv in list(m._buffers.items()):
+                                    if bv is not None and bv.is_floating_point() and bv.dtype != in_dt:
+                                        saved_buffers[bk] = bv
+                                        prom_b = bv.detach().to(dtype=in_dt)
+                                        if tracer is not None:
+                                            tinfo = getattr(tracer, "_tinfo", None)
+                                            if isinstance(tinfo, dict) and id(bv) in tinfo:
+                                                rid, _, is_p, is_min = tinfo[id(bv)]
+                                                nb_b = int(prom_b.numel()) * int(prom_b.element_size())
+                                                tinfo[id(prom_b)] = (rid, nb_b, is_p, is_min)
+                                                tracer._live_tensors.append(prom_b)
+                                        m._buffers[bk] = prom_b
+                            if saved_params or saved_buffers:
+                                m._proofline_promoted_restore = (saved_params, saved_buffers)
+                            return None
                         return (inputs[0].to(w.dtype), *inputs[1:])
                     return None
 
+                def _restore_promoted_dtype(
+                    m: nn.Module, _inputs: tuple[Any, ...], _output: Any
+                ) -> None:
+                    saved = getattr(m, "_proofline_promoted_restore", None)
+                    if saved is not None:
+                        saved_params, saved_buffers = saved
+                        for pk, pv in saved_params.items():
+                            m._parameters[pk] = pv
+                        for bk, bv in saved_buffers.items():
+                            m._buffers[bk] = bv
+                        delattr(m, "_proofline_promoted_restore")
+
                 mod.register_forward_pre_hook(_align_in_dtype)
+                mod.register_forward_hook(_restore_promoted_dtype)
         return m_copy
     except Exception:
         try:

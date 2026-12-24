@@ -51,7 +51,7 @@ def test_cache_working_set_and_scoped_overrides() -> None:
     assert report["l2_recurrent_resident"]
     assert report["repeated_param_MB"] * 1e6 == pytest.approx(32768)
     assert report["T_stage_fwd_us"] == pytest.approx(66.56)
-    assert report["T_stage_l2_recurrent_us"] == pytest.approx(33.28 + 0.512 + 3.2768)
+    assert report["T_stage_l2_recurrent_us"] == pytest.approx(33.28 + max(0.512, 3.328))
     with use_config({"defaults": {"stages": {"recurrent_l2_fraction": 0.8, "backward_traffic_ratio": 3.0}}}):
         limited: dict[str, Any] = measure()
         assert not limited["l2_recurrent_resident"]

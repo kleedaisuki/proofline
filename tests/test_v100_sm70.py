@@ -30,7 +30,7 @@ def test_volta_presets(name, gb, fabric, rate):
     gpu = GPUS[name]
     assert gpu.arch == "sm70" and gpu.vram_gb == gb
     assert not (gpu.supports_bf16 or gpu.supports_fp8 or gpu.supports_fp4)
-    assert gpu.sfu_flops() == gpu.F_fp32 / 16
+    assert gpu.sfu_flops() == gpu.F_fp32 / 8
     cap = get_arch_capability(gpu)
     assert isinstance(cap, ArchCapability)
     assert cap.max_smem_per_cta_kb == 96.0

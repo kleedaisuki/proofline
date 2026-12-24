@@ -25,11 +25,13 @@ from proofline._native import silicon
 from proofline.config import Configuration, current_config, settings, use_config
 from proofline.graph.bounds import _PHASES, CompiledDAG, compile_dag
 from proofline.graph.ir import ComputeDAG, OpNode
+from proofline.graph.l1_contracts import ScheduleSpec
 from proofline.graph.output_mapping import remap_outputs
 from proofline.graph.phase import Phase
 from proofline.graph.trace import require_complete_dag
 from proofline.hardware.arch_specs import native_architecture
 from proofline.hardware.devices import GPU, _dtype_key, parse_device_spec
+from proofline.hardware.memory_tier import CacheRegime
 from proofline.hardware.microarch_policy import MicroarchPolicy, Mix, current_policy
 
 if TYPE_CHECKING:
@@ -113,23 +115,61 @@ class CompiledMicroarch:
         phase: str = "fwd",
         dtype: str | None = None,
         kv_cache_gb: float = 0.0,
+        *,
+        cache_regime: CacheRegime = "cold",
+        schedule: ScheduleSpec | None = None,
     ) -> dict[str, Any]:
         if self._config is current_config():
-            return self._evaluate(device, phase, dtype, kv_cache_gb)
+            return self._evaluate(
+                device, phase, dtype, kv_cache_gb, cache_regime=cache_regime, schedule=schedule
+            )
         with use_config(self._config):
-            return self._evaluate(device, phase, dtype, kv_cache_gb)
+            return self._evaluate(
+                device, phase, dtype, kv_cache_gb, cache_regime=cache_regime, schedule=schedule
+            )
 
     def _evaluate(
-        self, device: GPU, phase: str, dtype: str | None, kv_cache_gb: float
+        self,
+        device: GPU,
+        phase: str,
+        dtype: str | None,
+        kv_cache_gb: float,
+        *,
+        cache_regime: CacheRegime = "cold",
+        schedule: ScheduleSpec | None = None,
     ) -> dict[str, Any]:
         dt: str = _dtype_key(dtype if dtype is not None else self.graph.dtype)
-        result: silicon.Result = self._config.memoize(_compile_policy).evaluate(
-            self._request(device),
-            _PHASES[Phase.parse(phase)],
+        compiled_policy = self._config.memoize(_compile_policy)
+        req = self._request(device)
+        phase_id = _PHASES[Phase.parse(phase)]
+        result: silicon.Result = compiled_policy.evaluate(
+            req,
+            phase_id,
             dt,
             float(kv_cache_gb) * _GIB,
         )
-        return self._report(device, phase, dt, result)
+        sched_cost: native.Estimate | None = None
+        if schedule is not None and hasattr(compiled_policy, "evaluate_schedule") and hasattr(native, "ScheduleConfig"):
+            t_m, t_n, t_k = schedule.default_tile or (0, 0, 0)
+            smem_req = max(schedule.smem_per_cta_bytes.values(), default=0)
+            cfg = native.ScheduleConfig(
+                tile_m=float(t_m),
+                tile_n=float(t_n),
+                tile_k=float(t_k),
+                split_k=int(schedule.default_split_k),
+                stream_k=bool(schedule.stream_k),
+                smem_per_cta_bytes=float(smem_req),
+                regs_per_cta_bytes=0.0,
+                allow_sfu_emulation=bool(schedule.allow_sfu_emulation),
+                cross_stage_concurrent=bool(schedule.cross_stage_concurrent),
+                apply_mxu_padding=bool(schedule.apply_mxu_padding),
+            )
+            sched_cost = compiled_policy.evaluate_schedule(
+                req, phase_id, dt, float(kv_cache_gb) * _GIB, cfg
+            )
+        return self._report(
+            device, phase, dt, result, cache_regime=cache_regime, sched_cost=sched_cost
+        )
 
     def _request(self, device: GPU) -> silicon.Row:
         return (
@@ -155,12 +195,42 @@ class CompiledMicroarch:
             dt: str = _dtype_key(dtype if dtype is not None else self.graph.dtype)
             return _compare([(self, device) for device in devices], phase, dt, kv_cache_gb)
 
-    def _report(self, device: GPU, phase: str, dt: str, result: silicon.Result) -> dict[str, Any]:
+    def _report(
+        self,
+        device: GPU,
+        phase: str,
+        dt: str,
+        result: silicon.Result,
+        *,
+        cache_regime: CacheRegime = "cold",
+        sched_cost: native.Estimate | None = None,
+    ) -> dict[str, Any]:
         policy: MicroarchPolicy = current_policy()
         cost: native.Estimate = result.cost
         sync_us: float = cost.serial_us + cost.sync_us
         usable_vram_bytes: float = result.usable_bytes
-        floor: float = result.floor_us
+        uncond_cold: float = float(getattr(cost, "uncond_cold_floor_us", result.floor_us))
+        uncond_warm: float = float(getattr(cost, "uncond_warm_floor_us", uncond_cold))
+        uncond_floor: float = uncond_warm if cache_regime == "warm" else uncond_cold
+        alu_sfu_farkas: float = float(
+            getattr(cost, "alu_sfu_farkas_us", max(cost.alu_us, cost.sfu_us))
+        )
+        ktier_cold: float = float(getattr(cost, "ktier_cold_us", cost.memory_us))
+        ktier_warm: float = float(getattr(cost, "ktier_warm_us", cost.l2_us))
+        sched_est: native.Estimate = sched_cost if sched_cost is not None else cost
+        sched_floor: float = float(getattr(sched_est, "sched_floor_us", result.floor_us))
+        floor: float = uncond_floor
+        if cache_regime == "warm":
+            walls = [
+                ("tensor_core", float(getattr(cost, "mixed_tc_us", cost.tensor_us))),
+                ("sfu" if alu_sfu_farkas > float(getattr(cost, "mixed_alu_us", cost.alu_us)) + 1e-12 else "alu", alu_sfu_farkas),
+                ("memory", ktier_warm),
+                ("serial", cost.serial_us),
+                ("pcie_offload", cost.spill_us),
+            ]
+            dom_wall = max(walls, key=lambda kv: kv[1])[0]
+        else:
+            dom_wall = result.dominant_wall
         return {
             "model": self.graph.name,
             "device": device.name,
@@ -168,21 +238,32 @@ class CompiledMicroarch:
             "dtype": dt,
             "effective_tc_dtype": result.effective_format,
             "phase": phase,
+            "cache_regime": cache_regime,
             "n_stages": self.graph.n_nodes,
             "raw_ops": self.raw_ops,
             "T_microarch_floor_us": floor,
+            "T_uncond_floor_us": uncond_floor,
+            "T_uncond_cold_floor_us": uncond_cold,
+            "T_uncond_warm_floor_us": uncond_warm,
+            "T_sched_floor_us": sched_floor,
+            "T_schedule_floor_us": sched_floor,
+            "T_sched_wave_us": sched_est.wave_us,
             "T_abs_roofline_us": result.absolute_seconds * 1e6,
-            "T_three_unit_us": max(cost.tensor_us, cost.alu_us, cost.sfu_us),
-            "T_wave_compute_us": cost.wave_us,
+            "T_three_unit_us": max(float(getattr(cost, "mixed_tc_us", cost.tensor_us)), alu_sfu_farkas),
+            "T_alu_sfu_farkas_us": alu_sfu_farkas,
+            "T_wave_compute_us": sched_est.wave_us,
             "T_tc_us": cost.tensor_us,
             "T_alu_us": cost.alu_us,
             "T_sfu_us": cost.sfu_us,
             "T_mem_us": cost.memory_us,
             "T_mem_l2_us": cost.l2_us,
+            "T_ktier_cold_us": ktier_cold,
+            "T_ktier_warm_us": ktier_warm,
             "T_serial_us": cost.serial_us,
-            "T_sync_us": cost.sync_us,
+            "T_sync_us": sched_est.sync_us,
             "T_sync_and_serial_us": sync_us,
             "T_offload_us": cost.spill_us,
+            "T_uncond_spill_us": float(getattr(cost, "uncond_spill_us", cost.spill_us)),
             "T_multichip_comm_us": cost.fabric_us,
             "vram_gb": float(device.vram_gb),
             "usable_vram_gb": usable_vram_bytes / _GIB,
@@ -191,8 +272,10 @@ class CompiledMicroarch:
             "spill_gb": cost.spill / _GIB,
             "spill_transfers": 1 if Phase.parse(phase) is Phase.FORWARD else result.spill_transfers,
             "min_chips_no_offload": int(cost.chips),
-            "dominant_wall": result.dominant_wall,
-            "wave_efficiency": cost.wave_efficiency,
+            "dominant_wall": dom_wall,
+            "wave_efficiency": sched_est.wave_efficiency,
+            "mxu_ws_efficiency": float(getattr(cost, "mxu_ws_efficiency", cost.wave_efficiency)),
+            "schedule_feasible": bool(getattr(sched_est, "schedule_feasible", True)),
             "sm_count": max(1, int(device.sm_count)),
             "onchip_sm_kb": result.on_chip_bytes / 1024.0,
             "l2_mb": device.l2_bytes / 1e6,
@@ -230,9 +313,14 @@ def evaluate_microarch_dag(
     phase: str = "fwd",
     dtype: str | None = None,
     kv_cache_gb: float = 0.0,
+    *,
+    cache_regime: CacheRegime = "cold",
+    schedule: ScheduleSpec | None = None,
 ) -> dict[str, Any]:
     """Evaluate once. For repeated hardware or phase sweeps, use compile_microarch."""
-    return compile_microarch(dag).evaluate(device, phase, dtype, kv_cache_gb)
+    return compile_microarch(dag).evaluate(
+        device, phase, dtype, kv_cache_gb, cache_regime=cache_regime, schedule=schedule
+    )
 
 
 def _advice(
@@ -293,8 +381,11 @@ def microarch_report(
     dtype: str | None = None,
     phase: str = "fwd",
     kv_cache_gb: float = 0.0,
+    *,
+    cache_regime: CacheRegime = "cold",
+    schedule: ScheduleSpec | None = None,
 ) -> dict[str, Any]:
-    """Compute microarchitecture-aware 5-wall latency report for a model or ComputeDAG."""
+    """Compute microarchitecture-aware latency report (unconditional + schedule-conditioned)."""
     dev: GPU = gpu or parse_device_spec(settings("analysis")["gpu"])[0]
     dtype = dtype or settings("analysis")["dtype"]
     if isinstance(model_or_dag, ComputeDAG):
@@ -305,7 +396,15 @@ def microarch_report(
         from proofline.graph.autodiff_bounds import dag_from_torch_module
 
         dag = dag_from_torch_module(model_or_dag, sample_input, dtype=dtype, gpu=dev)
-    return evaluate_microarch_dag(dag, dev, phase=phase, dtype=dtype, kv_cache_gb=kv_cache_gb)
+    return evaluate_microarch_dag(
+        dag,
+        dev,
+        phase=phase,
+        dtype=dtype,
+        kv_cache_gb=kv_cache_gb,
+        cache_regime=cache_regime,
+        schedule=schedule,
+    )
 
 
 def compare_hardware(

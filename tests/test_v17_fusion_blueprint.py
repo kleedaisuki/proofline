@@ -804,7 +804,7 @@ def test_round2_core_soundness_regressions() -> None:
     sym = derive_symbolic_bounds("gemm")
     assert "sqrt(2)" in sym["Q_hk_fwd"]
     q_num = _hong_kung_gemm_io(960, 960, 960, 1, 4, 3 * 960 * 960 * 4, 16 * 1024.0)
-    assert abs(q_num - 78_200_353.1) < 10.0 and q_num <= 121_651_200.0
+    assert abs(q_num - 110_559_232.0) < 10.0 and q_num <= 121_651_200.0
 
     # 2. Manual attention: tril(-inf) stays attn_mask (NOT causal), and scalar scale is preserved
     class _TrilMaskAttn(nn.Module):

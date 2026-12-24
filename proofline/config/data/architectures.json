@@ -91,6 +91,7 @@
       "fp32": ["fma.rn.f32 (scalar FP32)", 1, 1, 1],
       "fp64": ["fma.rn.f64 (scalar FP64)", 1, 1, 1]
     },
+    "sfu_fp32_ratio": 0.125,
     "max_regfile_kb": 256.0,
     "pipeline_note": "$arch pipeline: $stages-stage shared-memory staging ($smem KiB/CTA cap) + `$fp16` (no `cp.async` on $arch)."
   },
@@ -111,6 +112,7 @@
       "fp32": ["fma.rn.f32 (scalar FP32)", 1, 1, 1],
       "fp64": ["fma.rn.f64 (scalar FP64)", 1, 1, 1]
     },
+    "sfu_fp32_ratio": 0.125,
     "max_regfile_kb": 256.0,
     "pipeline_note": "$arch pipeline: $stages-stage shared-memory staging ($smem KiB/CTA cap) + `$fp16` (no `cp.async` on $arch)."
   },
@@ -139,6 +141,7 @@
       "fp32": ["fma.rn.f32 (scalar FP32)", 1, 1, 1],
       "fp64": ["mma.sync.aligned.m8n8k4.f64", 8, 8, 4]
     },
+    "sfu_fp32_ratio": 0.125,
     "max_regfile_kb": 256.0,
     "pipeline_note": "$arch software pipeline: $stages-stage `cp.async.cg.shared.global` (16B) + `mma.sync.aligned` overlapped with $overlap work."
   },
@@ -198,7 +201,7 @@
       "fp8_e4m3": ["mma.sync.aligned.m16n8k32.f32.e4m3", 16, 8, 32],
       "fp8_e5m2": ["mma.sync.aligned.m16n8k32.f32.e5m2", 16, 8, 32]
     },
-    "sfu_fp32_ratio": 0.03125,
+    "sfu_fp32_ratio": 0.0625,
     "max_regfile_kb": 256.0,
     "pipeline_note": "$arch software pipeline: $stages-stage `cp.async.cg.shared.global` (16B) + `mma.sync.aligned` overlapped with $overlap work."
   },
@@ -235,7 +238,7 @@
       "fp32": ["fma.rn.f32 (scalar FP32)", 1, 1, 1],
       "fp64": ["mma.sync.aligned.m8n8k4.f64", 8, 8, 4]
     },
-    "sfu_fp32_ratio": 0.03125,
+    "sfu_fp32_ratio": 0.0625,
     "max_regfile_kb": 256.0,
     "pipeline_note": "$arch candidate warp specialization (`$suffix`): $stages-stage TMA async pipeline + `wgmma.mma_async` overlapped with $warp_overlap via `setmaxnreg` producer/consumer warpgroups."
   },
@@ -277,7 +280,7 @@
       "fp32": ["fma.rn.f32 (scalar FP32)", 1, 1, 1],
       "fp64": ["mma.sync.aligned.m8n8k4.f64", 8, 8, 4]
     },
-    "sfu_fp32_ratio": 0.03125,
+    "sfu_fp32_ratio": 0.0625,
     "max_regfile_kb": 256.0,
     "pipeline_note": "$arch candidate warp specialization (`$suffix`): $stages-stage TMA async pipeline + `tcgen05.mma` with $tmem and `setmaxnreg` producer/consumer split."
   },
@@ -316,7 +319,7 @@
       "fp32": ["fma.rn.f32 (scalar FP32)", 1, 1, 1],
       "fp64": ["fma.rn.f64 (scalar FP64)", 1, 1, 1]
     },
-    "sfu_fp32_ratio": 0.03125,
+    "sfu_fp32_ratio": 0.0625,
     "max_regfile_kb": 256.0,
     "pipeline_note": "$arch async pipeline: $stages-stage TMA (`cp.async.bulk.tensor`) + `mma.sync.aligned` (no `wgmma`/`tcgen05`/TMEM on $arch; $smem KiB/CTA SMEM, $warps warps/SM, $ctas CTAs/SM cap; exploit $l2)."
   },

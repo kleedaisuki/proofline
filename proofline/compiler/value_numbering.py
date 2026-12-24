@@ -13,10 +13,16 @@ from proofline._native.identities import AlgebraOp, Constant, Identity, simplify
 from proofline.compiler.rewrite_policy import RewritePolicy
 from proofline.config import settings
 from proofline.graph import meter as torch_meter
+from proofline.graph.adjoints import (
+    _gemm_hk_exact_compat,
+    _sdpa_compulsory_bwd,
+    _sdpa_io_exact_compat,
+)
 from proofline.graph.autodiff_bounds import (
     OpNode,
     _hong_kung_gemm_io,
     _hong_kung_sdpa_io,
+    _infer_compute_dtype,
 )
 from proofline.graph.custom_ops import CustomOpCost, is_tracer_paused
 from proofline.graph.operator_policy import work
@@ -114,6 +120,7 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         self.nodes: list[OpNode] = []
         self.ext_inputs_bytes: dict[int, int] = {}
         self.param_bytes_by_vn: dict[int, int] = {}
+        self.trainable_param_vns: set[int] = set()
         self.used_param_vns: set[int] = set()
         self.sparse_param_bytes_used: dict[int, int] = {}
         self.custom_ops_used: dict[str, int] = {}
@@ -194,6 +201,8 @@ class _CanonicalTraceMeter(TorchDispatchMode):
             )
             if is_p:
                 self.param_bytes_by_vn[vn] = nb
+                if getattr(p, "requires_grad", False):
+                    self.trainable_param_vns.add(vn)
                 tot += nb
         return float(tot)
 
@@ -761,20 +770,31 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         q_in = sum(in_bytes_dedup.values())
         q_fwd = float(q_in + out_bytes)
 
+        has_trainable_param = any(
+            inf.is_param and inf.base_vn in self.trainable_param_vns for inf in in_infos
+        )
         req_grad_in = self.input_requires_grad or (any_act_input and not depends_only_on_raw_input)
-        req_grad_param = has_param
+        req_grad_param = has_trainable_param
+        has_any_grad = bool(req_grad_in or req_grad_param)
         q_hk_fwd = q_fwd
-        q_hk_bwd = q_fwd
+        q_hk_bwd = 0.0
         w_fwd = raw_flops
         w_bwd_dx = w_fwd if req_grad_in else 0.0
         w_bwd_dw = w_fwd if req_grad_param else 0.0
 
+        compute_dtype = _infer_compute_dtype(kind, in_tensors, out_tensors)
+        act_in_bytes = float(
+            sum(inf.nbytes for inf in in_infos if not inf.is_param and inf.const_kind is None)
+        )
+        param_in_bytes = float(sum(inf.nbytes for inf in in_infos if inf.is_param))
+        trainable_param_in_bytes = float(
+            sum(inf.nbytes for inf in in_infos if inf.is_param and inf.base_vn in self.trainable_param_vns)
+        )
         node_attrs: dict[str, Any] = {
-            "act_in_bytes": float(
-                sum(inf.nbytes for inf in in_infos if not inf.is_param and inf.const_kind is None)
-            ),
-            "param_bytes": float(sum(inf.nbytes for inf in in_infos if inf.is_param)),
+            "act_in_bytes": act_in_bytes,
+            "param_bytes": param_in_bytes,
             "out_bytes": float(out_bytes),
+            "compute_dtype": compute_dtype,
             "in_vns": tuple(inf.vn for inf in in_infos),
             "in_base_vns": tuple(inf.base_vn for inf in in_infos),
             "in_shapes": tuple(tuple(int(s) for s in t.shape) for t in in_tensors),
@@ -785,24 +805,91 @@ class _CanonicalTraceMeter(TorchDispatchMode):
         if any(t.is_complex() for t in in_tensors) or any(t.is_complex() for t in out_tensors):
             node_attrs["is_complex"] = True
 
+        act_save = 0.0 if (not has_any_grad or short in ("add", "sub", "rsub", "neg", "clone", "copy_")) else act_in_bytes
+        if not has_any_grad:
+            q_bwd_remat = 0.0
+            q_bwd_store = 0.0
+        else:
+            q_bwd_remat = float(out_bytes) + (act_in_bytes if req_grad_in else 0.0) + trainable_param_in_bytes
+            q_bwd_store = q_bwd_remat + act_save
+            q_hk_bwd = q_bwd_store
+
         if kind == "sdpa" and len(in_tensors) >= 2:
             qt, kt = in_tensors[0], in_tensors[1]
+            vt = in_tensors[2] if len(in_tensors) >= 3 else kt
+            ot = out_tensors[0] if out_tensors else vt
             b_h = torch_meter._prod(qt.shape[:-2]) if qt.dim() >= 2 else 1
-            n_q, d = int(qt.shape[-2]), int(qt.shape[-1])
+            kv_tot = torch_meter._prod(kt.shape[:-2]) if kt.dim() >= 2 else b_h
+            batch_s = torch_meter._prod(qt.shape[:-3]) if qt.dim() >= 4 else 1
+            h_q = int(qt.shape[-3]) if qt.dim() >= 4 else int(b_h)
+            h_kv = int(kt.shape[-3]) if kt.dim() >= 4 else (int(kv_tot) if kt.dim() >= 3 else int(h_q))
+            n_q, d_q = int(qt.shape[-2]), int(qt.shape[-1])
             n_kv = int(kt.shape[-2])
+            d_v = int(vt.shape[-1]) if vt.dim() >= 1 else d_q
+            b_q, b_k, b_v, b_o = (
+                float(qt.element_size()),
+                float(kt.element_size()),
+                float(vt.element_size()),
+                float(ot.element_size()),
+            )
             is_causal = bool(kwargs.get("is_causal", False)) or (
                 len(args) > 5 and isinstance(args[5], bool) and args[5]
             )
+            node_attrs.update(
+                {
+                    "batch": int(batch_s),
+                    "b_heads": int(b_h),
+                    "h_q": h_q,
+                    "h_kv": h_kv,
+                    "n_q": n_q,
+                    "n_kv": n_kv,
+                    "d_head": d_q,
+                    "d_qk": d_q,
+                    "d_v": d_v,
+                    "b_q": b_q,
+                    "b_k": b_k,
+                    "b_v": b_v,
+                    "b_o": b_o,
+                    "is_causal": is_causal,
+                    "bottom_right": False,
+                    "q_carries_grad": bool(req_grad_in),
+                    "k_carries_grad": bool(req_grad_in),
+                    "v_carries_grad": bool(req_grad_in),
+                }
+            )
             w_bwd_dx = self.sdpa_backward_ratio * w_fwd if req_grad_in else 0.0
             w_bwd_dw = 0.0
-            q_hk_fwd = _hong_kung_sdpa_io(
-                b_h, n_q, n_kv, d, self.b_elem, q_fwd, self.sm_sram_bytes, is_causal
+            q_hk_fwd = max(
+                q_fwd,
+                _sdpa_io_exact_compat(
+                    batch_s, h_q, h_kv, n_q, n_kv, d_q, d_v, b_q, b_k, b_v, b_o,
+                    self.sm_sram_bytes, causal=is_causal, bottom_right=False, backward=False,
+                ),
             )
-            q_hk_bwd = self.sdpa_backward_ratio * q_hk_fwd if req_grad_in else q_fwd
+            if req_grad_in:
+                q_bwd_remat = _sdpa_compulsory_bwd(
+                    batch_s, h_q, h_kv, n_q, n_kv, d_q, d_v, b_q, b_k, b_v, b_o,
+                    is_causal, False, True, True, True, allow_saved_p=False,
+                )
+                q_bwd_store = _sdpa_compulsory_bwd(
+                    batch_s, h_q, h_kv, n_q, n_kv, d_q, d_v, b_q, b_k, b_v, b_o,
+                    is_causal, False, True, True, True, allow_saved_p=True,
+                )
+                q_hk_bwd = _sdpa_io_exact_compat(
+                    batch_s, h_q, h_kv, n_q, n_kv, d_q, d_v, b_q, b_k, b_v, b_o,
+                    self.sm_sram_bytes, causal=is_causal, bottom_right=False,
+                    g_q=True, g_k=True, g_v=True, backward=True, allow_saved_p=False,
+                )
+            else:
+                q_bwd_remat = 0.0
+                q_bwd_store = 0.0
+                q_hk_bwd = 0.0
         elif kind == "gemm" and len(in_tensors) >= 2:
             t0, t1 = in_tensors[0], in_tensors[1]
+            inf0, inf1 = in_infos[0], in_infos[1]
             if short in ("addmm", "baddbmm") and len(in_tensors) >= 3:
                 t0, t1 = in_tensors[1], in_tensors[2]
+                inf0, inf1 = in_infos[1], in_infos[2]
             if short == "linear":
                 m = int(t0.numel() // max(1, t0.shape[-1]))
                 k = int(t0.shape[-1])
@@ -820,19 +907,70 @@ class _CanonicalTraceMeter(TorchDispatchMode):
                 n = int(t1.shape[-1])
             else:
                 batch, m, k, n = 1, 1, 1, 1
-            node_attrs.update({"batch": batch, "m": m, "k": k, "n": n})
+            b_a = float(t0.element_size())
+            b_b = float(t1.element_size())
+            b_c = float(out_tensors[0].element_size()) if out_tensors else max(b_a, b_b)
+            aliased_ab = bool(inf0.base_vn == inf1.base_vn)
+            a_pfrac = 1.0 if inf0.is_param else 0.0
+            b_pfrac = 1.0 if inf1.is_param else 0.0
+            g_a = bool(req_grad_in if not inf0.is_param else (inf0.base_vn in self.trainable_param_vns))
+            g_b = bool(req_grad_in if not inf1.is_param else (inf1.base_vn in self.trainable_param_vns))
+            node_attrs.update(
+                {
+                    "batch": batch,
+                    "m": m,
+                    "k": k,
+                    "n": n,
+                    "b_a": b_a,
+                    "b_b": b_b,
+                    "b_c": b_c,
+                    "aliased_ab": aliased_ab,
+                    "output_materialized": True,
+                    "g_a": g_a,
+                    "g_b": g_b,
+                    "a_param_fraction": a_pfrac,
+                    "b_param_fraction": b_pfrac,
+                }
+            )
             if has_param and short in ("mm", "matmul", "addmm"):
                 node_attrs["is_linear"] = True
                 if short == "addmm":
                     node_attrs["has_bias"] = True
-            q_hk_fwd = _hong_kung_gemm_io(m, n, k, batch, self.b_elem, q_fwd, self.sm_sram_bytes)
-            q_hk_bwd = (q_hk_fwd if req_grad_in else 0.0) + (q_hk_fwd if req_grad_param else 0.0)
-            if not req_grad_param and short in ("bmm", "mm", "matmul", "baddbmm"):
-                w_bwd_dx = 2.0 * w_fwd if req_grad_in else 0.0
+            q_hk_fwd = max(
+                q_fwd,
+                _gemm_hk_exact_compat(
+                    m, n, k, batch, b_a, b_b, b_c, self.sm_sram_bytes,
+                    aliased_ab=aliased_ab, output_materialized=True, g_a=g_a, g_b=g_b,
+                    a_param_fraction=a_pfrac, b_param_fraction=b_pfrac, backward=False,
+                ),
+            )
+            if not (g_a or g_b):
+                q_bwd_remat = 0.0
+                q_bwd_store = 0.0
+                q_hk_bwd = 0.0
+                w_bwd_dx = 0.0
                 w_bwd_dw = 0.0
-                q_hk_bwd = 2.0 * q_hk_fwd if req_grad_in else q_fwd
+            else:
+                if not req_grad_param and short in ("bmm", "mm", "matmul", "baddbmm"):
+                    w_bwd_dx = (1.0 if aliased_ab else 2.0) * w_fwd if req_grad_in else 0.0
+                    w_bwd_dw = 0.0
+                q_a, q_b, q_c = float(inf0.nbytes), float(inf1.nbytes), float(out_bytes)
+                if aliased_ab:
+                    q_bwd_remat = q_c + q_a
+                    q_bwd_store = q_c + 2.0 * q_a
+                else:
+                    q_bwd_remat = q_c + (q_a if g_a else 0.0) + (q_b if g_b else 0.0)
+                    q_bwd_store = q_bwd_remat + (q_b if g_a else 0.0) + (q_a if g_b else 0.0)
+                q_hk_bwd = max(
+                    q_bwd_store,
+                    _gemm_hk_exact_compat(
+                        m, n, k, batch, b_a, b_b, b_c, self.sm_sram_bytes,
+                        aliased_ab=aliased_ab, output_materialized=True, g_a=g_a, g_b=g_b,
+                        a_param_fraction=a_pfrac, b_param_fraction=b_pfrac, backward=True,
+                    ),
+                )
         elif kind == "conv" and len(in_tensors) >= 2:
-            q_hk_bwd = (q_fwd if req_grad_in else 0.0) + (q_fwd if req_grad_param else 0.0)
+            q_hk_bwd = q_bwd_store if has_any_grad else 0.0
             x, w = in_tensors[0], in_tensors[1]
             ot = out_tensors[0] if out_tensors else None
             groups = int(kwargs.get("groups", args[6] if len(args) > 6 and isinstance(args[6], int) else 1))
@@ -858,13 +996,6 @@ class _CanonicalTraceMeter(TorchDispatchMode):
             w_bwd_dx = work("reduce_dx", forward=w_fwd) if req_grad_in else 0.0
             w_bwd_dw = work("reduce_dw", forward=w_fwd) if req_grad_param else 0.0
 
-        act_save = float(node_attrs["act_in_bytes"])
-        param_b = float(node_attrs["param_bytes"])
-        q_bwd_store = (
-            float(out_bytes) * (2.0 if req_grad_in else 1.0) + act_save + (param_b if req_grad_param else 0.0)
-        )
-        q_bwd_remat = float(out_bytes) * (2.0 if req_grad_in else 1.0) + (param_b if req_grad_param else 0.0)
-
         nid = len(self.nodes)
         self.nodes.append(
             OpNode(
@@ -882,11 +1013,12 @@ class _CanonicalTraceMeter(TorchDispatchMode):
                 act_save_bytes=act_save,
                 remat_flops=w_fwd,
                 tau_fwd=1.0,
-                tau_bwd=1.0 if (req_grad_in or req_grad_param) else 0.0,
+                tau_bwd=1.0 if has_any_grad else 0.0,
                 parents=tuple(sorted(parent_ids)),
                 requires_grad_in=req_grad_in,
                 requires_grad_param=req_grad_param,
                 attrs=node_attrs,
+                compute_dtype=compute_dtype,
             )
         )
 
