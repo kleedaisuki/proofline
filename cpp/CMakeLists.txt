@@ -1,3 +1,9 @@
+# Tests pass paths between u8 filesystem literals and ordinary UTF-8 API
+# strings. Compile both sides with the same encoding on every Windows host.
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
+
 # Each context registers its public services once for the SDK, pybind11 and CTest.
 add_library(proofline_kernel STATIC)
 add_library(proofline::kernel ALIAS proofline_kernel)
@@ -17,7 +23,7 @@ set_target_properties(proofline_kernel PROPERTIES
   EXPORT_NAME kernel
 )
 if(MSVC)
-  target_compile_options(proofline_kernel PRIVATE /utf-8 /permissive-)
+  target_compile_options(proofline_kernel PRIVATE /permissive-)
 endif()
 
 function(proofline_check context suite name)
@@ -95,7 +101,7 @@ if(PROOFLINE_BUILD_PYTHON)
     CXX_EXTENSIONS OFF JOB_POOL_COMPILE bridge_pool VISIBILITY_INLINES_HIDDEN ON
   )
   if(MSVC)
-    target_compile_options(_native PRIVATE /bigobj /utf-8)
+    target_compile_options(_native PRIVATE /bigobj)
   endif()
   install(TARGETS _native LIBRARY DESTINATION proofline RUNTIME DESTINATION proofline)
 endif()
