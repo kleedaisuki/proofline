@@ -31,9 +31,10 @@ main() {
     assert(model.predict_us(0.) == 2.);
     assert(model.predict_us(100.) == 132.);
 
-    // A high-leverage observation makes the affine full-sample fit worse than raw,
-    // even though it wins LOO. The ranked-out median is never silently promoted.
-    const std::array<Sample, 4> leverage{{{20., 1.}, {40., 72.}, {60., 57.}, {80., 40.}}};
+    // Under relative-WLS, a single large-ratio observation can still make the full-sample
+    // affine MAPE worse than raw even though affine wins LOO. The ranked-out median must
+    // never be silently promoted when the LOO winner fails the full-sample training check.
+    const std::array<Sample, 4> leverage{{{15., 75.}, {25., 27.5}, {40., 36.}, {50., 55.}}};
     const proofline::calibration::Scores scores =
         proofline::calibration::cross_validate(leverage, policy.bounds);
     assert(scores.median.train_mape < scores.raw_mape);

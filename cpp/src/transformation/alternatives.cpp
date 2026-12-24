@@ -57,12 +57,13 @@ struct Problem {
                                       + last.output_bytes.value_or(bytes * first.m * last.n);
             // Compute exact per-step Hong-Kung I/O across the chosen parenthesization tree
             // rather than misusing (first.m, last.n, first.k).
+            const std::vector<Dimension>& chain_dims = result.dimensions;
             std::vector<std::pair<Dimension, Dimension>> slots;
             std::vector<bool> has_batch;
-            slots.reserve(dims.size() - 1 + plan.steps.size());
-            has_batch.reserve(dims.size() - 1 + plan.steps.size());
-            for (std::size_t idx = 0; idx + 1 < dims.size(); ++idx) {
-                slots.emplace_back(dims[idx], dims[idx + 1]);
+            slots.reserve(chain_dims.size() - 1 + plan.steps.size());
+            has_batch.reserve(chain_dims.size() - 1 + plan.steps.size());
+            for (std::size_t idx = 0; idx + 1 < chain_dims.size(); ++idx) {
+                slots.emplace_back(chain_dims[idx], chain_dims[idx + 1]);
                 has_batch.push_back(idx == 0);
             }
             double max_step_hk = compulsory;
