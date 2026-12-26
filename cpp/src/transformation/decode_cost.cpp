@@ -298,13 +298,14 @@ price(const Analysis& context, const Request& request) {
     if (steps < 2)
         return {};
     const auto* where = context.linked_function(attention.symbol);
-    if (!where)
+    const auto* decoder = context.linked_function(link.roots.front());
+    if (!where || !decoder)
         return {};
     const auto query = shape_of(*where, attention.query);
     const auto key = shape_of(*where, attention.key);
     const auto value = shape_of(*where, attention.value);
     Geometry s{query[0], query[1], query[2], key[2], key[3], value[3], visits(context, *where)};
-    const Size limit = window_size(link.functions.back(), request.generation.window);
+    const Size limit = window_size(context.facts_for(*decoder), request.generation.window);
     if (!s.batch
         || !s.prompt
         || !s.heads
@@ -400,9 +401,8 @@ price(const Analysis& context, const Request& request) {
         // Graph output storage is static. A replay publishes a fresh
         // result to the sampling loop so it can retain earlier logits.
         double logits = 0.;
-        const auto& decoder = link.program.functions.back();
-        if (decoder.outputs.size() == 1) {
-            const Term* scores = tail::get(decoder, decoder.outputs.front());
+        if (decoder->outputs.size() == 1) {
+            const Term* scores = tail::get(*decoder, decoder->outputs.front());
             logits = double(s.batch) * axis(scores, 2) * target.element_bytes;
         }
         const auto publish =

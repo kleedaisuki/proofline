@@ -287,12 +287,11 @@ plan(const Analysis& ctx) {
         return {};
 
     std::vector<Site> sites;
-    for (std::size_t i = 0; i < ctx.linked.program.functions.size(); ++i) {
-        const Function& fn = ctx.linked.program.functions[i];
+    for (const Function& fn : ctx.linked.program.functions) {
         if (fn.symbol.ends_with(".__init__")
             || (!fn.owner.empty() && !fn.symbol.ends_with(".forward")))
             continue;
-        for (Site& site : sites_for(ctx, fn, ctx.linked.functions.at(i)))
+        for (Site& site : sites_for(ctx, fn, ctx.facts_for(fn)))
             sites.push_back(std::move(site));
     }
     // A whole replay can serve another live tape, but its own children

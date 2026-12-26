@@ -89,11 +89,50 @@ struct RowConsumer {
     }
 };
 
+void
+partial_workload(const RowConsumer& fixture) {
+    // A native client can already ask which rows are demanded before it
+    // knows the shapes of all entries. A sibling's facts belong to it alone.
+    Linkage linked;
+    linked.program = fixture.program;
+    auto& sibling = linked.program.functions.emplace_back();
+    sibling.symbol = "head.sibling";
+    sibling.parameters = {"x"};
+    sibling.terms = {{0, "argument"}, {1, "relu", {0}}};
+    sibling.outputs = {1};
+    linked.roots = {"head.head", sibling.symbol};
+    linked.functions.push_back({.symbol = sibling.symbol, .bindings = {{"width", "128"}}});
+    const auto& head = linked.program.functions.front();
+    const auto query = [&]() {
+        return deploy::Analysis(
+            linked.program,
+            linked,
+            fixture.optimized,
+            fixture.policy,
+            fixture.settings
+        );
+    };
+    {
+        const auto analysis = query();
+        assert(!analysis.summary(head.symbol));
+        assert(analysis.facts_for(head).bindings.empty());
+        assert(analysis.facts_for(sibling).bindings.at("width") == "128");
+        const auto plans = deploy::plan_workload(analysis);
+        assert(plans.demand.demands.size() == 1);
+        assert(plans.demand.demands.front().symbol == head.symbol);
+    }
+    linked.functions.push_back({.symbol = head.symbol, .bindings = {{"width", "32"}}});
+    const auto analysis = query();
+    assert(analysis.facts_for(head).bindings.at("width") == "32");
+    assert(analysis.facts_for(sibling).bindings.at("width") == "128");
+}
+
 } // namespace
 
 int
 main() {
     RowConsumer fixture;
+    partial_workload(fixture);
     // The demand survives dropping every source span and the entire syntax
     // tree. Rendering that demand is a separate query against a checkout.
     {

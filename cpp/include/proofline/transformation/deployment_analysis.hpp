@@ -136,6 +136,10 @@ struct Analysis {
     [[nodiscard]] const semantics::Function* linked_function(std::string_view symbol) const;
     [[nodiscard]] const semantics::Function& effective_function(const semantics::Function&) const;
     [[nodiscard]] const semantics::FunctionFacts* summary(std::string_view symbol) const;
+    // SDK clients can supply a partial set of summaries in any order.
+    // Queries over known facts treat an absent summary as an empty set;
+    // use summary() when the presence of a linked observation matters.
+    [[nodiscard]] const semantics::FunctionFacts& facts_for(const semantics::Function&) const;
     // Both the original and the workload-linked definitions can have the
     // same symbol. The ID index belongs to the particular body being read.
     [[nodiscard]] const semantics::Definitions& definitions(const semantics::Function&) const;

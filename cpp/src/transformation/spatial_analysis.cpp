@@ -150,10 +150,10 @@ struct Procedure {
     const Definitions& terms;
     const DefUse& uses;
 
-    Procedure(const Analysis& context, Size index, const Summaries& children)
+    Procedure(const Analysis& context, const Function& body, const Summaries& children)
         : analysis(context),
-          fn(context.linked.program.functions[index]),
-          facts(context.linked.functions[index]),
+          fn(body),
+          facts(context.facts_for(body)),
           computation(context.computation(fn)),
           summaries(children),
           terms(context.definitions(fn)),
@@ -427,8 +427,8 @@ plan(const Analysis& analysis) {
     Cuts cuts;
     // The linker supplies callee-first order. Whole-body footprints compose
     // into the caller even when the child lacks an independently priced input.
-    for (Size i = 0; i < analysis.linked.program.functions.size(); ++i)
-        discover(Procedure(analysis, i, summaries), summaries, cuts);
+    for (const Function& fn : analysis.linked.program.functions)
+        discover(Procedure(analysis, fn, summaries), summaries, cuts);
     return cuts;
 }
 } // namespace proofline::transformation::deploy::strips

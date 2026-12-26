@@ -131,13 +131,6 @@ public:
         const Term* site = nullptr
     );
 
-    const FunctionFacts&
-    facts(string_view symbol) const {
-        const FunctionFacts* summary = ctx.summary(symbol);
-        static const FunctionFacts empty;
-        return summary ? *summary : empty;
-    }
-
 private:
     const Analysis& ctx;
     Block block;
@@ -633,7 +626,7 @@ Tape::function(
         block.eligible = false;
         return {};
     }
-    const FunctionFacts& linked = facts(fn.symbol);
+    const FunctionFacts& linked = ctx.facts_for(fn);
     const FunctionFacts& frame = local ? *local : linked;
     const auto& computation = ctx.computation(fn);
     std::unordered_map<Id, Value> values;

@@ -347,8 +347,7 @@ replay_candidates(const Analysis& ctx, std::span<const DeviceRegion> regions) {
         projection.result.work += region.launches.size();
     }
     std::vector<const Function*> pending;
-    for (std::size_t i = 0; i < linked.program.functions.size(); ++i) {
-        const auto& fn = linked.program.functions[i];
+    for (const Function& fn : linked.program.functions) {
         auto& projection = all[fn.symbol];
         auto& eligible = projection.result.callable;
         pending.clear();
@@ -385,8 +384,7 @@ replay_candidates(const Analysis& ctx, std::span<const DeviceRegion> regions) {
         }
     }
     std::vector<ReplayEntry> entries;
-    for (std::size_t i = 0; i < linked.program.functions.size(); ++i) {
-        const auto& fn = linked.program.functions[i];
+    for (const Function& fn : linked.program.functions) {
         if (fn.owner.empty()
             || fn.parameters.size() < 2
             || !fn.symbol.ends_with(".forward")
@@ -404,7 +402,7 @@ replay_candidates(const Analysis& ctx, std::span<const DeviceRegion> regions) {
         const Summary& result = all.at(fn.symbol).result;
         if (!result.callable || result.aliases || result.work <= copies)
             continue;
-        entries.push_back({&fn, result.single_input, quote(ctx, fn, linked.functions[i], result)});
+        entries.push_back({&fn, result.single_input, quote(ctx, fn, ctx.facts_for(fn), result)});
     }
     return entries;
 }

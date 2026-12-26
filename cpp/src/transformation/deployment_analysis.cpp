@@ -309,6 +309,14 @@ Analysis::summary(std::string_view symbol) const {
     return facts_->procedure(symbol).summary;
 }
 
+const semantics::FunctionFacts&
+Analysis::facts_for(const semantics::Function& fn) const {
+    if (const auto* known = summary(fn.symbol))
+        return *known;
+    static const semantics::FunctionFacts empty;
+    return empty;
+}
+
 const semantics::Member*
 Analysis::member(std::string_view owner, std::string_view name) const {
     return modules().member(owner, name);
