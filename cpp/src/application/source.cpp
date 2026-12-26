@@ -339,34 +339,57 @@ Revision::Revision(
     : units_(units),
       index_(semantics::python::index_project(units)),
       view_(view),
-      study_{compile_index(units, std::move(files), view, exports, index_)} {}
+      initial_(compile_index(units, std::move(files), view, exports, index_)) {}
+
+bool
+Revision::Answer::supplies_link(const Request& next) const {
+    return next.view >= View::Link && study.linked && request.link == next.link;
+}
 
 bool
 Revision::reuses_link(const Request& request) const {
-    const auto& next = request.link;
-    return request.view >= View::Link
-           && study_.linked
-           && link_
-           && next.entry == link_->entry
-           && next.inputs == link_->inputs
-           && next.members == link_->members
-           && next.bindings == link_->bindings;
+    return std::ranges::any_of(answers_, [&](const Answer& a) { return a.supplies_link(request); });
 }
 
 const Study&
 Revision::query(const Request& request) {
     if (view_ != request.view && (view_ < View::Compile || request.view < View::Compile))
         throw std::invalid_argument("Query requires a different declaration view");
-    // Reset the derived projections before changing a workload; a failed
-    // optimization leaves the original revision available for a new query.
-    Study next{std::move(study_.image)};
-    if (reuses_link(request))
-        next.linked = std::move(study_.linked);
-    study_ = std::move(next);
-    if (!study_.linked)
-        link_ = request.link;
-    project(study_, request, units_, index_);
-    return study_;
+    const auto match = std::ranges::find(answers_, request, &Answer::request);
+    const bool hit = match != answers_.end();
+    if (hit && match == answers_.begin()) {
+        reused_query_ = true;
+        return match->study;
+    }
+
+    // Study owns its values. Mount the image on the newest answer and the
+    // link on the newest answer for that workload. Stable list nodes let
+    // us restore both on failure without copying either graph.
+    Image& image = answers_.empty() ? initial_ : answers_.front().study.image;
+    const auto link =
+        std::ranges::find_if(answers_, [&](const Answer& a) { return a.supplies_link(request); });
+    Study& next = hit ? match->study : answers_.emplace_front(request).study;
+    const auto transfer = [&] {
+        std::swap(image, next.image);
+        if (link != answers_.end() && link != match)
+            link->study.linked.swap(next.linked);
+    };
+    transfer();
+    if (hit) {
+        answers_.splice(answers_.begin(), answers_, match);
+    } else {
+        try {
+            project(next, request, units_, index_);
+        } catch (...) {
+            transfer();
+            answers_.pop_front();
+            throw;
+        }
+        if (answers_.size() > 2)
+            answers_.pop_back();
+    }
+    reused_query_ = hit;
+    return next;
 }
 
 Study

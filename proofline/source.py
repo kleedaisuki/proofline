@@ -38,6 +38,11 @@ class SourceSession:
         """File counts, image and linkage reuse for the latest successful query."""
         return self._native.stats
 
+    @property
+    def reused_query(self) -> bool:
+        """Whether the latest successful call reused its complete native study."""
+        return self._native.reused_query
+
     def clear(self) -> None:
         """Release retained work and start the next query from fresh syntax."""
         self._native.clear()
