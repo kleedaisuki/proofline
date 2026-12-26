@@ -188,7 +188,21 @@ def test_scalar_and_row_contracts(tmp_path: Path, kind: str, device: str) -> Non
         code
         + f'\nDEVICE = "{device}"\n'
         + """
+import math
 from torch.nn import functional as F
+
+def gelu_reference(x: torch.Tensor, mode: str) -> torch.Tensor:
+    if x.is_cuda:
+        return F.gelu(x, approximate=mode)
+    # The interpreter simulates the CUDA formula. CPU F.gelu can return
+    # NaN for +inf on some instruction sets (pytorch/pytorch#185770).
+    # Evaluate every lane, including both infinities, with scalar libm.
+    def gate(v: float) -> float:
+        if mode == 'none':
+            return math.erf(v / math.sqrt(2.0))
+        return math.tanh(math.sqrt(2.0 / math.pi) * (v + 0.044715 * v**3))
+    return x.new_tensor([0.5 * v * (1.0 + gate(v)) for v in x.tolist()])
+
 torch.manual_seed(1747)
 torch.set_num_threads(1)
 torch.backends.cuda.matmul.allow_tf32 = False
@@ -218,8 +232,13 @@ for dtype in dtypes:
             assert torch.equal(actual[ref == 0].signbit(), ref[ref == 0].signbit())
     for launch, mode in [(_launch_gelu, 'none'), (_launch_gelu_tanh, 'tanh')]:
         tol = max(2e-6, eps)
-        torch.testing.assert_close(launch((x,), 64, 4), F.gelu(x, approximate=mode),
+        actual = launch((x,), 64, 4)
+        torch.testing.assert_close(actual, gelu_reference(x, mode),
                                    rtol=tol, atol=tol, equal_nan=True)
+        if DEVICE == 'cpu':
+            finite = torch.isfinite(x)
+            torch.testing.assert_close(actual[finite], F.gelu(x[finite], approximate=mode),
+                                       rtol=tol, atol=tol)
     w = torch.randn(37, 29, device=DEVICE, dtype=dtype) * 0.125
     b = torch.randn(37, device=DEVICE, dtype=dtype)
     for leading in [(), (17,), (2, 3)]:
