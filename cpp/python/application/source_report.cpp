@@ -15,18 +15,22 @@ namespace machine = transformation::machine;
 namespace fusion = transformation::graph_fusion;
 namespace deploy = transformation::deploy;
 
-namespace {
-
-constexpr auto schema = "proofline.source.v1";
-
 py::object
-location(const std::vector<SourceMap>& files, SourceSpan span) {
+Locations::operator()(SourceSpan span) const {
     if (!span.known())
         return py::none();
-    const SourceMap& file = files.at(span.file);
+    if (const auto it = rows_.find(span); it != rows_.end()) {
+        // Literal strings and integers are immutable. The mapping itself
+        // belongs to its caller, including in an editable saved image.
+        PyObject* copy = PyDict_Copy(it->second.ptr());
+        if (!copy)
+            throw py::error_already_set();
+        return py::reinterpret_steal<py::object>(copy);
+    }
+    const SourceMap& file = files_.at(span.file);
     const auto [line, column] = file.position(span.begin);
     const auto [end_line, end_column] = file.position(span.end);
-    return record(
+    py::dict row = record(
         "file"_a = span.file,
         "path"_a = file.path,
         "begin"_a = span.begin,
@@ -36,7 +40,13 @@ location(const std::vector<SourceMap>& files, SourceSpan span) {
         "end_line"_a = end_line,
         "end_column"_a = end_column
     );
+    rows_.emplace(span, row);
+    return row;
 }
+
+namespace {
+
+constexpr auto schema = "proofline.source.v1";
 
 SourceSpan
 span(py::handle value) {
@@ -652,8 +662,9 @@ read_image(const py::dict& document) {
 
 py::dict
 report(const app::Study& result, const std::string& stage, const app::Request& request) {
+    const ReportKeys keys;
     const app::Image& image = result.image;
-    const Locations loc = [&](SourceSpan value) { return location(image.files, value); };
+    const Locations loc(image.files);
     py::list files, classes, diagnostics;
     for (const SourceMap& file : image.files)
         files.append(record(
