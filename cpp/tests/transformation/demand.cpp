@@ -56,11 +56,26 @@ struct RowConsumer {
         fn.terms = {
             {0, "argument"},
             {1, "relu", {0}, Effect::Pure, call.location},
-            {2, "tuple", {}, Effect::Pure, index.location},
-            {3, "getitem", {1, 2}, Effect::Pure, result.location},
-            {4, "return", {3}, Effect::Host}
+            {.id = 2,
+             .op = "constant",
+             .location = all.location,
+             .attributes = {{"kind", "ellipsis"}, {"value", "..."}}},
+            {.id = 3,
+             .op = "constant",
+             .location = number.location,
+             .attributes = {{"kind", "int"}, {"value", "2"}}},
+            {4, "neg", {3}, Effect::Pure, neg.location},
+            {.id = 5,
+             .op = "slice",
+             .inputs = {4},
+             .location = rows.location,
+             .attributes = {{"lower", "0"}}},
+            {6, "slice", {}, Effect::Pure, features.location},
+            {7, "tuple", {2, 5, 6}, Effect::Pure, index.location},
+            {8, "getitem", {1, 7}, Effect::Pure, result.location},
+            {9, "return", {8}, Effect::Host}
         };
-        fn.outputs = {3};
+        fn.outputs = {8};
         policy.numerics = rewrites::Numerics::Algebraic;
         settings.inference = true;
     }
@@ -79,6 +94,25 @@ struct RowConsumer {
 int
 main() {
     RowConsumer fixture;
+    // The demand survives dropping every source span and the entire syntax
+    // tree. Rendering that demand is a separate query against a checkout.
+    {
+        Linkage linked;
+        linked.program = fixture.program;
+        linked.roots = {"head.head"};
+        auto& fn = linked.program.functions.front();
+        for (auto& term : fn.terms)
+            term.location = {};
+        const deploy::Analysis
+            analysis(linked.program, linked, fixture.optimized, fixture.policy, fixture.settings);
+        const auto plans = deploy::tail::plan(analysis);
+        assert(plans.demands.size() == 1);
+        const auto& demand = plans.demands.front();
+        assert(demand.rows.suffix == 2 && demand.pushdown);
+        assert(demand.pushdown->producer == 1 && demand.origins.back() == 1);
+        fn.outputs.push_back(1);
+        assert(deploy::tail::plan(analysis).demands.empty());
+    }
     const auto families = fixture.plan();
     assert(families.size() == 1 && families[0].rule == "row_demand");
     const auto& choice = families[0].alternatives.front();
@@ -87,7 +121,7 @@ main() {
     assert(choice.edits[0].replacement.contains("[..., -2:, :]"));
     // A second consumer of the full tensor changes the demanded range.
     auto& fn = fixture.program.functions.front();
-    fn.terms.push_back({5, "sum", {1}});
+    fn.terms.push_back({10, "sum", {1}});
     assert(fixture.plan().empty());
     fn.terms.pop_back();
     fn.terms[1].op = "sum";

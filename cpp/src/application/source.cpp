@@ -9,6 +9,7 @@
 namespace proofline::application::source {
 namespace fs = std::filesystem;
 namespace machine = transformation::machine;
+namespace deploy = transformation::deploy;
 
 namespace {
 
@@ -185,32 +186,6 @@ compile_index(
     return image;
 }
 
-void
-project(
-    Study& result,
-    const Request& request,
-    std::span<const semantics::python::SourceFile> units,
-    const semantics::python::Index& index
-) {
-    if (!result.optimized)
-        return;
-    if (result.program_choice && !result.program_choice->decision.selected) {
-        result.deployment.emplace();
-        return;
-    }
-    transformation::deploy::Context context(
-        units,
-        index,
-        *result.image.program,
-        *result.linked,
-        *result.optimized,
-        request.policy,
-        request.settings,
-        local_target(result, request)
-    );
-    context.graph_plans = &result.graph_plans;
-    result.deployment = transformation::deploy::optimize(context);
-}
 } // namespace
 
 Image
@@ -229,6 +204,12 @@ combine(std::vector<Image> units) {
     Image out;
     auto& program = out.program.emplace();
     std::unordered_set<std::string> models, functions;
+    // A linked image may combine old and current source units. Upgrade
+    // missing facts once at import rather than reconstructing inside passes.
+    const bool current = std::ranges::all_of(units, [](const Image& image) {
+        return image.files.empty()
+               || (image.program && image.program->attributes.contains("source_schema"));
+    });
     for (auto& unit : units) {
         const auto relocate = [base = out.files.size()](semantics::SourceSpan& span) {
             if (span.known())
@@ -271,6 +252,11 @@ combine(std::vector<Image> units) {
             program.functions.push_back(std::move(fn));
         }
     }
+    if (!out.files.empty()) {
+        program.attributes["frontend"] = "python";
+        if (current)
+            program.attributes["source_schema"] = semantics::python::source_schema;
+    }
     for (auto& model : program.models)
         for (auto& member : model.members)
             if (member.kind == "field" && models.contains(member.target))
@@ -280,52 +266,66 @@ combine(std::vector<Image> units) {
 
 namespace {
 
-void
+// Evaluation depends only on the semantic image. The returned view borrows
+// the study until projection finishes; it never escapes this translation unit.
+std::optional<deploy::Analysis>
 evaluate(Study& result, const Request& request) {
     if (request.view == View::Index || request.view == View::Extract)
-        return;
+        return {};
     if (!result.image.program)
         throw std::invalid_argument("This image needs a compiled semantic program");
-    const auto& program = *result.image.program;
+    const semantics::Program& program = *result.image.program;
     if (request.view == View::Compile)
-        return;
+        return {};
     if (!result.linked)
         result.linked = semantics::link_program(program, request.link);
     if (request.view == View::Analyze)
         result.analysis = performance::analyze_semantics(*result.linked, request.dimensions);
-    if (request.view == View::Optimize) {
-        if (!request.programs.empty())
-            result.program_choice = choose_program(request);
-        const auto* target = local_target(result, request);
-        result.optimized =
-            transformation::tensor_ir::optimize(result.linked->program, request.policy, target);
-        const transformation::graph_fusion::Options settings{
-            request.settings.backend == transformation::deploy::Backend::Cuda
-                ? kernels::Backend::Cuda
-                : kernels::Backend::Triton,
-            request.policy.numerics,
-            request.settings.dtype,
-            target
-        };
-        const transformation::machine::Target unpriced;
-        for (const auto& function : result.optimized->functions) {
-            auto plans = transformation::graph_fusion::plan(function, settings);
-            for (auto& choice : plans) {
-                if (choice.alternatives.empty())
-                    continue;
-                // A root can belong to both a single fused launch and a
-                // multi-consumer cut; they expose different live outputs.
-                const std::string site = function.symbol
-                                         + ":gpu:"
-                                         + std::to_string(choice.root)
-                                         + ":"
-                                         + std::string(name(choice.alternatives.back().strategy));
-                choice.decision =
-                    transformation::graph_fusion::assess(choice, target ? *target : unpriced, site);
-            }
-            result.graph_plans.emplace(function.symbol, std::move(plans));
-        }
+    if (request.view != View::Optimize)
+        return {};
+
+    if (!request.programs.empty())
+        result.program_choice = choose_program(request);
+    const machine::Target* target = local_target(result, request);
+    result.settings = request.settings.for_program(*result.linked, request.link.members);
+    result.optimized =
+        transformation::tensor_ir::optimize(result.linked->program, request.policy, target);
+    deploy::Analysis analysis(
+        program,
+        *result.linked,
+        *result.optimized,
+        request.policy,
+        result.settings,
+        target,
+        &result.graph_plans
+    );
+    result.plans = deploy::plan_workload(analysis);
+    return analysis;
+}
+
+void
+project(
+    Study& result,
+    const Request& request,
+    std::span<const semantics::python::SourceFile> units,
+    const semantics::python::Index& index
+) {
+    const std::optional<deploy::Analysis> analysis = evaluate(result, request);
+    if (!analysis)
+        return;
+    if (result.program_choice && !result.program_choice->decision.selected) {
+        deploy::Plan& original = result.deployment.emplace();
+        for (const auto& [symbol, choices] : result.graph_plans)
+            for (const auto& choice : choices)
+                original.placements.push_back(
+                    {choice.id,
+                     deploy::PlacementResult::State::Disabled,
+                     "Whole-program comparison selected the original implementation"}
+                );
+        return;
     }
+    const deploy::Context source(units, index, *analysis, &result.plans);
+    result.deployment = deploy::optimize(source);
 }
 
 } // namespace
@@ -365,7 +365,6 @@ Revision::query(const Request& request) {
     study_ = std::move(next);
     if (!study_.linked)
         link_ = request.link;
-    evaluate(study_, request);
     project(study_, request, units_, index_);
     return study_;
 }
@@ -385,8 +384,7 @@ study(
     semantics::python::Exports exports
 ) {
     auto index = semantics::python::index_project(units);
-    Study result =
-        study(compile_index(units, std::move(files), request.view, exports, index), request);
+    Study result{compile_index(units, std::move(files), request.view, exports, index)};
     project(result, request, units, index);
     return result;
 }
@@ -410,9 +408,11 @@ study(Image image, const Request& request, std::span<const semantics::python::So
             && (cls.location.file >= units.size()
                 || units[cls.location.file].slice(cls.location) != cls.source))
             throw std::invalid_argument(cls.symbol + ": source differs from the saved IR");
-    Study result = study(std::move(image), request);
-    if (result.optimized)
-        project(result, request, units, semantics::python::index_project(units));
+    const semantics::python::Index index = semantics::python::index_project(units);
+    if (image.program && !image.program->attributes.contains("source_schema"))
+        semantics::python::enrich(*image.program, units, index);
+    Study result{std::move(image)};
+    project(result, request, units, index);
     return result;
 }
 

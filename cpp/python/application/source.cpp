@@ -399,7 +399,6 @@ public:
 
 py::object
 project(const std::string& frontend, py::object data, const py::dict& args) {
-    const Options options(args);
     app::Image image;
     if (frontend == "ir" && (PyList_Check(data.ptr()) || PyTuple_Check(data.ptr()))) {
         std::vector<app::Image> images;
@@ -415,6 +414,7 @@ project(const std::string& frontend, py::object data, const py::dict& args) {
         image.program = read_trace(std::move(data));
     else
         throw std::invalid_argument("Unknown frontend: " + frontend);
+    const Options options(args, &image);
     Project checkout;
     const bool preview = options.request.view == app::View::Optimize
                          && frontend == "ir"

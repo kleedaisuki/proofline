@@ -54,6 +54,9 @@ record(const Fields&... fields) {
     return result;
 }
 
+[[nodiscard]] const char* spelling(semantics::Effect);
+[[nodiscard]] std::string type_label(std::string_view text);
+[[nodiscard]] std::string type_label(py::handle value);
 py::dict value_type(const semantics::ValueType&);
 semantics::ValueType read_type(py::handle);
 py::dict block(const semantics::Block&, const Locations&);

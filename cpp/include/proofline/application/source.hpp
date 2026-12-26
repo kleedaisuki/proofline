@@ -43,7 +43,9 @@ struct Request {
     semantics::LinkRequest link;
     performance::Dimensions dimensions;
     transformation::rewrites::RewritePolicy policy;
-    transformation::deploy::Settings settings;
+    // An omitted dtype is inferred from linked tensor inputs and parameter
+    // declarations. An explicit FP32 remains a distinct request.
+    transformation::deploy::Settings settings{.dtype = ""};
     std::optional<transformation::machine::Target> target;
     std::string gpu;
     std::map<std::string, MeasuredProgram> programs;
@@ -78,6 +80,8 @@ struct Study {
     transformation::deploy::GraphPlans graph_plans;
     std::optional<transformation::deploy::Plan> deployment;
     std::optional<ProgramChoice> program_choice;
+    transformation::deploy::Settings settings;
+    transformation::deploy::WorkloadPlans plans;
 };
 
 // A prepared revision borrows the ordered syntax trees. Calls with the
